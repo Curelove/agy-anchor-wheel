@@ -14,7 +14,7 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b" alt="MIT License" /></a>
 </p>
 
-[🎯 解决什么问题](#-解决什么问题) · [🚀 快速安装](#-快速安装与上手) · [🎬 交互演示](#-核心交互演示) · [📋 功能清册](#-完整功能清册) · [🛡️ 适配说明](#-宿主适配与双模式对比) · [📜 更新日志](./CHANGELOG.md)
+[🎯 解决什么问题](#-解决什么问题) · [🚀 快速安装](#-快速安装与上手) · [🎬 交互演示](#-核心交互演示) · [📋 功能清册](#-完整功能清册) · [🧩 适配说明](#-宿主适配与双模式对比) · [📜 更新日志](./CHANGELOG.md)
 
 </div>
 
@@ -203,7 +203,7 @@ node scripts/remove-plugin.mjs --keep-data  # 仅卸载代码，保留个人设�
 
 ---
 
-## 🛡️ 宿主适配与双模式对比
+## 🧩 宿主适配与双模式对比
 
 - **当前已验证基线**：`Antigravity 2.34.0`（`2.34.x` 已实测），本机需 `Node.js >= 22`（推荐 `>= 22.5` 以启用内置只读 SQLite 查看器）。
 - **内置更新提醒**：启动与后台定时静默检查 [GitHub Releases](https://github.com/Curelove/agy-anchor-wheel/releases)（自动适配系统代理，支持一键忽略当前版本），在「设置 → 收纳与高级 → 版本更新与 Antigravity 适配」中可随时核查本机适配状态。
