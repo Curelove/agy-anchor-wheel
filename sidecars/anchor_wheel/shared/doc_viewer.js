@@ -1187,9 +1187,19 @@
     });
 
     // EPUB chapter navigation
+    const epubCustomSelect =
+      epubSelectEl && globalThis.AnchorWheelSettingsModal?.enhanceSelect
+        ? globalThis.AnchorWheelSettingsModal.enhanceSelect(epubSelectEl, {
+            themeHost: shell.closest?.('[data-aw-theme]') || shell,
+            portalRoot: doc.body,
+          })
+        : null;
     const updateEpubControls = () => {
       if (!isEpub || !hasSections) return;
-      if (epubSelectEl) epubSelectEl.value = String(activeSectionIdx);
+      if (epubSelectEl) {
+        epubSelectEl.value = String(activeSectionIdx);
+        epubCustomSelect?.refresh?.();
+      }
       const prevBtn = shell.querySelector('[data-aw-epub-step="-1"]');
       const nextBtn = shell.querySelector('[data-aw-epub-step="1"]');
       if (prevBtn) prevBtn.disabled = activeSectionIdx <= 0;
@@ -1252,6 +1262,7 @@
       },
       destroy() {
         clearTimeout(findTimer);
+        epubCustomSelect?.destroy?.();
         meshController?.destroy?.();
         fontController?.destroy?.();
         videoController?.destroy?.();

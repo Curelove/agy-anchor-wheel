@@ -38,6 +38,9 @@ export const DEFAULT_CATEGORY_RULES = Object.freeze([
 ]);
 
 export const NON_SOUNDWAVE_THEMES = Object.freeze(['auto', 'obsidian', 'warm', 'crystal', 'alabaster']);
+export const ALL_THEMES = Object.freeze(['auto', 'soundwave', 'obsidian', 'warm', 'crystal', 'alabaster']);
+export const VALID_DYNAMIC_EFFECTS = new Set(['soundwave', 'tide', 'strings']);
+export const VALID_MOTION_LEVELS = new Set(['full', 'lite', 'off']);
 
 export const DEFAULT_WHEEL_SOUNDWAVE_BY_THEME = Object.freeze({
   auto: false,
@@ -45,6 +48,15 @@ export const DEFAULT_WHEEL_SOUNDWAVE_BY_THEME = Object.freeze({
   warm: false,
   crystal: false,
   alabaster: false,
+});
+
+export const DEFAULT_WHEEL_MOTION_LEVEL_BY_THEME = Object.freeze({
+  auto: 'off',
+  soundwave: 'full',
+  obsidian: 'off',
+  warm: 'off',
+  crystal: 'off',
+  alabaster: 'off',
 });
 
 export function sanitizeWheelSoundwaveByTheme(raw, base = DEFAULT_WHEEL_SOUNDWAVE_BY_THEME) {
@@ -55,6 +67,19 @@ export function sanitizeWheelSoundwaveByTheme(raw, base = DEFAULT_WHEEL_SOUNDWAV
     if (typeof src[key] === 'boolean') out[key] = src[key];
     else if (typeof fallback[key] === 'boolean') out[key] = fallback[key];
     else out[key] = false;
+  }
+  return out;
+}
+
+export function sanitizeWheelMotionLevelByTheme(raw, base = DEFAULT_WHEEL_MOTION_LEVEL_BY_THEME) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const fallback = base && typeof base === 'object' && !Array.isArray(base) ? base : DEFAULT_WHEEL_MOTION_LEVEL_BY_THEME;
+  const out = {};
+  for (const key of ALL_THEMES) {
+    if (VALID_MOTION_LEVELS.has(src[key])) out[key] = src[key];
+    else if (typeof src[key] === 'boolean') out[key] = src[key] ? 'full' : 'off';
+    else if (VALID_MOTION_LEVELS.has(fallback[key])) out[key] = fallback[key];
+    else out[key] = DEFAULT_WHEEL_MOTION_LEVEL_BY_THEME[key] || 'off';
   }
   return out;
 }
@@ -102,6 +127,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
   rightPaneSelectionMenuEnabled: true,
   wheelSoundwaveEnabled: false,
   wheelSoundwaveByTheme: DEFAULT_WHEEL_SOUNDWAVE_BY_THEME,
+  wheelDynamicEffect: 'soundwave', // 'soundwave' | 'tide' | 'strings'
+  wheelMotionLevel: 'off', // 'full' | 'lite' | 'off' (derived for current theme)
+  wheelMotionLevelByTheme: DEFAULT_WHEEL_MOTION_LEVEL_BY_THEME,
   docCodeExtsSeeded: true,
   autoCheckUpdates: true,
   ignoredUpdateVersion: '',
@@ -277,6 +305,7 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     categoryRules: sanitizeCategoryRules(base.categoryRules, DEFAULT_CATEGORY_RULES),
     mainChatLayoutSlots: sanitizeMainChatLayoutSlots(base.mainChatLayoutSlots, DEFAULT_MAIN_CHAT_LAYOUT_SLOTS),
     wheelSoundwaveByTheme: sanitizeWheelSoundwaveByTheme(base.wheelSoundwaveByTheme, DEFAULT_WHEEL_SOUNDWAVE_BY_THEME),
+    wheelMotionLevelByTheme: sanitizeWheelMotionLevelByTheme(base.wheelMotionLevelByTheme, DEFAULT_WHEEL_MOTION_LEVEL_BY_THEME),
   };
   if (src.maxChildrenPerGroup !== undefined) {
     const n = Math.round(Number(src.maxChildrenPerGroup));
@@ -363,26 +392,73 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     next.ignoredUpdateVersion = /^[0-9A-Za-z._-]{1,32}$/.test(cleanVer) ? cleanVer : '';
   }
   if (VALID_THEMES.has(src.theme)) next.theme = src.theme;
-  if (src.wheelSoundwaveByTheme && typeof src.wheelSoundwaveByTheme === 'object' && !Array.isArray(src.wheelSoundwaveByTheme)) {
-    next.wheelSoundwaveByTheme = sanitizeWheelSoundwaveByTheme(src.wheelSoundwaveByTheme, next.wheelSoundwaveByTheme);
+  if (VALID_DYNAMIC_EFFECTS.has(src.wheelDynamicEffect)) {
+    next.wheelDynamicEffect = src.wheelDynamicEffect;
+  } else if (!VALID_DYNAMIC_EFFECTS.has(next.wheelDynamicEffect)) {
+    next.wheelDynamicEffect = 'soundwave';
   }
-  if (typeof src.wheelSoundwaveEnabled === 'boolean') {
-    next.wheelSoundwaveEnabled = src.wheelSoundwaveEnabled;
-    if (!src.wheelSoundwaveByTheme && next.theme !== 'soundwave') {
+
+  const hasExplicitLevelMap =
+    src.wheelMotionLevelByTheme &&
+    typeof src.wheelMotionLevelByTheme === 'object' &&
+    !Array.isArray(src.wheelMotionLevelByTheme);
+  const hasExplicitBoolMap =
+    src.wheelSoundwaveByTheme &&
+    typeof src.wheelSoundwaveByTheme === 'object' &&
+    !Array.isArray(src.wheelSoundwaveByTheme);
+
+  if (hasExplicitLevelMap) {
+    next.wheelMotionLevelByTheme = sanitizeWheelMotionLevelByTheme(src.wheelMotionLevelByTheme, next.wheelMotionLevelByTheme);
+    const syncedBool = {};
+    for (const k of NON_SOUNDWAVE_THEMES) {
+      syncedBool[k] = next.wheelMotionLevelByTheme[k] !== 'off';
+    }
+    next.wheelSoundwaveByTheme = syncedBool;
+  } else if (hasExplicitBoolMap) {
+    next.wheelSoundwaveByTheme = sanitizeWheelSoundwaveByTheme(src.wheelSoundwaveByTheme, next.wheelSoundwaveByTheme);
+    const migratedLevels = { ...next.wheelMotionLevelByTheme };
+    for (const k of NON_SOUNDWAVE_THEMES) {
+      if (Object.prototype.hasOwnProperty.call(src.wheelSoundwaveByTheme, k) && typeof src.wheelSoundwaveByTheme[k] === 'boolean') {
+        migratedLevels[k] = src.wheelSoundwaveByTheme[k] ? (migratedLevels[k] === 'lite' ? 'lite' : 'full') : 'off';
+      }
+    }
+    next.wheelMotionLevelByTheme = sanitizeWheelMotionLevelByTheme(migratedLevels, DEFAULT_WHEEL_MOTION_LEVEL_BY_THEME);
+  }
+
+  const curTheme = next.theme || 'auto';
+  if (VALID_MOTION_LEVELS.has(src.wheelMotionLevel) && !hasExplicitLevelMap) {
+    next.wheelMotionLevelByTheme = {
+      ...next.wheelMotionLevelByTheme,
+      [curTheme]: src.wheelMotionLevel,
+    };
+    if (curTheme !== 'soundwave') {
       next.wheelSoundwaveByTheme = {
         ...next.wheelSoundwaveByTheme,
-        [next.theme || 'auto']: src.wheelSoundwaveEnabled,
+        [curTheme]: src.wheelMotionLevel !== 'off',
+      };
+    }
+  } else if (typeof src.wheelSoundwaveEnabled === 'boolean' && !hasExplicitLevelMap && !hasExplicitBoolMap) {
+    if (curTheme !== 'soundwave') {
+      next.wheelSoundwaveByTheme = {
+        ...next.wheelSoundwaveByTheme,
+        [curTheme]: src.wheelSoundwaveEnabled,
+      };
+      next.wheelMotionLevelByTheme = {
+        ...next.wheelMotionLevelByTheme,
+        [curTheme]: src.wheelSoundwaveEnabled ? (next.wheelMotionLevelByTheme[curTheme] === 'lite' ? 'lite' : 'full') : 'off',
       };
     }
   }
-  if (next.theme === 'soundwave') {
-    next.wheelSoundwaveEnabled = true;
-  } else if (
-    (src.wheelSoundwaveByTheme !== undefined || src.theme !== undefined) &&
-    src.wheelSoundwaveEnabled === undefined
-  ) {
-    next.wheelSoundwaveEnabled = Boolean(next.wheelSoundwaveByTheme[next.theme || 'auto']);
+
+  // Legacy soundwave theme stays active ('full' by default) unless explicitly stepped down in wheelMotionLevelByTheme/wheelMotionLevel
+  if (curTheme === 'soundwave' && !hasExplicitLevelMap && !VALID_MOTION_LEVELS.has(src.wheelMotionLevel)) {
+    if (next.wheelMotionLevelByTheme.soundwave === 'off') {
+      next.wheelMotionLevelByTheme = { ...next.wheelMotionLevelByTheme, soundwave: 'full' };
+    }
   }
+
+  next.wheelMotionLevel = next.wheelMotionLevelByTheme[curTheme] || (curTheme === 'soundwave' ? 'full' : 'off');
+  next.wheelSoundwaveEnabled = next.wheelMotionLevel !== 'off';
   return next;
 }
 

@@ -29,7 +29,7 @@
   const FOOTER_HINTS = Object.freeze({
     modes: '仅当前查看通道所选的模式卡片全亮，悬停其余卡片可预览动态效果',
     categories: '按住分类左侧手柄上下拖动即可调整轮盘扇区顺序，上方图解实时同步',
-    storage: '切换界面主题、音浪球动态效果或标签收纳策略，保存后立即全局生效',
+    storage: '切换主题配色、轮盘动态样式与强度，或调整标签收纳策略，保存后立即全局生效',
   });
 
   const DEFAULT_MAIN_LAYOUT_SLOTS = Object.freeze({
@@ -102,13 +102,6 @@
     return out;
   }
 
-  function isSoundwaveCheckedForDraft(draftObj) {
-    if (!draftObj) return false;
-    const t = draftObj.theme || 'auto';
-    if (t === 'soundwave') return true;
-    return Boolean(draftObj.wheelSoundwaveByTheme?.[t]);
-  }
-
   function normalizeDraftLayoutSlots(raw) {
     const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const out = {};
@@ -135,6 +128,906 @@
     `;
   }
 
+  // ───────────────────────── Appearance Studio data (界面外观) ─────────────────────────
+  const APPEAR_THEME_IDS = Object.freeze(['auto', 'soundwave', 'obsidian', 'warm', 'crystal', 'alabaster']);
+  const MOTION_LEVELS = Object.freeze(['full', 'lite', 'off']);
+  const DEFAULT_MOTION_BY_THEME = Object.freeze({
+    auto: 'off',
+    soundwave: 'full',
+    obsidian: 'off',
+    warm: 'off',
+    crystal: 'off',
+    alabaster: 'off',
+  });
+  const LS_MOTION_MAP_KEY = 'aw_motion_level_by_theme_v1';
+  const LS_EFFECT_KEY = 'aw_wheel_dynamic_effect_v1';
+
+  const THEME_META = Object.freeze([
+    {
+      id: 'auto',
+      name: '跟随宿主',
+      desc: '沿用 Antigravity 当前的明暗配色，宿主换肤时自动跟着变。',
+      split: true,
+      sw: { bg: '#15171d', bg2: '#f2f5f9', card: '#20232c', card2: '#ffffff', ring: '#363b49', ring2: '#cbd5e3', accent: '#669df6', accent2: '#3b7be8', ink: '#9296a6', ink2: '#7a879a' },
+    },
+    {
+      id: 'soundwave',
+      name: '音浪圆球',
+      desc: '深海青底色配琥珀高光，专为动态轮盘调校的深色主题。',
+      sw: { bg: '#0a1017', card: '#111c27', ring: '#24404f', accent: '#2ad6c6', accent2: '#f2a630', ink: '#9eb6c6' },
+    },
+    {
+      id: 'obsidian',
+      name: '深空黑曜',
+      desc: '近黑底色配冷蓝点缀，层次干净，久看不累。',
+      sw: { bg: '#0b0b0e', card: '#16171e', ring: '#2a3042', accent: '#669df6', accent2: '#b9dcff', ink: '#8f93a3' },
+    },
+    {
+      id: 'warm',
+      name: '暖炭玄岩',
+      desc: '炭黑底色透一点暖棕，配陶土橙，夜里看更柔和。',
+      sw: { bg: '#141413', card: '#1d1b19', ring: '#3d2f26', accent: '#d97757', accent2: '#f3bd52', ink: '#a39e93' },
+    },
+    {
+      id: 'crystal',
+      name: '白昼冷晶',
+      desc: '冷白底色配宝石蓝，适合白天和浅色编辑器。',
+      sw: { bg: '#eef3f9', card: '#ffffff', ring: '#d3dff0', accent: '#2563eb', accent2: '#0e54c2', ink: '#5b6b82' },
+    },
+    {
+      id: 'alabaster',
+      name: '暖白画册',
+      desc: '米白纸张配赭石橙，像翻一本温润的画册。',
+      sw: { bg: '#f3f0e8', card: '#fffdf9', ring: '#e4d9c8', accent: '#c25934', accent2: '#9e3014', ink: '#6b6257' },
+    },
+  ]);
+
+  const FALLBACK_EFFECTS = Object.freeze([
+    { id: 'soundwave', name: '音浪圆球', shortName: '音浪', desc: '轮盘边缘缠绕几层流动音浪，光标偏向哪边，哪边就涌起频谱峰尖，饱满有力。' },
+    { id: 'tide', name: '潮汐涨落', shortName: '潮汐', desc: '几层潮水慢半拍地追着光标涨起，浪尖托着一颗小月亮，舒缓安静，适合长时间阅读。' },
+    { id: 'strings', name: '琴弦拨响', shortName: '琴弦', desc: '边缘绷着四道细弦，光标靠近会把弦压弯，划过扇区分界时就地拨响，线条利落干净。' },
+  ]);
+
+  const MOTION_TIER_META = Object.freeze({
+    full: {
+      label: '丰富',
+      hint: '完整效果：多层波形、柔和投影和细节全部开启，约 60 帧刷新，适合性能充裕的电脑。',
+    },
+    lite: {
+      label: '轻巧',
+      hint: '保留跟手的主波形，刷新降到约 30 帧，去掉投影和次要细节，处理器与显卡占用大约减半，适合轻薄本。',
+    },
+    off: {
+      label: '关闭',
+      hint: '轮盘以静态样式呈现，不消耗任何动画开销，功能和操作完全不变。',
+    },
+  });
+
+  function getDynamicEffects() {
+    const list = globalThis.AnchorWheelSoundwave?.DYNAMIC_EFFECTS;
+    return Array.isArray(list) && list.length ? list : FALLBACK_EFFECTS;
+  }
+
+  function isPlainObject(v) {
+    return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  }
+
+  function readLsJson(win, key) {
+    try {
+      const raw = win?.localStorage?.getItem?.(key);
+      if (!raw) return null;
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  function writeLsValue(win, key, value) {
+    try {
+      if (win?.localStorage?.setItem) {
+        win.localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value));
+      }
+    } catch {}
+  }
+
+  function normalizeDraftEffect(settings, win) {
+    const ids = getDynamicEffects().map((e) => e.id);
+    if (ids.includes(settings?.wheelDynamicEffect)) return settings.wheelDynamicEffect;
+    try {
+      const fromLs = win?.localStorage?.getItem?.(LS_EFFECT_KEY);
+      if (ids.includes(fromLs)) return fromLs;
+    } catch {}
+    return 'soundwave';
+  }
+
+  function normalizeDraftMotionLevels(settings, legacyByTheme, win) {
+    const fromSettings = isPlainObject(settings?.wheelMotionLevelByTheme) ? settings.wheelMotionLevelByTheme : null;
+    const fromLsRaw = !fromSettings ? readLsJson(win, LS_MOTION_MAP_KEY) : null;
+    const src = fromSettings || (isPlainObject(fromLsRaw) ? fromLsRaw : {});
+    const out = {};
+    for (const t of APPEAR_THEME_IDS) {
+      if (MOTION_LEVELS.includes(src[t])) out[t] = src[t];
+      else if (t === 'soundwave') out[t] = 'full';
+      else out[t] = legacyByTheme?.[t] ? 'full' : DEFAULT_MOTION_BY_THEME[t];
+    }
+    return out;
+  }
+
+  function polarXY(cx, cy, r, deg) {
+    const rad = (deg * Math.PI) / 180;
+    return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+  }
+
+  function fmtPt(p) {
+    return `${p[0].toFixed(1)} ${p[1].toFixed(1)}`;
+  }
+
+  /** Builds a closed crest sheet path: outer radius R+h(deg) from d0..d1, back along radius R. */
+  function crestSheetPath(cx, cy, R, d0, d1, hFn, steps = 28) {
+    const out = [];
+    for (let i = 0; i <= steps; i++) {
+      const d = d0 + ((d1 - d0) * i) / steps;
+      out.push(polarXY(cx, cy, R + hFn(d), d));
+    }
+    const a = polarXY(cx, cy, R, d1);
+    const b = polarXY(cx, cy, R, d0);
+    return `M ${out.map(fmtPt).join(' L ')} L ${fmtPt(a)} A ${R} ${R} 0 0 0 ${fmtPt(b)} Z`;
+  }
+
+  function crestLinePath(cx, cy, R, d0, d1, hFn, steps = 28) {
+    const out = [];
+    for (let i = 0; i <= steps; i++) {
+      const d = d0 + ((d1 - d0) * i) / steps;
+      out.push(polarXY(cx, cy, R + hFn(d), d));
+    }
+    return `M ${out.map(fmtPt).join(' L ')}`;
+  }
+
+  /** Miniature theme swatch: a reading panel beside a tiny wheel wearing the theme's own dynamic crest. */
+  function themeSwatchSvg(meta, level) {
+    const c = meta.sw;
+    const cx = 99;
+    const cy = 34;
+    const R = 21;
+    const r = 7.5;
+    const wCard = meta.split ? c.card2 : c.card;
+    const wRing = meta.split ? c.ring2 : c.ring;
+    const accent2 = c.accent2 || c.accent;
+    const bg = meta.split
+      ? `<path d="M0 0H86L54 68H0Z" fill="${c.bg}"/><path d="M86 0H132V68H54Z" fill="${c.bg2}"/>`
+      : `<rect width="132" height="68" fill="${c.bg}"/>`;
+    const panel = `
+      <rect x="8" y="10" width="50" height="48" rx="6" fill="${c.card}" stroke="${c.ring}" stroke-width="0.8"/>
+      <rect x="15" y="18" width="30" height="3.6" rx="1.8" fill="${c.ink}" opacity="0.92"/>
+      <rect x="15" y="26" width="36" height="3" rx="1.5" fill="${c.ink}" opacity="0.5"/>
+      <rect x="15" y="33" width="24" height="3" rx="1.5" fill="${c.ink}" opacity="0.5"/>
+      <rect x="15" y="44" width="20" height="6" rx="3" fill="${c.accent}"/>`;
+    const seps = [];
+    for (let i = 0; i < 6; i++) {
+      const d = -30 + i * 60;
+      const p0 = polarXY(cx, cy, r + 1, d);
+      const p1 = polarXY(cx, cy, R, d);
+      seps.push(`<line x1="${p0[0].toFixed(1)}" y1="${p0[1].toFixed(1)}" x2="${p1[0].toFixed(1)}" y2="${p1[1].toFixed(1)}" stroke="${wRing}" stroke-width="1"/>`);
+    }
+    const w0 = polarXY(cx, cy, R, -30);
+    const w1 = polarXY(cx, cy, R, 30);
+    const w2 = polarXY(cx, cy, r + 1, 30);
+    const w3 = polarXY(cx, cy, r + 1, -30);
+    const wedge = `<path d="M ${fmtPt(w0)} A ${R} ${R} 0 0 1 ${fmtPt(w1)} L ${fmtPt(w2)} A ${r + 1} ${r + 1} 0 0 0 ${fmtPt(w3)} Z" fill="${c.accent}" opacity="0.3"/>`;
+    let crest = '';
+    if (level === 'full' || level === 'lite') {
+      const amp = level === 'full' ? 5.2 : 3.4;
+      const hFn = (d) => {
+        const k = Math.cos((d * Math.PI) / 180);
+        return 1.2 + amp * Math.max(0, k) ** 2 * (0.78 + 0.22 * Math.sin((d * Math.PI) / 18));
+      };
+      crest =
+        `<path d="${crestSheetPath(cx, cy, R, -84, 84, hFn)}" fill="${c.accent}" opacity="${level === 'full' ? 0.34 : 0.22}"/>` +
+        `<path d="${crestLinePath(cx, cy, R, -84, 84, hFn)}" fill="none" stroke="${accent2}" stroke-width="${level === 'full' ? 1.5 : 1.1}" stroke-linecap="round"/>`;
+    }
+    return `<svg class="aw-theme-swatch" viewBox="0 0 132 68" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+      ${bg}${panel}
+      ${crest}
+      <circle cx="${cx}" cy="${cy}" r="${R}" fill="${wCard}" stroke="${wRing}" stroke-width="1"/>
+      ${wedge}${seps.join('')}
+      <circle cx="${cx}" cy="${cy}" r="${r}" fill="${wCard}" stroke="${c.accent}" stroke-width="1.3"/>
+      <circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="${c.accent}" stroke-width="0.9" opacity="0.55"/>
+    </svg>`;
+  }
+
+  /** Small honest glyph that shows the motion character of each dynamic effect. */
+  function effectGlyphSvg(id) {
+    const cx = 36;
+    const cy = 36;
+    const R = 19;
+    let voice = '';
+    if (id === 'tide') {
+      const layers = [10, 6.6, 3.8];
+      voice = layers
+        .map((H, idx) => {
+          const hFn = (d) => 1 + H * ((1 + Math.cos((d * Math.PI) / 180)) / 2) ** (2.4 + idx * 0.6);
+          return `<path class="aw-g-fill" style="opacity:${[0.32, 0.55, 0.85][idx]}" d="${crestSheetPath(cx, cy, R, -150, 150, hFn, 40)}"/>`;
+        })
+        .join('');
+      const m = polarXY(cx, cy, R + 8.6, 14);
+      voice += `<circle class="aw-g-dot" cx="${m[0].toFixed(1)}" cy="${m[1].toFixed(1)}" r="2.4"/>`;
+    } else if (id === 'strings') {
+      const lines = [];
+      for (let k = 0; k < 3; k++) {
+        const pts = [];
+        for (let i = 0; i <= 60; i++) {
+          const d = (i / 60) * 360;
+          const c = Math.max(0, Math.cos((d * Math.PI) / 180));
+          const spread = 0.35 + 0.65 * c ** 2;
+          pts.push(polarXY(cx, cy, R + 1.6 + (1.4 + 3.4 * k) * spread + (0.6 + 0.9 * k) * c ** 3, d));
+        }
+        lines.push(`<path class="aw-g-line" style="opacity:${[0.95, 0.7, 0.5][k]}" d="M ${pts.map(fmtPt).join(' L ')} Z"/>`);
+      }
+      const p0 = polarXY(cx, cy, R + 0.5, 0);
+      const p1 = polarXY(cx, cy, R + 13.5, 0);
+      voice = lines.join('') + `<line class="aw-g-pick" x1="${p0[0].toFixed(1)}" y1="${p0[1].toFixed(1)}" x2="${p1[0].toFixed(1)}" y2="${p1[1].toFixed(1)}"/>`;
+    } else {
+      const hFn = (d) => {
+        const k = Math.max(0, Math.cos((d * Math.PI) / 180));
+        return 1.4 + 8 * k ** 2 * (0.72 + 0.28 * Math.sin((d * Math.PI) / 14));
+      };
+      voice = `<path class="aw-g-fill" style="opacity:0.7" d="${crestSheetPath(cx, cy, R, -110, 110, hFn, 44)}"/>`;
+      const ticks = [];
+      for (let d = -45; d <= 45; d += 11.25) {
+        const h = hFn(d);
+        const a = polarXY(cx, cy, R + h + 1.2, d);
+        const b = polarXY(cx, cy, R + h + 2.6 + 2.6 * Math.cos((d * Math.PI) / 180) ** 3, d);
+        ticks.push(`<line class="aw-g-tick" x1="${a[0].toFixed(1)}" y1="${a[1].toFixed(1)}" x2="${b[0].toFixed(1)}" y2="${b[1].toFixed(1)}"/>`);
+      }
+      voice += ticks.join('');
+    }
+    return `<svg class="aw-effect-glyph-svg" viewBox="0 0 72 72" aria-hidden="true" focusable="false">
+      ${voice}
+      <circle class="aw-g-ring" cx="${cx}" cy="${cy}" r="${R}"/>
+      <circle class="aw-g-hub" cx="${cx}" cy="${cy}" r="7"/>
+    </svg>`;
+  }
+
+  function markOwned(el) {
+    const S = Shared || globalThis.AnchorWheelNavShared;
+    if (S?.markNode) return S.markNode(el);
+    el.setAttribute('data-aw-owned', '1');
+    el.setAttribute('data-omni-ignore', '1');
+    el.setAttribute('data-prism-ignore', '1');
+    return el;
+  }
+
+  // ───────────────────────── Live interactive mini-wheel preview ─────────────────────────
+  const MINI_SECTORS = 6;
+  const MINI_R_IN = 46;
+  const MINI_R_OUT = 152;
+
+  function miniSectorPath(rIn, rOut, a0, a1) {
+    const gap = 1.6;
+    const s = a0 + gap / 2;
+    const e = a1 - gap / 2;
+    const p = (r, deg) => polarXY(172, 172, r, deg - 90);
+    const large = e - s > 180 ? 1 : 0;
+    return `M ${fmtPt(p(rOut, s))} A ${rOut} ${rOut} 0 ${large} 1 ${fmtPt(p(rOut, e))} L ${fmtPt(p(rIn, e))} A ${rIn} ${rIn} 0 ${large} 0 ${fmtPt(p(rIn, s))} Z`;
+  }
+
+  /**
+   * Mounts the REAL `mountWheelSoundwave` engine on a miniature wheel so users feel every effect,
+   * theme and tier live before saving. Returns { update(), destroy() }; destroy cancels every rAF.
+   */
+  function createAppearancePreview(hostEl, cfg) {
+    const doc = cfg.document;
+    const win = doc.defaultView || globalThis;
+    const wrap = hostEl?.querySelector?.('.aw-appear-stage-wrap');
+    if (!wrap) return null;
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const reduced = Boolean(win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+
+    const stage = markOwned(doc.createElement('div'));
+    stage.className = 'aw-appear-stage';
+    stage.setAttribute('data-aw-soundwave', '1');
+    const svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 344 344');
+    svg.setAttribute('class', 'aw-wheel-svg');
+    svg.setAttribute('aria-hidden', 'true');
+    const step = 360 / MINI_SECTORS;
+    const sectorEls = [];
+    for (let i = 0; i < MINI_SECTORS; i++) {
+      const a0 = i * step - step / 2;
+      const a1 = a0 + step;
+      const pathEl = doc.createElementNS(SVG_NS, 'path');
+      pathEl.setAttribute('d', miniSectorPath(MINI_R_IN + 4, MINI_R_OUT, a0, a1));
+      pathEl.setAttribute('data-aw-a0', String(a0));
+      pathEl.setAttribute('data-aw-a1', String(a1));
+      pathEl.setAttribute('data-aw-gap', '1.6');
+      pathEl.setAttribute('data-aw-rin', String(MINI_R_IN + 4));
+      pathEl.setAttribute('data-aw-rout', String(MINI_R_OUT));
+      pathEl.setAttribute('class', 'aw-wheel-sector');
+      if (i === 4) pathEl.setAttribute('data-empty', '1');
+      svg.appendChild(pathEl);
+      sectorEls.push(pathEl);
+    }
+    const hubEl = doc.createElementNS(SVG_NS, 'circle');
+    hubEl.setAttribute('cx', '172');
+    hubEl.setAttribute('cy', '172');
+    hubEl.setAttribute('r', String(MINI_R_IN));
+    hubEl.setAttribute('class', 'aw-wheel-hub');
+    svg.appendChild(hubEl);
+    stage.appendChild(svg);
+    wrap.appendChild(stage);
+
+    let scale = 0.5;
+    function syncScale() {
+      const w = wrap.clientWidth || 220;
+      // Crests never exceed rOuter + 20px (radius 192 of the 440 canvas), so 400px fits the full silhouette.
+      scale = Math.max(0.34, Math.min(0.66, (w - 4) / 400));
+      stage.style.setProperty('--aw-mini-scale', scale.toFixed(4));
+    }
+    syncScale();
+
+    function applyTheme() {
+      const raw = cfg.getThemeAttr?.() || '';
+      if (raw) wrap.setAttribute('data-aw-theme', raw);
+      else wrap.removeAttribute('data-aw-theme');
+    }
+    applyTheme();
+
+    const SW = globalThis.AnchorWheelSoundwave;
+    let inst = null;
+    if (SW?.mountWheelSoundwave) {
+      try {
+        inst = SW.mountWheelSoundwave(stage, {
+          document: doc,
+          svgEl: svg,
+          rInner: MINI_R_IN,
+          rOuter: MINI_R_OUT,
+          getScale: () => scale,
+          getTheme: () => cfg.getPaletteTheme(),
+          effectStyle: cfg.getEffect(),
+          motionLevel: cfg.getLevel(),
+        });
+        inst?.setEffectStyle?.(cfg.getEffect());
+        inst?.setMotionLevel?.(cfg.getLevel());
+      } catch {
+        inst = null;
+      }
+    }
+    if (!inst) wrap.setAttribute('data-aw-static', '1');
+
+    let destroyed = false;
+    let ghostRaf = 0;
+    let ghostTimer = 0;
+    let ghostStart = 0;
+    let userInside = false;
+
+    function setActiveFromOffset(dx, dy) {
+      const d = Math.hypot(dx, dy) / scale;
+      let idx = -1;
+      if (d > MINI_R_IN + 4 && d < MINI_R_OUT + 26) {
+        const deg = (((Math.atan2(dy, dx) * 180) / Math.PI + 90) % 360 + 360) % 360;
+        idx = Math.floor(((deg + step / 2) % 360) / step);
+      }
+      sectorEls.forEach((el, i) => {
+        if (i === idx && el.getAttribute('data-empty') !== '1') el.setAttribute('data-active', '1');
+        else el.removeAttribute('data-active');
+      });
+      if (d <= MINI_R_IN) hubEl.setAttribute('data-active', '1');
+      else hubEl.removeAttribute('data-active');
+    }
+
+    function pointAt(dx, dy) {
+      inst?.setPointerOffset?.(dx, dy);
+      setActiveFromOffset(dx, dy);
+    }
+
+    function stopGhost() {
+      if (ghostRaf) win.cancelAnimationFrame?.(ghostRaf);
+      ghostRaf = 0;
+      if (ghostTimer) win.clearTimeout(ghostTimer);
+      ghostTimer = 0;
+    }
+
+    function ghostTick() {
+      ghostRaf = 0;
+      if (destroyed || userInside || !wrap.isConnected) return;
+      const t = (Date.now() - ghostStart) / 1000;
+      const ang = -Math.PI / 2 + t * 0.72;
+      const rr = (0.6 + 0.32 * Math.sin(t * 0.83)) * MINI_R_OUT * scale;
+      pointAt(Math.cos(ang) * rr, Math.sin(ang) * rr);
+      ghostRaf = win.requestAnimationFrame(ghostTick);
+    }
+
+    function scheduleGhost(delayMs) {
+      stopGhost();
+      if (destroyed || reduced || !inst || cfg.getLevel() === 'off' || typeof win.requestAnimationFrame !== 'function') return;
+      ghostTimer = win.setTimeout(() => {
+        ghostTimer = 0;
+        if (destroyed || userInside) return;
+        ghostStart = Date.now();
+        ghostRaf = win.requestAnimationFrame(ghostTick);
+      }, delayMs);
+    }
+
+    function stageOffset(ev) {
+      const r = wrap.getBoundingClientRect();
+      return [ev.clientX - (r.left + r.width / 2), ev.clientY - (r.top + r.height / 2)];
+    }
+
+    const onMove = (ev) => {
+      userInside = true;
+      stopGhost();
+      const [dx, dy] = stageOffset(ev);
+      pointAt(dx, dy);
+    };
+    const onLeave = () => {
+      userInside = false;
+      pointAt(0, 0);
+      scheduleGhost(900);
+    };
+    wrap.addEventListener('pointermove', onMove);
+    wrap.addEventListener('pointerdown', onMove);
+    wrap.addEventListener('pointerleave', onLeave);
+
+    let ro = null;
+    if (typeof win.ResizeObserver === 'function') {
+      ro = new win.ResizeObserver(() => syncScale());
+      ro.observe(wrap);
+    }
+
+    scheduleGhost(320);
+
+    return {
+      update() {
+        if (destroyed) return;
+        applyTheme();
+        const level = cfg.getLevel();
+        wrap.setAttribute('data-level', level);
+        inst?.setEffectStyle?.(cfg.getEffect());
+        inst?.setMotionLevel?.(level);
+        if (level === 'off') {
+          stopGhost();
+        } else if (!userInside && !ghostRaf && !ghostTimer) {
+          scheduleGhost(200);
+        }
+      },
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        stopGhost();
+        try { ro?.disconnect(); } catch {}
+        wrap.removeEventListener('pointermove', onMove);
+        wrap.removeEventListener('pointerdown', onMove);
+        wrap.removeEventListener('pointerleave', onLeave);
+        try { inst?.destroy?.(); } catch {}
+        inst = null;
+        try { stage.remove(); } catch {}
+      },
+    };
+  }
+
+  // ───────────────────────── Unified custom optical select popover (aw-cselect) ─────────────────────────
+  const CSELECT_CHEVRON =
+    '<svg class="aw-cselect-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 6.2 8 10l4-3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const CSELECT_CHECK =
+    '<svg class="aw-cselect-check" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 8.4 6.6 11.4 12.5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  let activeCselect = null;
+  let cselectSeq = 1;
+
+  function findPropDescriptor(el, prop) {
+    let proto = Object.getPrototypeOf(el);
+    while (proto) {
+      const d = Object.getOwnPropertyDescriptor(proto, prop);
+      if (d) return d;
+      proto = Object.getPrototypeOf(proto);
+    }
+    return null;
+  }
+
+  /** Closes whichever custom select popover is open. Returns true when one was closed. */
+  function closeAllCustomSelects() {
+    if (!activeCselect) return false;
+    try {
+      activeCselect.close({ restoreFocus: false });
+    } catch {
+      activeCselect = null;
+    }
+    return true;
+  }
+
+  /**
+   * Enhances a native <select> into a themed trigger + body-portal floating popover while keeping the
+   * native element in the DOM (visually hidden). `.value` / `.selectedIndex` writes and standard
+   * `change` events stay fully bidirectional, so existing listeners and programmatic updates keep working.
+   */
+  function enhanceSelect(selectEl, opts = {}) {
+    if (!selectEl || String(selectEl.tagName).toUpperCase() !== 'SELECT') return null;
+    if (selectEl.__awCselect) {
+      selectEl.__awCselect.refresh();
+      return selectEl.__awCselect;
+    }
+    if (selectEl.multiple || Number(selectEl.size) > 1 || selectEl.getAttribute('data-aw-cselect') === 'off') return null;
+
+    const doc = selectEl.ownerDocument || document;
+    const win = doc.defaultView || globalThis;
+    const uid = cselectSeq++;
+    const listId = `aw-cselect-list-${uid}`;
+    const EventCtor = win.Event || Event;
+    const reduced = Boolean(win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+
+    const trigger = markOwned(doc.createElement('button'));
+    trigger.type = 'button';
+    const keepClasses = Array.from(selectEl.classList).filter((c) => c !== 'aw-reactive-ctrl' && c !== 'aw-cselect-native');
+    trigger.className = ['aw-cselect-trigger', ...keepClasses].join(' ');
+    if (selectEl.style.width) trigger.style.width = selectEl.style.width;
+    if (selectEl.style.minWidth) trigger.style.minWidth = selectEl.style.minWidth;
+    if (selectEl.style.maxWidth) trigger.style.maxWidth = selectEl.style.maxWidth;
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', listId);
+    if (selectEl.id) trigger.setAttribute('data-aw-cselect-for', selectEl.id);
+    const ariaLabel =
+      selectEl.getAttribute('aria-label') ||
+      selectEl.getAttribute('title') ||
+      (selectEl.id && doc.querySelector?.(`label[for="${selectEl.id}"]`)?.textContent?.trim()) ||
+      '';
+    if (ariaLabel) trigger.setAttribute('aria-label', ariaLabel);
+    trigger.innerHTML = `<span class="aw-cselect-label"></span>${CSELECT_CHEVRON}`;
+    const labelEl = trigger.querySelector('.aw-cselect-label');
+
+    const prevTabIndex = selectEl.getAttribute('tabindex');
+    const prevAriaHidden = selectEl.getAttribute('aria-hidden');
+    selectEl.classList.add('aw-cselect-native');
+    selectEl.setAttribute('tabindex', '-1');
+    selectEl.setAttribute('aria-hidden', 'true');
+    selectEl.insertAdjacentElement('afterend', trigger);
+
+    let pop = null;
+    let listEl = null;
+    let highlight = -1;
+    let leavingTimer = 0;
+
+    function selectedOption() {
+      return selectEl.options[selectEl.selectedIndex] || null;
+    }
+
+    function refresh() {
+      const opt = selectedOption();
+      const text = opt ? String(opt.textContent || '').trim() : '';
+      labelEl.textContent = text;
+      trigger.title = text;
+      trigger.disabled = Boolean(selectEl.disabled);
+      trigger.hidden = Boolean(selectEl.hidden);
+      if (pop) renderItems();
+    }
+
+    const valueDesc = findPropDescriptor(selectEl, 'value');
+    const idxDesc = findPropDescriptor(selectEl, 'selectedIndex');
+    try {
+      if (valueDesc?.get && valueDesc?.set) {
+        Object.defineProperty(selectEl, 'value', {
+          configurable: true,
+          enumerable: Boolean(valueDesc.enumerable),
+          get() {
+            return valueDesc.get.call(this);
+          },
+          set(v) {
+            valueDesc.set.call(this, v);
+            refresh();
+          },
+        });
+      }
+      if (idxDesc?.get && idxDesc?.set) {
+        Object.defineProperty(selectEl, 'selectedIndex', {
+          configurable: true,
+          enumerable: Boolean(idxDesc.enumerable),
+          get() {
+            return idxDesc.get.call(this);
+          },
+          set(v) {
+            idxDesc.set.call(this, v);
+            refresh();
+          },
+        });
+      }
+    } catch {}
+
+    let mo = null;
+    if (typeof win.MutationObserver === 'function') {
+      mo = new win.MutationObserver(() => refresh());
+      mo.observe(selectEl, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['disabled', 'hidden', 'label', 'selected'] });
+    }
+    const onNativeChange = () => refresh();
+    const onNativeFocus = () => {
+      try { trigger.focus({ preventScroll: true }); } catch {}
+    };
+    selectEl.addEventListener('change', onNativeChange);
+    selectEl.addEventListener('input', onNativeChange);
+    selectEl.addEventListener('focus', onNativeFocus);
+
+    function renderItems() {
+      if (!listEl) return;
+      listEl.innerHTML = '';
+      const appendOption = (opt) => {
+        const i = Array.prototype.indexOf.call(selectEl.options, opt);
+        const item = markOwned(doc.createElement('div'));
+        item.className = 'aw-cselect-opt';
+        item.id = `${listId}-o${i}`;
+        item.setAttribute('role', 'option');
+        item.setAttribute('data-index', String(i));
+        item.setAttribute('data-value', opt.value);
+        const sel = i === selectEl.selectedIndex;
+        item.setAttribute('aria-selected', sel ? 'true' : 'false');
+        if (opt.disabled) item.setAttribute('aria-disabled', 'true');
+        item.innerHTML = `<span class="aw-cselect-opt-label"></span>${CSELECT_CHECK}`;
+        item.querySelector('.aw-cselect-opt-label').textContent = String(opt.textContent || '').trim();
+        item.addEventListener('mousemove', () => {
+          if (highlight !== i) {
+            highlight = i;
+            updateHighlight(false);
+          }
+        });
+        item.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          choose(i);
+        });
+        listEl.appendChild(item);
+      };
+      for (const child of Array.from(selectEl.children)) {
+        if (String(child.tagName).toUpperCase() === 'OPTGROUP') {
+          const gl = doc.createElement('div');
+          gl.className = 'aw-cselect-group';
+          gl.textContent = child.getAttribute('label') || '';
+          listEl.appendChild(gl);
+          Array.from(child.children).forEach(appendOption);
+        } else if (String(child.tagName).toUpperCase() === 'OPTION') {
+          appendOption(child);
+        }
+      }
+      updateHighlight(false);
+    }
+
+    function updateHighlight(scrollIntoView) {
+      if (!listEl) return;
+      let activeEl = null;
+      listEl.querySelectorAll('.aw-cselect-opt').forEach((el) => {
+        const on = Number(el.getAttribute('data-index')) === highlight;
+        el.setAttribute('data-highlight', on ? '1' : '0');
+        if (on) activeEl = el;
+      });
+      if (activeEl) {
+        trigger.setAttribute('aria-activedescendant', activeEl.id);
+        if (scrollIntoView) {
+          try { activeEl.scrollIntoView({ block: 'nearest' }); } catch {}
+        }
+      } else {
+        trigger.removeAttribute('aria-activedescendant');
+      }
+    }
+
+    function moveHighlight(delta) {
+      const n = selectEl.options.length;
+      if (!n) return;
+      let i = highlight < 0 ? selectEl.selectedIndex : highlight;
+      for (let tries = 0; tries < n; tries++) {
+        i = Math.max(0, Math.min(n - 1, i + delta));
+        if (!selectEl.options[i]?.disabled) break;
+        if ((delta > 0 && i === n - 1) || (delta < 0 && i === 0)) break;
+      }
+      if (selectEl.options[i] && !selectEl.options[i].disabled) {
+        highlight = i;
+        updateHighlight(true);
+      }
+    }
+
+    function choose(i) {
+      const opt = selectEl.options[i];
+      if (!opt || opt.disabled) return;
+      const changed = selectEl.selectedIndex !== i;
+      selectEl.selectedIndex = i;
+      close({ restoreFocus: true });
+      if (changed) {
+        selectEl.dispatchEvent(new EventCtor('input', { bubbles: true }));
+        selectEl.dispatchEvent(new EventCtor('change', { bubbles: true }));
+      }
+    }
+
+    function position() {
+      if (!pop || !listEl) return;
+      const r = trigger.getBoundingClientRect();
+      const vw = win.innerWidth || doc.documentElement.clientWidth || 800;
+      const vh = win.innerHeight || doc.documentElement.clientHeight || 600;
+      const margin = 8;
+      const gap = 6;
+      if (r.bottom < 0 || r.top > vh || (r.width === 0 && r.height === 0)) {
+        close({ restoreFocus: false });
+        return;
+      }
+      pop.style.minWidth = `${Math.max(Math.round(r.width), 150)}px`;
+      pop.style.maxWidth = `${Math.max(160, vw - margin * 2)}px`;
+      listEl.style.maxHeight = 'none';
+      const natural = Math.min(listEl.scrollHeight + 10, 340);
+      const below = vh - r.bottom - margin - gap;
+      const above = r.top - margin - gap;
+      const placeBelow = below >= Math.min(natural, 220) || below >= above;
+      const avail = Math.max(96, placeBelow ? below : above);
+      const h = Math.min(natural, avail);
+      listEl.style.maxHeight = `${Math.max(60, h - 10)}px`;
+      const popW = pop.offsetWidth;
+      const left = Math.max(margin, Math.min(r.left, vw - popW - margin));
+      const top = placeBelow ? r.bottom + gap : Math.max(margin, r.top - gap - pop.offsetHeight);
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+      pop.setAttribute('data-placement', placeBelow ? 'bottom' : 'top');
+    }
+
+    function stopKey(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+    }
+
+    function onWinKeyDown(e) {
+      if (!pop) return;
+      const k = e.key;
+      if (k === 'Escape') {
+        stopKey(e);
+        close({ restoreFocus: true });
+      } else if (k === 'Tab') {
+        close({ restoreFocus: false });
+      } else if (k === 'ArrowDown' || k === 'ArrowUp') {
+        stopKey(e);
+        moveHighlight(k === 'ArrowDown' ? 1 : -1);
+      } else if (k === 'Home' || k === 'End') {
+        stopKey(e);
+        highlight = k === 'Home' ? -1 : selectEl.options.length;
+        moveHighlight(k === 'Home' ? 1 : -1);
+      } else if (k === 'Enter' || k === ' ') {
+        stopKey(e);
+        if (highlight >= 0) choose(highlight);
+        else close({ restoreFocus: true });
+      }
+    }
+
+    function onDocPointerDown(e) {
+      if (!pop) return;
+      const t = e.target;
+      if (pop.contains(t) || trigger.contains(t)) return;
+      close({ restoreFocus: false });
+    }
+
+    function onScroll(e) {
+      if (!pop) return;
+      if (e.target && e.target !== doc && pop.contains(e.target)) return;
+      position();
+    }
+
+    function onResize() {
+      position();
+    }
+
+    function open() {
+      if (trigger.disabled || selectEl.disabled || pop) return;
+      if (activeCselect && activeCselect !== ctrl) activeCselect.close({ restoreFocus: false });
+      if (leavingTimer) {
+        win.clearTimeout(leavingTimer);
+        leavingTimer = 0;
+      }
+      doc.querySelectorAll(`.aw-cselect-pop[data-aw-cselect-owner="${uid}"]`).forEach((n) => n.remove());
+      pop = markOwned(doc.createElement('div'));
+      pop.className = 'aw-cselect-pop';
+      pop.id = listId;
+      pop.setAttribute('role', 'listbox');
+      pop.setAttribute('data-aw-cselect-owner', String(uid));
+      if (ariaLabel) pop.setAttribute('aria-label', ariaLabel);
+      const themeHost = selectEl.closest?.('[data-aw-theme]') || opts.themeHost || null;
+      const themeVal = themeHost?.getAttribute?.('data-aw-theme') || doc.documentElement?.getAttribute?.('data-aw-theme') || '';
+      if (themeVal) pop.setAttribute('data-aw-theme', themeVal);
+      pop.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      pop.addEventListener('click', (e) => e.stopPropagation());
+      listEl = doc.createElement('div');
+      listEl.className = 'aw-cselect-list';
+      pop.appendChild(listEl);
+      highlight = selectEl.selectedIndex;
+      renderItems();
+      try { trigger.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
+      (opts.portalRoot || doc.body || doc.documentElement).appendChild(pop);
+      trigger.setAttribute('aria-expanded', 'true');
+      trigger.setAttribute('data-open', '1');
+      activeCselect = ctrl;
+      doc.addEventListener('pointerdown', onDocPointerDown, true);
+      win.addEventListener('keydown', onWinKeyDown, true);
+      win.addEventListener('resize', onResize);
+      doc.addEventListener('scroll', onScroll, true);
+      position();
+      if (pop) updateHighlight(true);
+    }
+
+    function close({ restoreFocus = false } = {}) {
+      if (!pop) return;
+      doc.removeEventListener('pointerdown', onDocPointerDown, true);
+      win.removeEventListener('keydown', onWinKeyDown, true);
+      win.removeEventListener('resize', onResize);
+      doc.removeEventListener('scroll', onScroll, true);
+      const p = pop;
+      pop = null;
+      listEl = null;
+      highlight = -1;
+      trigger.setAttribute('aria-expanded', 'false');
+      trigger.removeAttribute('data-open');
+      trigger.removeAttribute('aria-activedescendant');
+      if (activeCselect === ctrl) activeCselect = null;
+      if (reduced) {
+        p.remove();
+      } else {
+        p.setAttribute('data-leaving', '1');
+        leavingTimer = win.setTimeout(() => {
+          leavingTimer = 0;
+          try { p.remove(); } catch {}
+        }, 120);
+      }
+      if (restoreFocus) {
+        try { trigger.focus({ preventScroll: true }); } catch {}
+      }
+    }
+
+    trigger.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (pop) close({ restoreFocus: false });
+      else open();
+    });
+    trigger.addEventListener('keydown', (e) => {
+      if (pop) return;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        open();
+      }
+    });
+
+    const ctrl = {
+      selectEl,
+      trigger,
+      refresh,
+      open,
+      close,
+      isOpen: () => Boolean(pop),
+      destroy() {
+        close({ restoreFocus: false });
+        try { mo?.disconnect(); } catch {}
+        selectEl.removeEventListener('change', onNativeChange);
+        selectEl.removeEventListener('input', onNativeChange);
+        selectEl.removeEventListener('focus', onNativeFocus);
+        try {
+          delete selectEl.value;
+          delete selectEl.selectedIndex;
+        } catch {}
+        selectEl.classList.remove('aw-cselect-native');
+        if (prevTabIndex === null) selectEl.removeAttribute('tabindex');
+        else selectEl.setAttribute('tabindex', prevTabIndex);
+        if (prevAriaHidden === null) selectEl.removeAttribute('aria-hidden');
+        else selectEl.setAttribute('aria-hidden', prevAriaHidden);
+        try { trigger.remove(); } catch {}
+        delete selectEl.__awCselect;
+      },
+    };
+    selectEl.__awCselect = ctrl;
+    refresh();
+    return ctrl;
+  }
+
+  /** Enhances every eligible <select> under rootEl (opt out per element with data-aw-cselect="off"). */
+  function enhanceSelects(rootEl, opts = {}) {
+    if (!rootEl?.querySelectorAll) return [];
+    return Array.from(rootEl.querySelectorAll('select'))
+      .map((s) => enhanceSelect(s, opts))
+      .filter(Boolean);
+  }
+
   function createSettingsModal(options = {}) {
     const doc = options.document || document;
     const mountRoot = options.mountRoot || doc.body;
@@ -152,7 +1045,72 @@
     let hotkeyFeedback = '';
     let hotkeyFeedbackTimer = null;
     let advTriggerExpanded = false;
+    let previewCtrl = null;
+    const lastOnLevelByTheme = {};
 
+    function destroyPreview() {
+      if (!previewCtrl) return;
+      try { previewCtrl.destroy(); } catch {}
+      previewCtrl = null;
+    }
+
+    function ensureMotionDraft(d) {
+      if (!d) return;
+      if (!isPlainObject(d.wheelSoundwaveByTheme)) {
+        d.wheelSoundwaveByTheme = normalizeDraftSoundwaveByTheme(d, doc.defaultView);
+      }
+      if (!isPlainObject(d.wheelMotionLevelByTheme)) {
+        d.wheelMotionLevelByTheme = normalizeDraftMotionLevels(d, d.wheelSoundwaveByTheme, doc.defaultView);
+      }
+      for (const t of APPEAR_THEME_IDS) {
+        if (!MOTION_LEVELS.includes(d.wheelMotionLevelByTheme[t])) d.wheelMotionLevelByTheme[t] = DEFAULT_MOTION_BY_THEME[t];
+      }
+      const ids = getDynamicEffects().map((e) => e.id);
+      if (!ids.includes(d.wheelDynamicEffect)) d.wheelDynamicEffect = 'soundwave';
+    }
+
+    function currentThemeLevel(d = draft) {
+      if (!d) return 'off';
+      ensureMotionDraft(d);
+      return d.wheelMotionLevelByTheme[d.theme || 'auto'] || 'off';
+    }
+
+    /** Keeps legacy boolean fields 100% in sync with the per-theme 3-tier motion map. */
+    function syncLegacyFromLevels(d = draft) {
+      if (!d) return;
+      ensureMotionDraft(d);
+      for (const t of NON_SOUNDWAVE_THEMES) {
+        d.wheelSoundwaveByTheme[t] = d.wheelMotionLevelByTheme[t] !== 'off';
+      }
+      d.wheelMotionLevel = currentThemeLevel(d);
+      d.wheelSoundwaveEnabled = d.wheelMotionLevel !== 'off';
+    }
+
+    function setThemeLevel(themeId, level) {
+      if (!draft || !MOTION_LEVELS.includes(level)) return;
+      ensureMotionDraft(draft);
+      const prev = draft.wheelMotionLevelByTheme[themeId];
+      if (prev && prev !== 'off') lastOnLevelByTheme[themeId] = prev;
+      draft.wheelMotionLevelByTheme[themeId] = level;
+      syncLegacyFromLevels(draft);
+    }
+
+    function resolvePreviewThemeAttr() {
+      const t = draft?.theme || 'auto';
+      if (t !== 'auto') return t;
+      return backdropEl?.getAttribute?.('data-aw-theme') || '';
+    }
+
+    function resolvePreviewPaletteTheme() {
+      const attr = resolvePreviewThemeAttr();
+      if (attr && attr !== 'auto') return attr;
+      const hostTheme = currentCallbacks?.resolveHostTheme?.() || options.resolveHostTheme?.() || '';
+      if (hostTheme && hostTheme !== 'auto') return hostTheme;
+      const docTheme = doc.documentElement?.getAttribute?.('data-aw-theme') || '';
+      if (docTheme && docTheme !== 'auto') return docTheme;
+      const prefersLight = Boolean(doc.defaultView?.matchMedia?.('(prefers-color-scheme: light)')?.matches);
+      return prefersLight ? 'crystal' : 'obsidian';
+    }
     function clearHotkeyFeedback() {
       clearTimeout(hotkeyFeedbackTimer);
       hotkeyFeedbackTimer = null;
@@ -182,6 +1140,8 @@
     function close() {
       clearHotkeyFeedback();
       isRecordingHotkey = false;
+      closeAllCustomSelects();
+      destroyPreview();
       if (!backdropEl) return;
       doc.removeEventListener('keydown', onKeyDown, true);
       try { backdropEl.remove(); } catch {}
@@ -357,34 +1317,32 @@
       const prevTheme = draft.theme || 'auto';
       const themeSel = g('#aw-sm-theme');
       const swCheckbox = g('#aw-sm-soundwave');
-      if (!draft.wheelSoundwaveByTheme || typeof draft.wheelSoundwaveByTheme !== 'object') {
-        draft.wheelSoundwaveByTheme = normalizeDraftSoundwaveByTheme(draft, doc.defaultView);
-      }
+      ensureMotionDraft(draft);
+      // Legacy compat checkbox: on/off mirror of the current theme's motion tier (soundwave theme stays locked)
+      const applyCompatCheckbox = (t) => {
+        if (!swCheckbox || swCheckbox.disabled || t === 'soundwave') return;
+        const on = draft.wheelMotionLevelByTheme[t] !== 'off';
+        if (Boolean(swCheckbox.checked) !== on) {
+          setThemeLevel(t, swCheckbox.checked ? lastOnLevelByTheme[t] || 'full' : 'off');
+        }
+      };
       if (themeSel) {
         const nextTheme = themeSel.value || 'auto';
         if (nextTheme !== prevTheme) {
           draft.theme = nextTheme;
           applyThemePreview(draft.theme);
           if (swCheckbox) {
-            if (nextTheme === 'soundwave') {
-              swCheckbox.checked = true;
-              swCheckbox.disabled = true;
-            } else {
-              const remembered = Boolean(draft.wheelSoundwaveByTheme[nextTheme]);
-              swCheckbox.disabled = false;
-              swCheckbox.checked = remembered;
-            }
+            swCheckbox.disabled = nextTheme === 'soundwave';
+            swCheckbox.checked = draft.wheelMotionLevelByTheme[nextTheme] !== 'off';
           }
         } else {
           applyThemePreview(draft.theme);
-          if (swCheckbox && nextTheme !== 'soundwave' && !swCheckbox.disabled) {
-            draft.wheelSoundwaveByTheme[nextTheme] = Boolean(swCheckbox.checked);
-          }
+          applyCompatCheckbox(nextTheme);
         }
-      } else if (swCheckbox && prevTheme !== 'soundwave' && !swCheckbox.disabled) {
-        draft.wheelSoundwaveByTheme[prevTheme] = Boolean(swCheckbox.checked);
+      } else {
+        applyCompatCheckbox(prevTheme);
       }
-      draft.wheelSoundwaveEnabled = isSoundwaveCheckedForDraft(draft);
+      syncLegacyFromLevels(draft);
       if (g('#aw-sm-extra')) {
         draft.extraScanDirs = String(g('#aw-sm-extra').value || '')
           .split(/[,;\n]/)
@@ -498,18 +1456,12 @@
       if (layoutSlotsReset) {
         layoutSlotsReset.hidden = isDefaultLayoutSlots(draft.mainChatLayoutSlots);
       }
-      const swSub = modalEl.querySelector('#aw-sm-soundwave-sub');
-      if (swSub) {
-        swSub.textContent =
-          draft.theme === 'soundwave'
-            ? '「音浪圆球」主题下默认开启且无法关闭；切换到其他主题时会按主题独立记忆开关状态'
-            : '默认关闭（按主题独立记忆）：呼出轮盘后圆心保持平稳动态，光标偏向哪一侧即在对应方向涌起音浪';
-      }
       const swCtrl = modalEl.querySelector('#aw-sm-soundwave');
       if (swCtrl) {
         swCtrl.disabled = draft.theme === 'soundwave';
-        swCtrl.checked = isSoundwaveCheckedForDraft(draft);
+        swCtrl.checked = currentThemeLevel() !== 'off';
       }
+      refreshAppearanceStudio(modalEl);
 
       const focusHintEl = modalEl.querySelector('#aw-sm-focus-hint');
       if (focusHintEl) {
@@ -589,6 +1541,213 @@
           trCol.innerHTML = S.renderModeGuideSvg('ae_tree', draft);
         }
       }
+    }
+
+    // ───────────── Appearance Studio (界面外观) ─────────────
+    function themeBadgeFor(level) {
+      if (level === 'full') return { text: '动态', tone: 'full' };
+      if (level === 'lite') return { text: '轻巧', tone: 'lite' };
+      return null;
+    }
+
+    function buildAppearanceStudioHtml(s) {
+      ensureMotionDraft(s);
+      const levels = s.wheelMotionLevelByTheme;
+      const effects = getDynamicEffects();
+      const themeOpts = THEME_META.map(
+        (t) => `<option value="${t.id}" ${s.theme === t.id ? 'selected' : ''}>${t.name}</option>`
+      ).join('');
+      return `
+        <div class="aw-settings-group aw-appear-studio" id="aw-sm-appearance">
+          <div class="aw-settings-group-title">界面外观</div>
+          <div class="aw-appear-layout">
+            <div class="aw-appear-main">
+              <div class="aw-appear-sub"><span>主题配色</span><em>点选即可实时预览，保存后全局生效</em></div>
+              <div class="aw-theme-grid" role="radiogroup" aria-label="界面主题">
+                ${THEME_META.map((t) => {
+                  const lv = levels[t.id] || 'off';
+                  const badge = themeBadgeFor(lv);
+                  return `
+                  <button type="button" class="aw-theme-card" role="radio" aria-checked="false" data-aw-theme-card="${t.id}" data-level="${lv}">
+                    <span class="aw-theme-preview" data-swatch-level="${lv}">${themeSwatchSvg(t, lv)}</span>
+                    <span class="aw-theme-meta">
+                      <span class="aw-theme-name">
+                        <span class="aw-theme-name-text">${t.name}</span>
+                        <span class="aw-theme-tag" data-tone="${badge ? badge.tone : ''}" ${badge ? '' : 'hidden'}>${badge ? badge.text : ''}</span>
+                      </span>
+                      <span class="aw-theme-desc">${t.desc}</span>
+                    </span>
+                    <span class="aw-theme-check" aria-hidden="true">${CSELECT_CHECK}</span>
+                  </button>`;
+                }).join('')}
+              </div>
+
+              <div class="aw-appear-sub"><span>轮盘动态样式</span><em>三种动态共用同一套轮盘造型，只是律动方式不同</em></div>
+              <div class="aw-effect-grid" role="radiogroup" aria-label="轮盘动态样式">
+                ${effects.map((e) => `
+                  <button type="button" class="aw-effect-card" role="radio" aria-checked="false" data-aw-effect-card="${e.id}">
+                    <span class="aw-effect-glyph">${effectGlyphSvg(e.id)}</span>
+                    <span class="aw-effect-meta">
+                      <strong>${e.name}</strong>
+                      <span>${e.desc}</span>
+                    </span>
+                  </button>`).join('')}
+              </div>
+
+              <div class="aw-motion-tier-row">
+                <div class="aw-motion-tier-text">
+                  <strong id="aw-sm-tier-label">动态强度</strong>
+                  <span id="aw-sm-tier-explain"></span>
+                </div>
+                <div class="aw-tier-seg" role="radiogroup" aria-label="动态强度">
+                  ${MOTION_LEVELS.map((lv) => `<button type="button" class="aw-tier-btn" role="radio" aria-checked="false" data-aw-motion-tier="${lv}">${MOTION_TIER_META[lv].label}</button>`).join('')}
+                </div>
+              </div>
+            </div>
+
+            <div class="aw-appear-preview" aria-label="轮盘实时预览">
+              <div class="aw-appear-stage-wrap" id="aw-sm-appear-stage"></div>
+              <div class="aw-appear-caption">
+                <strong id="aw-sm-appear-status"></strong>
+                <span>把光标移到轮盘上，看看偏向不同方向时的动态</span>
+              </div>
+            </div>
+          </div>
+          <div class="aw-appear-compat" aria-hidden="true">
+            <select id="aw-sm-theme" class="aw-select aw-reactive-ctrl" data-aw-cselect="off" tabindex="-1">${themeOpts}</select>
+            <input type="checkbox" id="aw-sm-soundwave" class="aw-reactive-ctrl" tabindex="-1" ${currentThemeLevel(s) !== 'off' ? 'checked' : ''} ${s.theme === 'soundwave' ? 'disabled' : ''} />
+          </div>
+        </div>
+      `;
+    }
+
+    function refreshAppearanceStudio(modalEl) {
+      const studio = modalEl?.querySelector?.('#aw-sm-appearance');
+      if (!studio || !draft) return;
+      ensureMotionDraft(draft);
+      const theme = draft.theme || 'auto';
+      const levels = draft.wheelMotionLevelByTheme;
+      const level = levels[theme] || 'off';
+      const effect = draft.wheelDynamicEffect;
+      const themeMeta = THEME_META.find((t) => t.id === theme) || THEME_META[0];
+      const effectMeta = getDynamicEffects().find((e) => e.id === effect) || getDynamicEffects()[0];
+
+      studio.setAttribute('data-level', level);
+      studio.querySelectorAll('[data-aw-theme-card]').forEach((card) => {
+        const id = card.getAttribute('data-aw-theme-card');
+        const on = id === theme;
+        card.setAttribute('aria-checked', on ? 'true' : 'false');
+        card.setAttribute('data-active', on ? '1' : '0');
+        card.tabIndex = on ? 0 : -1;
+        const lv = levels[id] || 'off';
+        card.setAttribute('data-level', lv);
+        const tag = card.querySelector('.aw-theme-tag');
+        const badge = themeBadgeFor(lv);
+        if (tag) {
+          tag.hidden = !badge;
+          tag.textContent = badge ? badge.text : '';
+          tag.setAttribute('data-tone', badge ? badge.tone : '');
+        }
+        const pv = card.querySelector('.aw-theme-preview');
+        if (pv && pv.getAttribute('data-swatch-level') !== lv) {
+          const meta = THEME_META.find((t) => t.id === id);
+          if (meta) {
+            pv.innerHTML = themeSwatchSvg(meta, lv);
+            pv.setAttribute('data-swatch-level', lv);
+          }
+        }
+      });
+      studio.querySelectorAll('[data-aw-effect-card]').forEach((card) => {
+        const on = card.getAttribute('data-aw-effect-card') === effect;
+        card.setAttribute('aria-checked', on ? 'true' : 'false');
+        card.setAttribute('data-active', on ? '1' : '0');
+        card.setAttribute('data-dim', level === 'off' ? '1' : '0');
+        card.tabIndex = on ? 0 : -1;
+      });
+      studio.querySelectorAll('[data-aw-motion-tier]').forEach((btn) => {
+        const on = btn.getAttribute('data-aw-motion-tier') === level;
+        btn.setAttribute('aria-checked', on ? 'true' : 'false');
+        btn.setAttribute('data-active', on ? '1' : '0');
+        btn.tabIndex = on ? 0 : -1;
+      });
+      const tierLabel = studio.querySelector('#aw-sm-tier-label');
+      if (tierLabel) tierLabel.textContent = `动态强度（${themeMeta.name}）`;
+      const explain = studio.querySelector('#aw-sm-tier-explain');
+      if (explain) {
+        explain.textContent = `${MOTION_TIER_META[level].hint}每个主题会分别记住自己的强度。`;
+      }
+      const status = studio.querySelector('#aw-sm-appear-status');
+      if (status) {
+        status.textContent =
+          level === 'off'
+            ? `${themeMeta.name} · 动态已关闭`
+            : `${themeMeta.name} · ${effectMeta.name} · ${MOTION_TIER_META[level].label}`;
+      }
+      previewCtrl?.update();
+    }
+
+    function bindAppearanceStudio(modalEl) {
+      const studio = modalEl.querySelector('#aw-sm-appearance');
+      if (!studio) return;
+
+      const pickTheme = (id) => {
+        const sel = modalEl.querySelector('#aw-sm-theme');
+        if (!sel || !THEME_META.some((t) => t.id === id)) return;
+        if (sel.value !== id) {
+          sel.value = id;
+          sel.dispatchEvent(new (doc.defaultView?.Event || Event)('change', { bubbles: true }));
+        } else {
+          updateLiveGuides(modalEl);
+        }
+      };
+      const pickEffect = (id) => {
+        if (!draft) return;
+        syncDraftFromDom(modalEl);
+        draft.wheelDynamicEffect = id;
+        if (currentThemeLevel() === 'off') setThemeLevel(draft.theme || 'auto', lastOnLevelByTheme[draft.theme || 'auto'] || 'full');
+        syncLegacyFromLevels(draft);
+        updateLiveGuides(modalEl);
+      };
+      const pickTier = (lv) => {
+        if (!draft) return;
+        syncDraftFromDom(modalEl);
+        setThemeLevel(draft.theme || 'auto', lv);
+        updateLiveGuides(modalEl);
+      };
+
+      // Roving arrow-key navigation within each radiogroup
+      const roving = (selector, attr, pick) => {
+        const items = Array.from(studio.querySelectorAll(selector));
+        items.forEach((el, idx) => {
+          el.addEventListener('click', (e) => {
+            e.stopPropagation();
+            stopHotkeyRecording(modalEl);
+            pick(el.getAttribute(attr));
+          });
+          el.addEventListener('keydown', (e) => {
+            const dir = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+            if (!dir) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const next = items[(idx + dir + items.length) % items.length];
+            pick(next.getAttribute(attr));
+            next.focus();
+          });
+        });
+      };
+      roving('[data-aw-theme-card]', 'data-aw-theme-card', pickTheme);
+      roving('[data-aw-effect-card]', 'data-aw-effect-card', pickEffect);
+      roving('[data-aw-motion-tier]', 'data-aw-motion-tier', pickTier);
+
+      destroyPreview();
+      previewCtrl = createAppearancePreview(studio.querySelector('.aw-appear-preview'), {
+        document: doc,
+        getThemeAttr: () => resolvePreviewThemeAttr(),
+        getPaletteTheme: () => resolvePreviewPaletteTheme(),
+        getEffect: () => draft?.wheelDynamicEffect || 'soundwave',
+        getLevel: () => currentThemeLevel(),
+      });
+      refreshAppearanceStudio(modalEl);
     }
 
     function buildCategoryRuleRowsHtml() {
@@ -902,6 +2061,9 @@
       if (!backdropEl || !draft) return;
       const modal = backdropEl.querySelector('.aw-settings-modal');
       if (!modal) return;
+      closeAllCustomSelects();
+      destroyPreview();
+      ensureMotionDraft(draft);
 
       const s = draft;
       const evicted = Array.isArray(currentCallbacks?.evicted) ? currentCallbacks.evicted : [];
@@ -1173,31 +2335,7 @@
         `;
       } else {
         tabBody = `
-          <div class="aw-settings-group">
-            <div class="aw-settings-group-title">界面外观</div>
-            <div class="aw-form-row">
-              <div class="aw-form-label"><strong>界面主题（适配 obsidian-prism）</strong><span>切换后立即实时预览配色效果</span></div>
-              <select id="aw-sm-theme" class="aw-select aw-reactive-ctrl">
-                <option value="auto" ${s.theme === 'auto' ? 'selected' : ''}>跟随宿主</option>
-                <option value="soundwave" ${s.theme === 'soundwave' ? 'selected' : ''}>音浪圆球（深色动态）</option>
-                <option value="obsidian" ${s.theme === 'obsidian' ? 'selected' : ''}>深空黑曜</option>
-                <option value="warm" ${s.theme === 'warm' ? 'selected' : ''}>暖炭玄岩</option>
-                <option value="crystal" ${s.theme === 'crystal' ? 'selected' : ''}>白昼冷晶</option>
-                <option value="alabaster" ${s.theme === 'alabaster' ? 'selected' : ''}>暖白画册</option>
-              </select>
-            </div>
-            <div class="aw-form-row">
-              <div class="aw-form-label">
-                <strong>开启轮盘音浪球动态效果</strong>
-                <span id="aw-sm-soundwave-sub">${
-                  s.theme === 'soundwave'
-                    ? '「音浪圆球」主题下默认开启且无法关闭；切换到其他主题时会按主题独立记忆开关状态'
-                    : '默认关闭（按主题独立记忆）：呼出轮盘后圆心保持平稳动态，光标偏向哪一侧即在对应方向涌起音浪'
-                }</span>
-              </div>
-              <input type="checkbox" id="aw-sm-soundwave" class="aw-reactive-ctrl" ${isSoundwaveCheckedForDraft(s) ? 'checked' : ''} ${s.theme === 'soundwave' ? 'disabled' : ''} />
-            </div>
-          </div>
+          ${buildAppearanceStudioHtml(s)}
 
           <div class="aw-settings-group">
             <div class="aw-settings-group-title">标签组收纳与扫描目录</div>
@@ -1559,15 +2697,29 @@
         syncDraftFromDom(modal);
         const compiled = compileValidRulesFromEditing();
         if (compiled.length) draft.categoryRules = compiled;
-        writeLocalSoundwaveMap(doc.defaultView, draft.wheelSoundwaveByTheme);
+        syncLegacyFromLevels(draft);
+        const win = doc.defaultView;
+        writeLocalSoundwaveMap(win, draft.wheelSoundwaveByTheme);
+        writeLsValue(win, LS_MOTION_MAP_KEY, draft.wheelMotionLevelByTheme);
+        writeLsValue(win, LS_EFFECT_KEY, draft.wheelDynamicEffect);
         const payload = {
           ...draft,
+          theme: draft.theme || 'auto',
+          wheelDynamicEffect: draft.wheelDynamicEffect,
+          wheelMotionLevelByTheme: { ...draft.wheelMotionLevelByTheme },
+          wheelMotionLevel: currentThemeLevel(draft),
+          wheelSoundwaveEnabled: currentThemeLevel(draft) !== 'off',
           wheelSoundwaveByTheme: { ...(draft.wheelSoundwaveByTheme || {}) },
         };
         const cb = currentCallbacks?.onSave;
         close();
         await cb?.(payload);
       });
+
+      if (activeTab === 'storage') {
+        bindAppearanceStudio(modal);
+      }
+      enhanceSelects(modal, { themeHost: backdropEl });
     }
 
     function open({
@@ -1610,7 +2762,10 @@
         mainChatLayoutSlots: normalizeDraftLayoutSlots(settings?.mainChatLayoutSlots),
         wheelSoundwaveByTheme: soundwaveByTheme,
       };
-      draft.wheelSoundwaveEnabled = isSoundwaveCheckedForDraft(draft);
+      draft.wheelMotionLevelByTheme = normalizeDraftMotionLevels(settings, soundwaveByTheme, doc.defaultView);
+      draft.wheelDynamicEffect = normalizeDraftEffect(settings, doc.defaultView);
+      for (const k of Object.keys(lastOnLevelByTheme)) delete lastOnLevelByTheme[k];
+      syncLegacyFromLevels(draft);
       currentCallbacks = {
         evicted,
         cdpStatus,
@@ -1660,5 +2815,14 @@
     };
   }
 
-  return { createSettingsModal };
+  try {
+    const S0 = Shared || globalThis.AnchorWheelNavShared;
+    if (S0 && typeof S0 === 'object' && Object.isExtensible(S0)) {
+      S0.enhanceSelect = enhanceSelect;
+      S0.enhanceSelects = enhanceSelects;
+      S0.closeAllCustomSelects = closeAllCustomSelects;
+    }
+  } catch {}
+
+  return { createSettingsModal, enhanceSelect, enhanceSelects, closeAllCustomSelects };
 });

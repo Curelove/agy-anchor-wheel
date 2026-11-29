@@ -525,6 +525,8 @@
           rOuter: R_OUTER,
           getScale: () => st.scale || 1,
           getTheme: options.getTheme,
+          getEffectStyle: options.getEffectStyle,
+          getMotionLevel: options.getMotionLevel,
         });
       }
     }

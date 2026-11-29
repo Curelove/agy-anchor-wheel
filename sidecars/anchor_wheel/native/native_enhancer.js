@@ -868,27 +868,35 @@
 
   function ensureSharedInstances() {
     const getTheme = () => settings?.theme || 'auto';
-    const isSoundwaveOn = () =>
-      Boolean(
-        W.AnchorWheelSoundwave?.isSoundwaveActiveForSettings
-          ? W.AnchorWheelSoundwave.isSoundwaveActiveForSettings(settings)
-          : settings?.theme === 'soundwave' || settings?.wheelSoundwaveEnabled
-      );
+    const getDynamicCfg = () =>
+      W.AnchorWheelSoundwave?.resolveWheelDynamicConfig
+        ? W.AnchorWheelSoundwave.resolveWheelDynamicConfig(settings)
+        : {
+            enabled: Boolean(settings?.theme === 'soundwave' || settings?.wheelSoundwaveEnabled),
+            level: settings?.theme === 'soundwave' || settings?.wheelSoundwaveEnabled ? 'full' : 'off',
+            effect: settings?.wheelDynamicEffect || 'soundwave',
+          };
+    const isSoundwaveOn = () => Boolean(getDynamicCfg().enabled);
+    const getEffectStyle = () => getDynamicCfg().effect;
+    const getMotionLevel = () => getDynamicCfg().level;
     const getHotkey = () => settings?.tabCustomHotkey || 'Tab';
+    const sharedPreviewOpts = {
+      document: D,
+      mountRoot: D.body,
+      fetchPreview,
+      getTheme,
+      isSoundwaveEnabled: isSoundwaveOn,
+      getEffectStyle,
+      getMotionLevel,
+      getDelayMs: () => settings.hoverPreviewDelayMs ?? 250,
+      getAnimated: () => settings.videoPreviewAnimated !== false,
+      isPreviewEnabled: () => settings.hoverPreviewEnabled !== false,
+    };
     if (!wheelInstance && W.AnchorWheelUI) {
-      wheelInstance = W.AnchorWheelUI.createRadialWheel({ document: D, mountRoot: D.body, getTheme, isSoundwaveEnabled: isSoundwaveOn });
+      wheelInstance = W.AnchorWheelUI.createRadialWheel(sharedPreviewOpts);
     }
     if (!bilateralInstance && W.AnchorWheelBilateral) {
-      bilateralInstance = W.AnchorWheelBilateral.createBilateralWheel({
-        document: D,
-        mountRoot: D.body,
-        fetchPreview,
-        getTheme,
-        isSoundwaveEnabled: isSoundwaveOn,
-        getDelayMs: () => settings.hoverPreviewDelayMs ?? 250,
-        getAnimated: () => settings.videoPreviewAnimated !== false,
-        isPreviewEnabled: () => settings.hoverPreviewEnabled !== false,
-      });
+      bilateralInstance = W.AnchorWheelBilateral.createBilateralWheel(sharedPreviewOpts);
     }
     if (!layoutWheelInstance && W.AnchorWheelLayout) {
       layoutWheelInstance = W.AnchorWheelLayout.createLayoutWheel({
@@ -896,18 +904,14 @@
         mountRoot: D.body,
         getTheme,
         isSoundwaveEnabled: isSoundwaveOn,
+        getEffectStyle,
+        getMotionLevel,
       });
     }
     if (!aeTreeInstance && W.AnchorWheelTree) {
       aeTreeInstance = W.AnchorWheelTree.createAeTree({
-        document: D,
-        mountRoot: D.body,
-        fetchPreview,
-        getTheme,
+        ...sharedPreviewOpts,
         getHotkey,
-        getDelayMs: () => settings.hoverPreviewDelayMs ?? 250,
-        getAnimated: () => settings.videoPreviewAnimated !== false,
-        isPreviewEnabled: () => settings.hoverPreviewEnabled !== false,
       });
     }
     if (!settingsModalInstance && W.AnchorWheelSettingsModal) {
@@ -2513,6 +2517,7 @@
 
     const existing = D.getElementById(OVERLAY_ID);
     if (existing && !overrideEncoding) {
+      W.AnchorWheelSettingsModal?.closeAllCustomSelects?.();
       existing.remove();
       for (const ch of Array.from(contentWrap.children)) {
         if (ch.hasAttribute('data-aw-orig-hidden')) {
@@ -2569,6 +2574,10 @@
     encodingOverlayVisible = true;
 
     overlay.querySelector('#aw-ov-enc-sel')?.addEventListener('change', (e) => void toggleEncodingRepairOverlay(e.currentTarget.value));
+    W.AnchorWheelSettingsModal?.enhanceSelects?.(overlay, {
+      themeHost: overlay,
+      portalRoot: D.body,
+    });
     overlay.querySelector('#aw-ov-conv')?.addEventListener('click', async () => {
       const conv = await callRpc('convertUtf8', { path: activeFilePath, encoding: res.encoding, confirm: true });
       if (conv.ok) {
@@ -3250,6 +3259,9 @@
           settings = {
             ...res.settings,
             wheelSoundwaveByTheme: res.settings.wheelSoundwaveByTheme || next.wheelSoundwaveByTheme,
+            wheelMotionLevelByTheme: res.settings.wheelMotionLevelByTheme || next.wheelMotionLevelByTheme,
+            wheelDynamicEffect: res.settings.wheelDynamicEffect || next.wheelDynamicEffect,
+            wheelMotionLevel: res.settings.wheelMotionLevel || next.wheelMotionLevel,
           };
         } else {
           settings = { ...settings, ...next };

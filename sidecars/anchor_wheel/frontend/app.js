@@ -56,12 +56,17 @@
   let lastHostPrismTheme = '';
   const buildRawFileUrl = (p) =>
     `/api/file/raw?path=${encodeURIComponent(p)}&token=${encodeURIComponent(state.mediaToken || '')}`;
-  const isSoundwaveOn = () =>
-    Boolean(
-      window.AnchorWheelSoundwave?.isSoundwaveActiveForSettings
-        ? window.AnchorWheelSoundwave.isSoundwaveActiveForSettings(state.settings)
-        : state.settings?.theme === 'soundwave' || state.settings?.wheelSoundwaveEnabled
-    );
+  const getDynamicCfg = () =>
+    window.AnchorWheelSoundwave?.resolveWheelDynamicConfig
+      ? window.AnchorWheelSoundwave.resolveWheelDynamicConfig(state.settings)
+      : {
+          enabled: Boolean(state.settings?.theme === 'soundwave' || state.settings?.wheelSoundwaveEnabled),
+          level: state.settings?.theme === 'soundwave' || state.settings?.wheelSoundwaveEnabled ? 'full' : 'off',
+          effect: state.settings?.wheelDynamicEffect || 'soundwave',
+        };
+  const isSoundwaveOn = () => Boolean(getDynamicCfg().enabled);
+  const getEffectStyle = () => getDynamicCfg().effect;
+  const getMotionLevel = () => getDynamicCfg().level;
   const getThemeSetting = () => state.settings?.theme || 'auto';
   const previewOpts = {
     document,
@@ -70,18 +75,15 @@
       apiPost('/api/preview', { path: p, animated: o.animated ?? state.settings?.videoPreviewAnimated !== false }),
     getTheme: getThemeSetting,
     isSoundwaveEnabled: isSoundwaveOn,
+    getEffectStyle,
+    getMotionLevel,
     getDelayMs: () => state.settings?.hoverPreviewDelayMs ?? 250,
     getAnimated: () => state.settings?.videoPreviewAnimated !== false,
     isPreviewEnabled: () => state.settings?.hoverPreviewEnabled !== false,
     getHotkey: () => state.settings?.tabCustomHotkey || 'Tab',
     standaloneRawUrl: buildRawFileUrl,
   };
-  const wheel = window.AnchorWheelUI.createRadialWheel({
-    document,
-    mountRoot: document.body,
-    getTheme: getThemeSetting,
-    isSoundwaveEnabled: isSoundwaveOn,
-  });
+  const wheel = window.AnchorWheelUI.createRadialWheel(previewOpts);
   const bilateral = window.AnchorWheelBilateral.createBilateralWheel(previewOpts);
   const aeTree = window.AnchorWheelTree.createAeTree(previewOpts);
   const settingsModal = window.AnchorWheelSettingsModal.createSettingsModal({

@@ -673,6 +673,21 @@
     let cardEl = null;
     let hoveredKey = '';
     let seq = 0;
+    let lastVisibleAt = 0;
+
+    function resolvePreviewTheme() {
+      const t = typeof options.getTheme === 'function' ? options.getTheme() : options.theme;
+      if (t && t !== 'auto') return t;
+      const docTheme = doc?.documentElement?.getAttribute?.('data-aw-theme');
+      return docTheme && docTheme !== 'auto' ? docTheme : '';
+    }
+
+    function applyPreviewTheme(el) {
+      if (!el) return;
+      const t = resolvePreviewTheme();
+      if (t) el.setAttribute('data-aw-theme', t);
+      else el.removeAttribute('data-aw-theme');
+    }
 
     function clearTimers() {
       clearTimeout(delayTimer);
@@ -746,6 +761,9 @@
     }
 
     function hide() {
+      if (cardEl && cardEl.isConnected) {
+        lastVisibleAt = Date.now();
+      }
       clearTimers();
       hoveredKey = '';
       seq++;
@@ -753,38 +771,74 @@
       detachLifecycle();
     }
 
-    function positionCard(el, anchorRect, placement = 'side') {
+    function positionCard(el, anchorRect, placementOrOpts = 'side') {
       if (!el || !anchorRect) return;
+      const opts = placementOrOpts && typeof placementOrOpts === 'object' ? placementOrOpts : { placement: placementOrOpts || 'side' };
+      const placement = opts.placement || 'side';
+      const avoidRect = opts.avoidRect || anchorRect;
       const vw = doc.defaultView?.innerWidth || 1200;
       const vh = doc.defaultView?.innerHeight || 800;
       const cardW = Math.min(288, vw - 24);
-      const cardH = Math.min(240, vh - 24);
-      let effectivePlacement = placement;
-      if (placement === 'side') {
-        const roomRight = vw - anchorRect.right - 12;
-        const roomLeft = anchorRect.left - 12;
-        if (roomRight < cardW && roomLeft < cardW) {
-          effectivePlacement = 'below';
-        }
-      }
+      el.style.width = `${cardW}px`;
+      const measuredH = el.getBoundingClientRect ? el.getBoundingClientRect().height : 0;
+      const cardH = Math.min(Math.max(measuredH || 210, 110), vh - 24);
       let left;
       let top;
-      if (effectivePlacement === 'below') {
-        left = Math.max(10, Math.min(vw - cardW - 10, anchorRect.left));
-        top = anchorRect.bottom + 10;
-        if (top + cardH > vh - 10) {
-          top = Math.max(10, anchorRect.top - cardH - 10);
+
+      if (placement === 'radial') {
+        const pad = 14;
+        const roomRight = vw - avoidRect.right - pad;
+        const roomLeft = avoidRect.left - pad;
+        const roomBelow = vh - avoidRect.bottom - pad;
+        const roomAbove = avoidRect.top - pad;
+        const sectorDeg = typeof opts.sectorDeg === 'number' && Number.isFinite(opts.sectorDeg) ? ((opts.sectorDeg % 360) + 360) % 360 : null;
+        const preferLeft = sectorDeg !== null && sectorDeg > 15 && sectorDeg < 165;
+        const preferRight = sectorDeg !== null && sectorDeg > 195 && sectorDeg < 345;
+        const centerY = (avoidRect.top + avoidRect.bottom) / 2;
+
+        if (roomLeft >= cardW && roomRight >= cardW) {
+          const goLeft = preferLeft ? true : preferRight ? false : roomLeft > roomRight;
+          left = goLeft ? avoidRect.left - cardW - pad : avoidRect.right + pad;
+          top = Math.max(10, Math.min(vh - cardH - 10, centerY - cardH / 2));
+        } else if (roomLeft >= cardW) {
+          left = avoidRect.left - cardW - pad;
+          top = Math.max(10, Math.min(vh - cardH - 10, centerY - cardH / 2));
+        } else if (roomRight >= cardW) {
+          left = avoidRect.right + pad;
+          top = Math.max(10, Math.min(vh - cardH - 10, centerY - cardH / 2));
+        } else {
+          left = Math.max(10, Math.min(vw - cardW - 10, (avoidRect.left + avoidRect.right) / 2 - cardW / 2));
+          if (roomBelow >= Math.min(cardH, 160) || roomBelow >= roomAbove) {
+            top = Math.min(vh - cardH - 10, avoidRect.bottom + pad);
+          } else {
+            top = Math.max(10, avoidRect.top - cardH - pad);
+          }
         }
       } else {
-        left = anchorRect.right + 12;
-        if (left + cardW > vw - 10) {
-          left = Math.max(10, anchorRect.left - cardW - 12);
+        let effectivePlacement = placement;
+        if (placement === 'side') {
+          const roomRight = vw - anchorRect.right - 12;
+          const roomLeft = anchorRect.left - 12;
+          if (roomRight < cardW && roomLeft < cardW) {
+            effectivePlacement = 'below';
+          }
         }
-        top = Math.max(10, Math.min(vh - cardH - 10, anchorRect.top - 12));
+        if (effectivePlacement === 'below') {
+          left = Math.max(10, Math.min(vw - cardW - 10, anchorRect.left));
+          top = anchorRect.bottom + 10;
+          if (top + cardH > vh - 10) {
+            top = Math.max(10, anchorRect.top - cardH - 10);
+          }
+        } else {
+          left = anchorRect.right + 12;
+          if (left + cardW > vw - 10) {
+            left = Math.max(10, anchorRect.left - cardW - 12);
+          }
+          top = Math.max(10, Math.min(vh - cardH - 10, anchorRect.top - 12));
+        }
       }
-      el.style.width = `${cardW}px`;
-      el.style.left = `${left}px`;
-      el.style.top = `${top}px`;
+      el.style.left = `${Math.round(left)}px`;
+      el.style.top = `${Math.round(top)}px`;
     }
 
     function renderPreviewPayload(el, item, data) {
@@ -863,11 +917,13 @@
       }
 
       // Switching to a different item: immediately clear timers and remove any existing card
+      const wasWarm = Boolean((cardEl && cardEl.isConnected) || (lastVisibleAt && Date.now() - lastVisibleAt < 380));
       clearTimers();
       removeAllCards();
       hoveredKey = key;
       const mySeq = ++seq;
-      const delayMs = Math.max(0, Math.min(1500, Number(options.getDelayMs?.() ?? 250)));
+      const baseDelayMs = Math.max(0, Math.min(1500, Number(options.getDelayMs?.() ?? 250)));
+      const delayMs = wasWarm ? Math.min(baseDelayMs, 75) : baseDelayMs;
       attachLifecycle();
 
       delayTimer = setTimeout(async () => {
@@ -880,8 +936,10 @@
         removeAllCards();
         cardEl = markNode(doc.createElement('div'));
         cardEl.className = 'aw-preview-card';
+        applyPreviewTheme(cardEl);
         cardEl.innerHTML = `<div class="aw-preview-head"><span class="aw-preview-title">${esc(baseDisplayName(item.title || item.path))}</span></div><div class="aw-preview-empty">加载开头预览...</div>`;
         mountRoot.appendChild(cardEl);
+        lastVisibleAt = Date.now();
         positionCard(cardEl, anchorRect, placement);
 
         const animated = options.getAnimated ? Boolean(options.getAnimated()) : true;

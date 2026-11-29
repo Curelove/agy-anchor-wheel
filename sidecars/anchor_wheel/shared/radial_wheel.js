@@ -39,8 +39,7 @@
     return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
   }
 
-  function sectorPath(cx, cy, rIn, rOut, a0, a1) {
-    const gap = 1.6;
+  function sectorPath(cx, cy, rIn, rOut, a0, a1, gap = 1.6) {
     const start = a0 + gap / 2;
     const end = a1 - gap / 2;
     const [x1, y1] = polar(cx, cy, rOut, start);
@@ -93,6 +92,20 @@
     let backdropEl = null;
     let soundwaveInst = null;
 
+    const previewCtrl = Shared?.createPreviewController
+      ? Shared.createPreviewController({
+          document: doc,
+          mountRoot,
+          fetchPreview: options.fetchPreview,
+          getDelayMs: options.getDelayMs,
+          getAnimated: options.getAnimated,
+          isEnabled: options.isPreviewEnabled,
+          getTheme: options.getTheme,
+          standaloneRawUrl: options.standaloneRawUrl,
+          isOwnerOpen: () => Boolean(backdropEl && backdropEl.isConnected && activeState),
+        })
+      : null;
+
     function destroySoundwave() {
       if (!soundwaveInst) return;
       try { soundwaveInst.destroy(); } catch {}
@@ -105,6 +118,7 @@
 
     function close() {
       destroySoundwave();
+      previewCtrl?.hide();
       try { doc.defaultView?.removeEventListener?.('blur', onWindowBlur); } catch {}
       if (!backdropEl) return;
       doc.removeEventListener('pointermove', onPointerMove, true);
@@ -122,6 +136,7 @@
       if (!activeState) return;
       const st = activeState;
       const shouldClose = st.holdMode || st.closeOnSelect !== false;
+      previewCtrl?.hide();
       if (idx === 'hub') {
         const anchor = {
           path: st.group.anchorPath,
@@ -157,6 +172,19 @@
       return idx >= 0 && idx < activeState.sectorCount ? idx : null;
     }
 
+    function getWheelAvoidRect() {
+      if (!activeState) return null;
+      const rPad = (R_OUTER + 22) * (activeState.scale || 1);
+      return {
+        left: activeState.cx - rPad,
+        right: activeState.cx + rPad,
+        top: activeState.cy - rPad,
+        bottom: activeState.cy + rPad,
+        width: rPad * 2,
+        height: rPad * 2,
+      };
+    }
+
     function updateHoverVisual(hit) {
       if (!activeState || !backdropEl) return;
       activeState.hoverHit = hit;
@@ -172,8 +200,34 @@
       }
       const cancelBanner = backdropEl.querySelector('.aw-wheel-cancel-banner');
       if (cancelBanner) {
-        if (hit === 'cancel') cancelBanner.setAttribute('data-visible', '1');
+        if (hit === 'cancel' && activeState.holdMode) cancelBanner.setAttribute('data-visible', '1');
         else cancelBanner.removeAttribute('data-visible');
+      }
+
+      if (previewCtrl && !activeState.listMode) {
+        if (typeof hit === 'number' && activeState.pageItems[hit]?.path) {
+          const avoidRect = getWheelAvoidRect();
+          const step = 360 / Math.max(1, activeState.sectorCount || 1);
+          const midDeg = hit * step;
+          previewCtrl.scheduleShow(activeState.pageItems[hit], avoidRect, {
+            placement: 'radial',
+            avoidRect,
+            sectorDeg: midDeg,
+          });
+        } else if (hit === 'hub' && activeState.group?.anchorPath) {
+          const avoidRect = getWheelAvoidRect();
+          previewCtrl.scheduleShow(
+            {
+              path: activeState.group.anchorPath,
+              title: activeState.group.anchorTitle,
+              isDirectory: Boolean(activeState.group.anchorIsDirectory),
+            },
+            avoidRect,
+            { placement: 'radial', avoidRect }
+          );
+        } else {
+          previewCtrl.hide();
+        }
       }
     }
 
@@ -258,6 +312,7 @@
     function renderContent() {
       if (!activeState || !backdropEl) return;
       destroySoundwave();
+      previewCtrl?.hide();
       backdropEl.innerHTML = '';
 
       const st = activeState;
@@ -265,12 +320,14 @@
       // Sort most recently accessed first so top sectors hold freshest files
       children.sort((a, b) => Number(Boolean(b.locked)) - Number(Boolean(a.locked)) || (b.lastAccessedAt || 0) - (a.lastAccessedAt || 0));
 
-      const maxSectors = Math.min(8, Math.max(4, Number(st.sectors || 8)));
-      const sectorCount = st.listMode ? maxSectors : Math.min(maxSectors, Math.max(4, children.length <= 4 ? 4 : children.length <= 6 ? 6 : 8));
-      const totalPages = Math.max(1, Math.ceil(children.length / sectorCount));
+      const pageCap = Math.min(8, Math.max(4, Number(st.sectors || 8)));
+      const totalPages = Math.max(1, Math.ceil(children.length / pageCap));
       st.page = Math.max(0, Math.min(totalPages - 1, st.page));
+      st.pageCap = pageCap;
+      st.pageItems = children.slice(st.page * pageCap, (st.page + 1) * pageCap);
+      // Match exact item count on every non-empty page (1..8) so 5 or 7 items never leave empty ghost sectors
+      const sectorCount = st.listMode ? pageCap : st.pageItems.length > 0 ? st.pageItems.length : 4;
       st.sectorCount = sectorCount;
-      st.pageItems = children.slice(st.page * sectorCount, (st.page + 1) * sectorCount);
 
       if (st.listMode) {
         const card = markNode(doc.createElement('div'));
@@ -316,6 +373,20 @@
         const hubRow = markNode(doc.createElement('button'));
         hubRow.className = 'aw-link-row';
         hubRow.innerHTML = `<div class="aw-link-row-top"><span class="aw-link-row-title">${ICONS.anchor} ${esc(baseDisplayName(st.group.anchorTitle))}</span><span class="aw-link-row-badge">${esc(hubTagText)}</span></div>`;
+        hubRow.addEventListener('mouseenter', () => {
+          if (st.group?.anchorPath) {
+            previewCtrl?.scheduleShow(
+              {
+                path: st.group.anchorPath,
+                title: st.group.anchorTitle,
+                isDirectory: Boolean(st.group.anchorIsDirectory),
+              },
+              hubRow.getBoundingClientRect(),
+              'side'
+            );
+          }
+        });
+        hubRow.addEventListener('mouseleave', () => previewCtrl?.hide());
         hubRow.addEventListener('click', () => selectIndex('hub'));
         body.appendChild(hubRow);
 
@@ -323,6 +394,10 @@
           const row = markNode(doc.createElement('div'));
           row.className = 'aw-link-row';
           row.style.cursor = 'pointer';
+          row.addEventListener('mouseenter', () => {
+            if (ch?.path) previewCtrl?.scheduleShow(ch, row.getBoundingClientRect(), 'side');
+          });
+          row.addEventListener('mouseleave', () => previewCtrl?.hide());
           const top = doc.createElement('div');
           top.className = 'aw-link-row-top';
           const titleBtn = markNode(doc.createElement('button'));
@@ -395,6 +470,7 @@
       svg.setAttribute('class', 'aw-wheel-svg');
 
       const step = 360 / sectorCount;
+      const sectorGap = sectorCount === 1 ? 3.2 : 1.6;
       const labelsWrap = doc.createElement('div');
       labelsWrap.className = 'aw-wheel-labels';
 
@@ -405,10 +481,10 @@
         const item = st.pageItems[i] || null;
 
         const pathEl = doc.createElementNS(SVG_NS, 'path');
-        pathEl.setAttribute('d', sectorPath(CX, CY, R_INNER + 4, R_OUTER, a0, a1));
+        pathEl.setAttribute('d', sectorPath(CX, CY, R_INNER + 4, R_OUTER, a0, a1, sectorGap));
         pathEl.setAttribute('data-aw-a0', String(a0));
         pathEl.setAttribute('data-aw-a1', String(a1));
-        pathEl.setAttribute('data-aw-gap', '1.6');
+        pathEl.setAttribute('data-aw-gap', String(sectorGap));
         pathEl.setAttribute('data-aw-rin', String(R_INNER + 4));
         pathEl.setAttribute('data-aw-rout', String(R_OUTER));
         pathEl.setAttribute('class', 'aw-wheel-sector');
@@ -423,29 +499,35 @@
         svg.appendChild(pathEl);
 
         if (item) {
-          const [lx, ly] = polar(CX, CY, (R_INNER + R_OUTER) * 0.54, midAngle);
+          const labelRatio = sectorCount <= 5 ? 0.525 : 0.54;
+          const [lx, ly] = polar(CX, CY, (R_INNER + R_OUTER) * labelRatio, midAngle);
           const node = markNode(doc.createElement('div'));
           node.className = 'aw-wheel-node aw-stagger-in';
+          if (sectorCount <= 4) node.setAttribute('data-roomy', 'wide');
+          else if (sectorCount === 5) node.setAttribute('data-roomy', '1');
           node.style.setProperty('--aw-i', String(i));
           node.style.left = `${lx.toFixed(1)}px`;
           node.style.top = `${ly.toFixed(1)}px`;
 
+          const headRow = doc.createElement('span');
+          headRow.className = 'aw-wheel-node-head';
           const iconSpan = doc.createElement('span');
           iconSpan.innerHTML = pickIconForTitle(item.title || item.path);
           iconSpan.style.color = item.locked ? 'var(--aw-accent)' : 'var(--aw-fg-muted)';
+
+          const idxSpan = doc.createElement('span');
+          idxSpan.className = 'aw-wheel-node-idx';
+          idxSpan.textContent = `${i + 1}${item.locked ? ' · 锁' : ''}`;
+          headRow.appendChild(iconSpan);
+          headRow.appendChild(idxSpan);
 
           const titleSpan = doc.createElement('span');
           titleSpan.className = 'aw-wheel-node-title';
           titleSpan.textContent = baseDisplayName(item.title || item.path);
           titleSpan.title = item.path;
 
-          const idxSpan = doc.createElement('span');
-          idxSpan.style.cssText = 'font-size:12px;color:var(--aw-fg-muted);opacity:0.75;line-height:1;';
-          idxSpan.textContent = `${i + 1}${item.locked ? ' · 锁' : ''}`;
-
-          node.appendChild(iconSpan);
+          node.appendChild(headRow);
           node.appendChild(titleSpan);
-          node.appendChild(idxSpan);
 
           if (!st.holdMode && !st.isLiveFallback && st.onToggleLock && st.onRemoveChild) {
             const actRow = doc.createElement('div');
@@ -587,6 +669,8 @@
           rOuter: R_OUTER,
           getScale: () => st.scale || 1,
           getTheme: options.getTheme,
+          getEffectStyle: options.getEffectStyle,
+          getMotionLevel: options.getMotionLevel,
         });
       }
     }
@@ -618,9 +702,9 @@
       const vw = doc.defaultView?.innerWidth || 1200;
       const vh = doc.defaultView?.innerHeight || 800;
       const scale = Math.min(1, Math.max(0.76, (Math.min(vw, vh) - 36) / 360));
-      const half = 178 * scale;
-      const cx = Math.max(half + 8, Math.min(vw - half - 8, Number(x) || vw / 2));
-      const cy = Math.max(half + 24, Math.min(vh - half - 36, Number(y) || vh / 2));
+      const half = 180 * scale;
+      const cx = Math.max(half + 10, Math.min(vw - half - 10, Number(x) || vw / 2));
+      const cy = Math.max(half + 28, Math.min(vh - half - 36, Number(y) || vh / 2));
 
       backdropEl = markNode(doc.createElement('div'));
       backdropEl.className = 'aw-wheel-backdrop';
@@ -649,7 +733,7 @@
           if (!activeState || activeState.listMode) return;
           if (persistOnScroll && !e.target?.closest?.('.aw-wheel-stage')) return;
           const total = activeState.group.children?.length || 0;
-          const sc = activeState.sectorCount || 8;
+          const sc = activeState.pageCap || activeState.sectorCount || 8;
           const pages = Math.max(1, Math.ceil(total / sc));
           if (pages <= 1) return;
           e.preventDefault();

@@ -291,6 +291,56 @@ test('SoundwaveOrb & StateStore: default OFF, per-theme soundwave memory, and .j
     morphLeaned > morphOpposite + 4.0,
     `Expected leaned sector body morph (${morphLeaned}) >> opposite side (${morphOpposite})`
   );
+
+  // Two new sibling dynamic effects ('tide' & 'strings') + 3-tier motion levels ('full' / 'lite' / 'off') + legacy migration
+  assert.deepEqual(
+    SoundwaveMod.DYNAMIC_EFFECTS.map((e) => e.id),
+    ['soundwave', 'tide', 'strings']
+  );
+  assert.deepEqual([...SoundwaveMod.VALID_MOTION_LEVELS], ['full', 'lite', 'off']);
+  assert.equal(typeof SoundwaveMod.computeTideMorph, 'function');
+  assert.equal(typeof SoundwaveMod.computeStringMorph, 'function');
+  const tideCenter = Math.abs(SoundwaveMod.computeTideMorph(0, 0, 0, 0.8, null));
+  const tideLeaned = SoundwaveMod.computeTideMorph(0, 0.9, 0, 0.8, null);
+  const tideQuad = SoundwaveMod.computeTideMorph(Math.PI / 2, 0.9, 0, 0.8, null);
+  assert.ok(tideCenter <= 4.0, `Expected calm center tide morph <= 4.0, got ${tideCenter}`);
+  assert.ok(tideLeaned > tideQuad + 3.0, `Expected tide primary bulge (${tideLeaned}) >> 90-deg dip (${tideQuad})`);
+  const strLeaned = SoundwaveMod.computeStringMorph(0, 0.9, 0, 0.8, 0.5, null);
+  const strOpp = SoundwaveMod.computeStringMorph(Math.PI, 0.9, 0, 0.8, 0.5, null);
+  assert.ok(strLeaned > strOpp + 2.0, `Expected strings bow (${strLeaned}) > opposite (${strOpp})`);
+
+  // StateStore sanitizeSettings preserves new fields and cleanly migrates legacy wheelSoundwaveByTheme booleans
+  const migTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-dyn-mig-'));
+  try {
+    const storeA = new StateStore(migTmp);
+    // Legacy boolean map without wheelMotionLevelByTheme must migrate true -> 'full'
+    const sLegacy = storeA.updateSettings({
+      theme: 'obsidian',
+      wheelSoundwaveByTheme: { auto: false, obsidian: true, warm: false, crystal: false, alabaster: false },
+    });
+    assert.equal(sLegacy.wheelMotionLevelByTheme.obsidian, 'full');
+    assert.equal(sLegacy.wheelMotionLevel, 'full');
+    assert.equal(sLegacy.wheelSoundwaveEnabled, true);
+
+    // Explicit 3-tier motion level + new dynamic effect persists and syncs legacy booleans
+    const sNew = storeA.updateSettings({
+      theme: 'alabaster',
+      wheelDynamicEffect: 'strings',
+      wheelMotionLevelByTheme: { auto: 'off', soundwave: 'lite', obsidian: 'full', warm: 'off', crystal: 'off', alabaster: 'lite' },
+    });
+    assert.equal(sNew.wheelDynamicEffect, 'strings');
+    assert.equal(sNew.wheelMotionLevel, 'lite');
+    assert.equal(sNew.wheelMotionLevelByTheme.soundwave, 'lite');
+    assert.equal(sNew.wheelSoundwaveEnabled, true);
+    assert.equal(sNew.wheelSoundwaveByTheme.alabaster, true);
+    assert.deepEqual(SoundwaveMod.resolveWheelDynamicConfig(sNew), {
+      enabled: true,
+      level: 'lite',
+      effect: 'strings',
+    });
+  } finally {
+    fs.rmSync(migTmp, { recursive: true, force: true });
+  }
 });
 
 test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu isolation, category drag reorder, misleading wheel removal, and soundwave orb', async (t) => {
@@ -871,6 +921,119 @@ test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu 
     assert.ok(orbWheelCheck.fxCenterDeltaY < 1, `Expected soundwave fx canvas centered Y, delta=${orbWheelCheck.fxCenterDeltaY}`);
     assert.ok(orbWheelCheck.morphedSectorCount >= 5, `Expected morphed Bezier wheel sectors >= 5, got ${orbWheelCheck.morphedSectorCount}`);
     assert.equal(orbWheelCheck.canvasCleanedUp, true);
+
+    // 6. Regression test: Radial Wheel exact 5-sector zero-empty-slot layout, hover preview card + theme, Appearance Studio & Custom Select Popover
+    const round2UpgradeCheck = await cdp.evalAsync(`(async () => {
+      // 6a. Radial wheel with 5 opened children -> MUST render 5 sectors, 0 empty slots, and show preview card on hover
+      const rw = window.AnchorWheelUI.createRadialWheel({
+        document,
+        mountRoot: document.body,
+        getTheme: () => 'soundwave',
+        isSoundwaveEnabled: () => true,
+        getEffectStyle: () => 'tide',
+        getMotionLevel: () => 'lite',
+        getDelayMs: () => 20,
+        isPreviewEnabled: () => true,
+        fetchPreview: async (p) => ({ ok: true, kind: 'text', ext: 'md', sizeBytes: 128, title: p.split('/').pop(), snippetText: '# Preview for ' + p }),
+      });
+      const fakeChildren = [1, 2, 3, 4, 5].map((n) => ({ path: '/tmp/child_' + n + '.md', title: 'child_' + n + '.md', lastAccessedAt: 100 - n }));
+      rw.open({
+        group: { id: 'g5', anchorPath: '/tmp/parent.md', anchorTitle: 'parent.md', children: fakeChildren },
+        x: 340,
+        y: 340,
+        holdMode: false,
+        sectors: 8,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      const fiveSectors = document.querySelectorAll('.aw-wheel-stage .aw-wheel-sector').length;
+      const fiveEmpty = document.querySelectorAll('.aw-wheel-stage .aw-wheel-sector[data-empty="1"]').length;
+      const stageEl = document.querySelector('.aw-wheel-stage');
+      const stageMotion = stageEl?.getAttribute('data-aw-motion') || '';
+      const stageEffect = stageEl?.getAttribute('data-aw-effect') || '';
+      const sr = stageEl.getBoundingClientRect();
+      // Hover top sector 0 -> preview card appears with matching theme & outside wheel
+      document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: sr.left + sr.width / 2, clientY: sr.top + sr.height / 2 - 92 }));
+      await new Promise((r) => setTimeout(r, 90));
+      const previewEl = document.querySelector('.aw-preview-card');
+      const radialPreviewVisible = Boolean(previewEl && (previewEl.textContent || '').includes('Preview for'));
+      const radialPreviewTheme = previewEl?.getAttribute('data-aw-theme') || '';
+      rw.close();
+      const radialPreviewCleaned = !document.querySelector('.aw-preview-card');
+
+      // 6b. Radial wheel with 1 child -> exact 1 sector, 0 empty slots
+      rw.open({
+        group: { id: 'g1', anchorPath: '/tmp/parent.md', anchorTitle: 'parent.md', children: [fakeChildren[0]] },
+        x: 340,
+        y: 340,
+        holdMode: false,
+        sectors: 8,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const oneSector = document.querySelectorAll('.aw-wheel-stage .aw-wheel-sector').length;
+      const oneEmpty = document.querySelectorAll('.aw-wheel-stage .aw-wheel-sector[data-empty="1"]').length;
+      rw.close();
+
+      // 6c. Settings modal: Appearance Studio (6 theme cards, 3 effect cards, 3 motion tiers) + Custom Select Popover (Escape closes popover only)
+      document.querySelector('#aw-companion-strip [data-aw-role="settings-btn"]')?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      const triggerBtn = document.querySelector('[data-aw-cselect-for="aw-sm-pdir"]');
+      triggerBtn?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      const cselectOpened = Boolean(document.querySelector('.aw-cselect-pop'));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 150));
+      const cselectClosedOnEsc = !document.querySelector('.aw-cselect-pop');
+      const modalSurvivedEsc = Boolean(document.querySelector('.aw-settings-modal'));
+
+      document.querySelector('[data-aw-sm-tab="storage"]')?.click();
+      await new Promise((r) => setTimeout(r, 60));
+      const themeCardCount = document.querySelectorAll('[data-aw-theme-card]').length;
+      const effectCardCount = document.querySelectorAll('[data-aw-effect-card]').length;
+      const tierBtnCount = document.querySelectorAll('[data-aw-motion-tier]').length;
+      document.querySelector('[data-aw-theme-card="soundwave"]')?.click();
+      document.querySelector('[data-aw-effect-card="strings"]')?.click();
+      document.querySelector('[data-aw-motion-tier="lite"]')?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      document.getElementById('aw-sm-save')?.click();
+      await new Promise((r) => setTimeout(r, 50));
+
+      return {
+        fiveSectors,
+        fiveEmpty,
+        stageMotion,
+        stageEffect,
+        radialPreviewVisible,
+        radialPreviewTheme,
+        radialPreviewCleaned,
+        oneSector,
+        oneEmpty,
+        cselectOpened,
+        cselectClosedOnEsc,
+        modalSurvivedEsc,
+        themeCardCount,
+        effectCardCount,
+        tierBtnCount,
+      };
+    })()`);
+
+    assert.equal(round2UpgradeCheck.fiveSectors, 5);
+    assert.equal(round2UpgradeCheck.fiveEmpty, 0);
+    assert.equal(round2UpgradeCheck.stageMotion, 'lite');
+    assert.equal(round2UpgradeCheck.stageEffect, 'tide');
+    assert.equal(round2UpgradeCheck.radialPreviewVisible, true);
+    assert.equal(round2UpgradeCheck.radialPreviewTheme, 'soundwave');
+    assert.equal(round2UpgradeCheck.radialPreviewCleaned, true);
+    assert.equal(round2UpgradeCheck.oneSector, 1);
+    assert.equal(round2UpgradeCheck.oneEmpty, 0);
+    assert.equal(round2UpgradeCheck.cselectOpened, true);
+    assert.equal(round2UpgradeCheck.cselectClosedOnEsc, true);
+    assert.equal(round2UpgradeCheck.modalSurvivedEsc, true);
+    assert.equal(round2UpgradeCheck.themeCardCount, 6);
+    assert.equal(round2UpgradeCheck.effectCardCount, 3);
+    assert.equal(round2UpgradeCheck.tierBtnCount, 3);
+    assert.equal(savedSettingsPayload?.wheelDynamicEffect, 'strings');
+    assert.equal(savedSettingsPayload?.wheelMotionLevelByTheme?.soundwave, 'lite');
+
     assert.deepEqual(cdp.errors, []);
   } finally {
     try { ws?.close(); } catch {}

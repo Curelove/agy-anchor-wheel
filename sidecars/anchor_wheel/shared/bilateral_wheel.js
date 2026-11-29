@@ -59,6 +59,7 @@
       getDelayMs: options.getDelayMs,
       getAnimated: options.getAnimated,
       isEnabled: options.isPreviewEnabled,
+      getTheme: options.getTheme,
       standaloneRawUrl: options.standaloneRawUrl,
       isOwnerOpen: () => Boolean(backdropEl && backdropEl.isConnected && activeState),
     });
@@ -775,6 +776,8 @@
           rOuter: R_OUTER,
           getScale: () => st.scale || 1,
           getTheme: options.getTheme,
+          getEffectStyle: options.getEffectStyle,
+          getMotionLevel: options.getMotionLevel,
         });
       }
     }

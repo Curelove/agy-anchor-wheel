@@ -24,6 +24,7 @@
       getDelayMs: options.getDelayMs,
       getAnimated: options.getAnimated,
       isEnabled: options.isPreviewEnabled,
+      getTheme: options.getTheme,
       standaloneRawUrl: options.standaloneRawUrl,
       isOwnerOpen: () => Boolean(wrapperEl && wrapperEl.isConnected && state),
     });
