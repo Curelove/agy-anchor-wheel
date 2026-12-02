@@ -13,11 +13,39 @@
   const LS_VIDEO_WAVE_PREF_KEY = 'aw_video_wave_pref_v1';
   const LS_FS_STRIP_POS_KEY = 'aw_video_fs_strip_pos_v1';
   const LS_FS_PANEL_SIZE_KEY = 'aw_video_fs_panel_size_v1';
+  const LS_FS_PANEL_POS_KEY = 'aw_video_fs_panel_pos_v1';
   const LS_FS_SCRUB_WIDTH_KEY = 'aw_video_fs_scrub_width_v1';
+  const LS_FS_SCRUB_STATE_KEY = 'aw_video_fs_scrub_state_v1';
   const SPEED_STEPS = Object.freeze([0.5, 0.75, 1, 1.25, 1.5, 2]);
   const FRAME_MATCH_TOL_SEC = 0.045;
   const FS_IDLE_HIDE_MS = 2600;
   const VALID_FS_EDGES = new Set(['bottom', 'top', 'left', 'right']);
+
+  function clampUnitRatio(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return null;
+    return Math.round(Math.max(0, Math.min(1, n)) * 10000) / 10000;
+  }
+
+  function computeStageRatioPos(left, top, itemW, itemH, stageW, stageH, margin = 8) {
+    const availX = Math.max(0, stageW - itemW - margin * 2);
+    const availY = Math.max(0, stageH - itemH - margin * 2);
+    return {
+      rx: availX > 0 ? clampUnitRatio((left - margin) / availX) : 0.5,
+      ry: availY > 0 ? clampUnitRatio((top - margin) / availY) : 0.5,
+    };
+  }
+
+  function projectStageRatioPos(ratio, itemW, itemH, stageW, stageH, margin = 8) {
+    const availX = Math.max(0, stageW - itemW - margin * 2);
+    const availY = Math.max(0, stageH - itemH - margin * 2);
+    const rx = clampUnitRatio(ratio?.rx);
+    const ry = clampUnitRatio(ratio?.ry);
+    return {
+      x: Math.round(margin + (rx !== null ? rx : 0.5) * availX),
+      y: Math.round(margin + (ry !== null ? ry : 0.5) * availY),
+    };
+  }
 
   const MEDIA_ICONS = Object.freeze({
     play:
@@ -98,6 +126,8 @@
       '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/><line x1="5" y1="19" x2="19" y2="19"/></svg>',
     undo:
       '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>',
+    redo:
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>',
     trash:
       '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
     plus:
@@ -1532,8 +1562,21 @@
       return Math.max(0.06, easeOutBack(Math.min(1, localT)));
     }
 
+    function isDeckVisible() {
+      if (disposed || !canvas.isConnected) return false;
+      if (wrap.closest?.('[hidden]')) return false;
+      const stage = wrap.closest?.('.aw-video-stage');
+      if (stage && (stage.hasAttribute('data-aw-fullscreen') || doc?.fullscreenElement === stage)) {
+        if (wrap.closest?.('.aw-video-controls-dock')) return false;
+      }
+      if (Number(doc?.documentElement?.clientWidth || 0) > 0 && canvasWrap.clientWidth <= 0 && canvasWrap.clientHeight <= 0) {
+        return false;
+      }
+      return true;
+    }
+
     function draw() {
-      if (disposed || !canvas.isConnected) return;
+      if (!isDeckVisible()) return;
       const nowMs = win?.performance?.now ? win.performance.now() : Date.now();
       const st = getState();
       const rect = canvasWrap.getBoundingClientRect();
@@ -1945,7 +1988,10 @@
     }
 
     function tickLoop() {
-      if (disposed) return;
+      if (disposed || !isDeckVisible()) {
+        rafId = 0;
+        return;
+      }
       const st = getState();
       const needsFx = Boolean(revealAnim || collapseAnim || morphAnim);
       if (st.playing || (st.waveformPending && !reducedMotion) || needsFx) {
@@ -1958,7 +2004,7 @@
     }
 
     function ensureAnimating() {
-      if (disposed || rafId) return;
+      if (disposed || rafId || !isDeckVisible()) return;
       rafId = (win?.requestAnimationFrame || setTimeout)(tickLoop, 16);
     }
 
@@ -2342,20 +2388,36 @@
     let fsToolbarDragging = false;
     let fsDrawingAvoid = false;
     let fsAnnotPanelOpen = false;
-    let fsAnnotPanelPos = null; // { x, y } custom dragged position in stageEl
+    let fsAnnotPanelPos = null; // { x, y } stage-relative coordinates for current viewport
+    let fsAnnotPanelPosRatio = null; // { rx, ry } normalized 0..1 position adaptive across screen sizes
     let fsAnnotPanelSize = null; // { w, h } custom resized size in stageEl
+    const hydrateFsAnnotPanelLayout = (rawObj) => {
+      if (!rawObj || typeof rawObj !== 'object') return;
+      const rx = clampUnitRatio(rawObj.rx);
+      const ry = clampUnitRatio(rawObj.ry);
+      if (rx !== null && ry !== null) {
+        fsAnnotPanelPosRatio = { rx, ry };
+      }
+      const w = Number(rawObj.w);
+      const h = Number(rawObj.h);
+      if (Number.isFinite(w) && Number.isFinite(h) && w >= 260 && h >= 170) {
+        fsAnnotPanelSize = {
+          w: Math.max(300, Math.min(760, Math.round(w))),
+          h: Math.max(190, Math.min(920, Math.round(h))),
+        };
+      }
+    };
     try {
       const rawPanelSize = readLsPref(win, LS_FS_PANEL_SIZE_KEY, '');
-      if (rawPanelSize) {
-        const parsed = JSON.parse(rawPanelSize);
-        if (parsed && Number.isFinite(Number(parsed.w)) && Number.isFinite(Number(parsed.h))) {
-          fsAnnotPanelSize = {
-            w: Math.max(300, Math.min(760, Math.round(Number(parsed.w)))),
-            h: Math.max(190, Math.min(920, Math.round(Number(parsed.h)))),
-          };
-        }
-      }
+      if (rawPanelSize) hydrateFsAnnotPanelLayout(JSON.parse(rawPanelSize));
     } catch {}
+    try {
+      const rawPanelPos = readLsPref(win, LS_FS_PANEL_POS_KEY, '');
+      if (rawPanelPos) hydrateFsAnnotPanelLayout(JSON.parse(rawPanelPos));
+    } catch {}
+    if (opts.videoFullscreenAnnotPanelLayout && typeof opts.videoFullscreenAnnotPanelLayout === 'object') {
+      hydrateFsAnnotPanelLayout(opts.videoFullscreenAnnotPanelLayout);
+    }
     let fsAnnotPanelResizing = false;
     let fsWaveFloatOpen = false;
     let fsInlineOpen = false;
@@ -2367,14 +2429,44 @@
     let fsVertScrubPopEl = null;
     let fsVertScrubOpen = false;
     let fsVertScrubMode = 'attached'; // 'attached' | 'detached'
-    let fsVertScrubPos = null; // { x, y } stage-relative coordinates when detached
+    let fsVertScrubPos = null; // { x, y } stage-relative coordinates for current viewport when detached
+    let fsVertScrubPosRatio = null; // { rx, ry } normalized 0..1 detached position adaptive across screen sizes
     let fsVertScrubWidth = null; // custom width px shared across attached & detached states
+    const hydrateFsScrubState = (rawObj) => {
+      if (!rawObj || typeof rawObj !== 'object') return;
+      if (rawObj.mode === 'detached' || rawObj.mode === 'attached') {
+        fsVertScrubMode = rawObj.mode;
+      }
+      if (fsVertScrubMode === 'detached') {
+        const rx = clampUnitRatio(rawObj.rx);
+        const ry = clampUnitRatio(rawObj.ry);
+        if (rx !== null && ry !== null) {
+          fsVertScrubPosRatio = { rx, ry };
+        }
+      } else {
+        fsVertScrubPos = null;
+        fsVertScrubPosRatio = null;
+      }
+      if (rawObj.width !== undefined && rawObj.width !== null) {
+        const w = Number(rawObj.width);
+        if (Number.isFinite(w) && w >= 220 && w <= 1360) {
+          fsVertScrubWidth = Math.round(w);
+        }
+      }
+    };
     try {
       const rawScrubW = Number(readLsPref(win, LS_FS_SCRUB_WIDTH_KEY, ''));
-      if (Number.isFinite(rawScrubW) && rawScrubW >= 260 && rawScrubW <= 1360) {
+      if (Number.isFinite(rawScrubW) && rawScrubW >= 220 && rawScrubW <= 1360) {
         fsVertScrubWidth = Math.round(rawScrubW);
       }
     } catch {}
+    try {
+      const rawScrubState = readLsPref(win, LS_FS_SCRUB_STATE_KEY, '');
+      if (rawScrubState) hydrateFsScrubState(JSON.parse(rawScrubState));
+    } catch {}
+    if (opts.videoFullscreenScrubState && typeof opts.videoFullscreenScrubState === 'object') {
+      hydrateFsScrubState(opts.videoFullscreenScrubState);
+    }
     let fsVertScrubDragging = false;
     let scrubZoom = 1; // PR-style timeline zoom multiplier (>= 1)
     let scrubViewStart = 0; // normalized start of visible timeline window [0, 1 - 1 / scrubZoom]
@@ -2402,6 +2494,13 @@
     const recentRestoredCardIds = new Set();
     let annotResizeObs = null;
     let shapeCtxPopEl = null;
+
+    // Unified Annotation Session Undo / Redo History (all non-tool content mutations)
+    const MAX_ANNOT_HISTORY = 80;
+    let annotUndoStack = []; // Array<{ label: string, state: AnnotHistorySnapshot }>
+    let annotRedoStack = []; // Array<{ label: string, state: AnnotHistorySnapshot }>
+    let pendingTextEdit = null; // { annotationId, beforeNote, beforeSnapshot, timer }
+    let annotHistoryApplying = false;
 
     // Persistence & Archive State
     let annotPersistTimer = null;
@@ -3037,8 +3136,285 @@
       return { dataUrl, width: w, height: h };
     }
 
+    // ── Annotation Session Undo / Redo History Engine ────────────────────────
+    function cloneAnnotationsForHistory(list) {
+      return (Array.isArray(list) ? list : []).map((ann) => ({
+        id: ann.id,
+        seq: Number(ann.seq || 1),
+        color: ann.color || ANNOT_COLORS[0],
+        note: String(ann.note || ''),
+        status: ann.status === 'sent' ? 'sent' : 'pending',
+        sentAt: Number(ann.sentAt || 0),
+        anchors: Array.isArray(ann.anchors)
+          ? ann.anchors.map((anc) => ({
+              id: anc.id,
+              timeSec: Number(anc.timeSec || 0),
+              frameNo: anc.frameNo,
+              loopEndSec: anc.loopEndSec ?? null,
+              width: anc.width || 0,
+              height: anc.height || 0,
+              snapshotDataUrl: anc.snapshotDataUrl || '',
+              shapes: Array.isArray(anc.shapes) ? anc.shapes.map((s) => cloneShapeData(s)) : [],
+            }))
+          : [],
+      }));
+    }
+
+    function captureAnnotationHistoryState() {
+      return {
+        annotations: cloneAnnotationsForHistory(annotations),
+        nextAnnotationSeq,
+        selectedAnnotationId: String(selectedAnnotationId || ''),
+        selectedShapeRef: selectedShapeRef ? { ...selectedShapeRef } : null,
+        sentHistoryExpanded: Boolean(sentHistoryExpanded),
+      };
+    }
+
+    function hasPendingTextDiff() {
+      if (!pendingTextEdit) return false;
+      const cur = annotations.find((a) => a.id === pendingTextEdit.annotationId);
+      if (!cur) return false;
+      return String(cur.note || '') !== String(pendingTextEdit.beforeNote || '');
+    }
+
+    function canUndoAnnotation() {
+      return annotUndoStack.length > 0 || hasPendingTextDiff();
+    }
+
+    function canRedoAnnotation() {
+      return annotRedoStack.length > 0;
+    }
+
+    function syncAnnotHistoryButtonsUi() {
+      const canUndo = canUndoAnnotation();
+      const canRedo = canRedoAnnotation();
+      const undoLabel = hasPendingTextDiff()
+        ? '编辑批注文字'
+        : annotUndoStack[annotUndoStack.length - 1]?.label || '';
+      const redoLabel = annotRedoStack[annotRedoStack.length - 1]?.label || '';
+      const undoTitle = canUndo ? `撤销：${undoLabel} (Ctrl+Z)` : '暂无可撤销的批注操作 (Ctrl+Z)';
+      const redoTitle = canRedo ? `重做：${redoLabel} (Ctrl+Shift+Z / Ctrl+Y)` : '暂无可重做的批注操作 (Ctrl+Shift+Z / Ctrl+Y)';
+      hostEl.querySelectorAll('[data-aw-annot-act="undo"]').forEach((btn) => {
+        btn.disabled = !canUndo;
+        btn.title = undoTitle;
+      });
+      hostEl.querySelectorAll('[data-aw-annot-act="redo"]').forEach((btn) => {
+        btn.disabled = !canRedo;
+        btn.title = redoTitle;
+      });
+    }
+
+    function pushAnnotationHistorySnapshot(label, beforeSnapshot) {
+      if (annotHistoryApplying || !beforeSnapshot) return;
+      annotUndoStack.push({
+        label: String(label || '批注操作'),
+        state: beforeSnapshot,
+      });
+      if (annotUndoStack.length > MAX_ANNOT_HISTORY) {
+        annotUndoStack.shift();
+      }
+      annotRedoStack = [];
+      syncAnnotHistoryButtonsUi();
+    }
+
+    function flushPendingTextEdit({ silent = false } = {}) {
+      if (!pendingTextEdit) return false;
+      const entry = pendingTextEdit;
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      pendingTextEdit = null;
+      const cur = annotations.find((a) => a.id === entry.annotationId);
+      const changed = Boolean(cur && String(cur.note || '') !== String(entry.beforeNote || ''));
+      if (changed && !annotHistoryApplying) {
+        annotUndoStack.push({
+          label: '编辑批注文字',
+          state: entry.beforeSnapshot,
+        });
+        if (annotUndoStack.length > MAX_ANNOT_HISTORY) {
+          annotUndoStack.shift();
+        }
+        annotRedoStack = [];
+      }
+      if (!silent) syncAnnotHistoryButtonsUi();
+      return changed;
+    }
+
+    function recordNoteTextChange(ann, nextNote, { composing = false } = {}) {
+      if (!ann) return;
+      const prevNote = String(ann.note || '');
+      const normalized = String(nextNote ?? '');
+      if (prevNote === normalized) return;
+      if (pendingTextEdit && pendingTextEdit.annotationId !== ann.id) {
+        flushPendingTextEdit({ silent: true });
+      }
+      if (!pendingTextEdit && !annotHistoryApplying) {
+        pendingTextEdit = {
+          annotationId: ann.id,
+          beforeNote: prevNote,
+          beforeSnapshot: captureAnnotationHistoryState(),
+          timer: null,
+        };
+      }
+      ann.note = normalized;
+      if (!annotHistoryApplying) {
+        annotRedoStack = [];
+      }
+      if (pendingTextEdit) {
+        if (pendingTextEdit.timer) {
+          clearTimeout(pendingTextEdit.timer);
+          pendingTextEdit.timer = null;
+        }
+        if (!composing) {
+          pendingTextEdit.timer = setTimeout(() => {
+            if (!disposed) flushPendingTextEdit();
+          }, 650);
+        }
+      }
+      syncAnnotHistoryButtonsUi();
+    }
+
+    function applyAnnotationHistoryState(snap, { preserveFocusAnnId = '', fromInline = false } = {}) {
+      if (!snap) return;
+      const prevIds = new Set(annotations.map((a) => a.id));
+      annotHistoryApplying = true;
+      try {
+        annotations = cloneAnnotationsForHistory(snap.annotations);
+        nextAnnotationSeq = Math.max(1, Number(snap.nextAnnotationSeq || 1));
+        selectedAnnotationId = String(snap.selectedAnnotationId || '');
+        selectedShapeRef = snap.selectedShapeRef ? { ...snap.selectedShapeRef } : null;
+        sentHistoryExpanded = Boolean(snap.sentHistoryExpanded);
+
+        // Ensure selectedAnnotationId & selectedShapeRef remain valid
+        if (selectedAnnotationId && !annotations.some((a) => a.id === selectedAnnotationId && a.status !== 'sent')) {
+          selectedAnnotationId = getPendingAnnotations()[0]?.id || '';
+        }
+        if (selectedShapeRef) {
+          const sAnn = annotations.find((a) => a.id === selectedShapeRef.annotationId && a.status !== 'sent');
+          const sAnc = sAnn?.anchors?.find((x) => x.id === selectedShapeRef.anchorId);
+          if (!sAnc?.shapes?.some((s) => s.id === selectedShapeRef.shapeId)) {
+            selectedShapeRef = null;
+          }
+        }
+
+        if (isClickMotionActive()) {
+          for (const a of getPendingAnnotations()) {
+            if (!prevIds.has(a.id)) {
+              recentRestoredCardIds.add(a.id);
+              setTimeout(() => recentRestoredCardIds.delete(a.id), 480);
+            }
+          }
+        }
+
+        if (fsInlineOpen && fsInlineRef) {
+          const inlineAnn = annotations.find((a) => a.id === fsInlineRef.annotationId && a.status !== 'sent');
+          if (!inlineAnn) {
+            closeFsInlineNote({ immediate: true });
+          } else {
+            const inlineInp = hostEl.querySelector('.aw-fs-inline-input');
+            if (inlineInp && inlineInp.value !== inlineAnn.note) {
+              inlineInp.value = inlineAnn.note;
+              syncAnnotTextareaHeight(inlineInp);
+            }
+          }
+        }
+
+        renderAnnotationNotebook();
+        syncAllAnnotationViews();
+        schedulePersistAnnotations({ immediate: true });
+
+        if (fromInline && fsInlineOpen) {
+          const inlineInp = hostEl.querySelector('.aw-fs-inline-input');
+          if (inlineInp) {
+            try {
+              inlineInp.focus();
+              const len = inlineInp.value.length;
+              inlineInp.setSelectionRange(len, len);
+            } catch {}
+          }
+        } else if (preserveFocusAnnId) {
+          const inp = hostEl.querySelector(`.aw-annot-card[data-ann-id="${preserveFocusAnnId}"] .aw-annot-card-note`);
+          if (inp) {
+            try {
+              inp.focus();
+              const len = inp.value.length;
+              inp.setSelectionRange(len, len);
+            } catch {}
+          }
+        }
+      } finally {
+        annotHistoryApplying = false;
+      }
+      syncAnnotHistoryButtonsUi();
+    }
+
+    function detectFocusedNoteContext() {
+      const ae = doc?.activeElement;
+      if (!ae || !hostEl.contains(ae)) return { preserveFocusAnnId: '', fromInline: false };
+      if (ae.classList?.contains?.('aw-fs-inline-input') && fsInlineRef?.annotationId) {
+        return { preserveFocusAnnId: fsInlineRef.annotationId, fromInline: true };
+      }
+      if (ae.classList?.contains?.('aw-annot-card-note')) {
+        return { preserveFocusAnnId: ae.getAttribute('data-aw-ann-note') || '', fromInline: false };
+      }
+      return { preserveFocusAnnId: '', fromInline: false };
+    }
+
+    function undoAnnotationAction({ fromKeyboard = false } = {}) {
+      flushPendingTextEdit({ silent: true });
+      if (!annotUndoStack.length) {
+        syncAnnotHistoryButtonsUi();
+        return false;
+      }
+      const focusCtx = detectFocusedNoteContext();
+      const entry = annotUndoStack.pop();
+      annotRedoStack.push({
+        label: entry.label,
+        state: captureAnnotationHistoryState(),
+      });
+      if (annotRedoStack.length > MAX_ANNOT_HISTORY) {
+        annotRedoStack.shift();
+      }
+      applyAnnotationHistoryState(entry.state, focusCtx);
+      if (fromKeyboard) {
+        const visibleBtn = Array.from(hostEl.querySelectorAll('[data-aw-annot-act="undo"]')).find(
+          (b) => !b.hidden && b.offsetParent !== null
+        );
+        if (visibleBtn) triggerShortFx(visibleBtn, 'data-aw-undo-fx', '1', 280);
+      }
+      return true;
+    }
+
+    function redoAnnotationAction({ fromKeyboard = false } = {}) {
+      flushPendingTextEdit({ silent: true });
+      if (!annotRedoStack.length) {
+        syncAnnotHistoryButtonsUi();
+        return false;
+      }
+      const focusCtx = detectFocusedNoteContext();
+      const entry = annotRedoStack.pop();
+      annotUndoStack.push({
+        label: entry.label,
+        state: captureAnnotationHistoryState(),
+      });
+      if (annotUndoStack.length > MAX_ANNOT_HISTORY) {
+        annotUndoStack.shift();
+      }
+      applyAnnotationHistoryState(entry.state, focusCtx);
+      if (fromKeyboard) {
+        const visibleBtn = Array.from(hostEl.querySelectorAll('[data-aw-annot-act="redo"]')).find(
+          (b) => !b.hidden && b.offsetParent !== null
+        );
+        if (visibleBtn) triggerShortFx(visibleBtn, 'data-aw-redo-fx', '1', 280);
+      }
+      return true;
+    }
+
     // ── Annotation Model Operations ──────────────────────────────────────────
-    function createNewAnnotation({ note = '', attachCurrentTime = true, focusInput = false, colorOverride = '' } = {}) {
+    function createNewAnnotation({ note = '', attachCurrentTime = true, focusInput = false, colorOverride = '', recordHistory = true } = {}) {
+      if (recordHistory) flushPendingTextEdit({ silent: true });
+      const beforeSnapshot = recordHistory ? captureAnnotationHistoryState() : null;
       const seq = nextAnnotationSeq++;
       const color = colorOverride || ANNOT_COLORS[(seq - 1) % ANNOT_COLORS.length];
       const curTime = Math.round(getEffectiveTime() * 1000) / 1000;
@@ -3084,6 +3460,7 @@
       if (!isFullscreen) {
         annotDrawerOpen = true;
       }
+      if (beforeSnapshot) pushAnnotationHistorySnapshot('新建批注', beforeSnapshot);
       renderAnnotationNotebook();
       syncAllAnnotationViews();
       schedulePersistAnnotations({ immediate: true });
@@ -3096,13 +3473,13 @@
       return item;
     }
 
-    function ensureActivePendingAnnotation() {
+    function ensureActivePendingAnnotation({ recordHistory = false } = {}) {
       let active = annotations.find((a) => a.id === selectedAnnotationId && a.status !== 'sent');
       if (!active) {
         active = getPendingAnnotations()[0] || null;
       }
       if (!active) {
-        active = createNewAnnotation({ attachCurrentTime: false, focusInput: false });
+        active = createNewAnnotation({ attachCurrentTime: false, focusInput: false, recordHistory });
       } else {
         selectedAnnotationId = active.id;
       }
@@ -3148,10 +3525,12 @@
 
     function addShapeToActiveAnnotation(rawShape, { targetAnnotationId = '', timeSecOverride = null } = {}) {
       if (!isVideo || !rawShape) return null;
+      flushPendingTextEdit({ silent: true });
+      const beforeSnapshot = captureAnnotationHistoryState();
       let ann = targetAnnotationId
         ? annotations.find((a) => a.id === targetAnnotationId && a.status !== 'sent')
         : null;
-      if (!ann) ann = ensureActivePendingAnnotation();
+      if (!ann) ann = ensureActivePendingAnnotation({ recordHistory: false });
       const t = timeSecOverride !== null && timeSecOverride !== undefined ? timeSecOverride : getEffectiveTime();
       const anc = ensureAnchorForTime(ann, t);
       const shape = {
@@ -3174,6 +3553,7 @@
         startAnnotFxLoop();
       }
 
+      pushAnnotationHistorySnapshot('圈选批注', beforeSnapshot);
       renderAnnotationNotebook();
       syncAllAnnotationViews();
       schedulePersistAnnotations({ immediate: true });
@@ -3182,6 +3562,7 @@
 
     function deleteShapeByRef(ref) {
       if (!ref) return false;
+      flushPendingTextEdit({ silent: true });
       const ann = annotations.find((a) => a.id === ref.annotationId && a.status !== 'sent');
       if (!ann) return false;
       const ancIdx = (ann.anchors || []).findIndex((x) => x.id === ref.anchorId);
@@ -3189,10 +3570,12 @@
       const anc = ann.anchors[ancIdx];
       const shIdx = (anc.shapes || []).findIndex((s) => s.id === ref.shapeId);
       if (shIdx === -1) return false;
+      const beforeSnapshot = captureAnnotationHistoryState();
       anc.shapes.splice(shIdx, 1);
       if (selectedShapeRef && selectedShapeRef.shapeId === ref.shapeId) {
         selectedShapeRef = null;
       }
+      pushAnnotationHistorySnapshot('删除圈选', beforeSnapshot);
       renderAnnotationNotebook();
       syncAllAnnotationViews();
       schedulePersistAnnotations({ immediate: true });
@@ -3201,6 +3584,7 @@
 
     function reassignShapeToAnnotation(ref, targetAnnId) {
       if (!ref) return false;
+      flushPendingTextEdit({ silent: true });
       const srcAnn = annotations.find((a) => a.id === ref.annotationId && a.status !== 'sent');
       if (!srcAnn) return false;
       const srcAncIdx = (srcAnn.anchors || []).findIndex((x) => x.id === ref.anchorId);
@@ -3208,10 +3592,15 @@
       const srcAnc = srcAnn.anchors[srcAncIdx];
       const shIdx = (srcAnc.shapes || []).findIndex((s) => s.id === ref.shapeId);
       if (shIdx === -1) return false;
+      if (targetAnnId !== '__new__') {
+        const checkDst = annotations.find((a) => a.id === targetAnnId && a.status !== 'sent');
+        if (!checkDst || checkDst.id === srcAnn.id) return false;
+      }
+      const beforeSnapshot = captureAnnotationHistoryState();
 
       let dstAnn =
         targetAnnId === '__new__'
-          ? createNewAnnotation({ attachCurrentTime: false, focusInput: false })
+          ? createNewAnnotation({ attachCurrentTime: false, focusInput: false, recordHistory: false })
           : annotations.find((a) => a.id === targetAnnId && a.status !== 'sent');
       if (!dstAnn || dstAnn.id === srcAnn.id) return false;
 
@@ -3230,6 +3619,7 @@
       dstAnc.shapes.push(movedShape);
       selectedAnnotationId = dstAnn.id;
       selectedShapeRef = { annotationId: dstAnn.id, anchorId: dstAnc.id, shapeId: movedShape.id };
+      pushAnnotationHistorySnapshot('修改圈选归属', beforeSnapshot);
       renderAnnotationNotebook();
       syncAllAnnotationViews();
       schedulePersistAnnotations({ immediate: true });
@@ -3239,14 +3629,17 @@
 
     function duplicateShapeByRef(ref) {
       if (!ref) return null;
+      flushPendingTextEdit({ silent: true });
       const ann = annotations.find((a) => a.id === ref.annotationId && a.status !== 'sent');
       const anc = ann?.anchors?.find((x) => x.id === ref.anchorId);
       const orig = anc?.shapes?.find((s) => s.id === ref.shapeId);
       if (!ann || !anc || !orig) return null;
+      const beforeSnapshot = captureAnnotationHistoryState();
       const shifted = translateAnnotationShape(cloneShapeData(orig), 0.032, 0.032);
       shifted.id = makeUid('sh');
       anc.shapes.push(shifted);
       selectedShapeRef = { annotationId: ann.id, anchorId: anc.id, shapeId: shifted.id };
+      pushAnnotationHistorySnapshot('复制圈选', beforeSnapshot);
       renderAnnotationNotebook();
       syncAllAnnotationViews();
       schedulePersistAnnotations({ immediate: true });
@@ -3254,32 +3647,24 @@
     }
 
     function undoLastShapeOnCurrentFrame() {
-      const curTime = getEffectiveTime();
-      // Prefer undoing from currently selected annotation first, then last pending annotation on this frame
-      const ordered = [];
-      const sel = annotations.find((a) => a.id === selectedAnnotationId && a.status !== 'sent');
-      if (sel) ordered.push(sel);
-      for (let i = annotations.length - 1; i >= 0; i--) {
-        const a = annotations[i];
-        if (a.status !== 'sent' && a !== sel) ordered.push(a);
-      }
-      for (const ann of ordered) {
-        for (const anc of ann.anchors || []) {
-          if (Math.abs(Number(anc.timeSec || 0) - curTime) <= FRAME_MATCH_TOL_SEC && anc.shapes?.length) {
-            const removed = anc.shapes.pop();
-            if (selectedShapeRef?.shapeId === removed?.id) selectedShapeRef = null;
-            renderAnnotationNotebook();
-            syncAllAnnotationViews();
-            schedulePersistAnnotations({ immediate: true });
-            return true;
-          }
-        }
-      }
-      return false;
+      return undoAnnotationAction();
     }
 
     function clearShapesOnCurrentFrame() {
+      flushPendingTextEdit({ silent: true });
       const curTime = getEffectiveTime();
+      let hasAny = false;
+      for (const ann of getPendingAnnotations()) {
+        for (const anc of ann.anchors || []) {
+          if (Math.abs(Number(anc.timeSec || 0) - curTime) <= FRAME_MATCH_TOL_SEC && anc.shapes?.length) {
+            hasAny = true;
+            break;
+          }
+        }
+        if (hasAny) break;
+      }
+      if (!hasAny) return 0;
+      const beforeSnapshot = captureAnnotationHistoryState();
       let cleared = 0;
       for (const ann of getPendingAnnotations()) {
         for (const anc of ann.anchors || []) {
@@ -3291,6 +3676,7 @@
       }
       if (cleared > 0) {
         selectedShapeRef = null;
+        pushAnnotationHistorySnapshot('清空本帧圈选', beforeSnapshot);
         renderAnnotationNotebook();
         syncAllAnnotationViews();
         schedulePersistAnnotations({ immediate: true });
@@ -3334,8 +3720,10 @@
     }
 
     function restoreSentAnnotation(annId) {
+      flushPendingTextEdit({ silent: true });
       const ann = annotations.find((a) => a.id === annId && a.status === 'sent');
       if (!ann) return false;
+      const beforeSnapshot = captureAnnotationHistoryState();
       ann.status = 'pending';
       ann.sentAt = 0;
       selectedAnnotationId = ann.id;
@@ -3343,6 +3731,7 @@
         recentRestoredCardIds.add(ann.id);
         setTimeout(() => recentRestoredCardIds.delete(ann.id), 480);
       }
+      pushAnnotationHistorySnapshot('还原批注', beforeSnapshot);
       renderAnnotationNotebook();
       syncAllAnnotationViews();
       schedulePersistAnnotations({ immediate: true });
@@ -3351,8 +3740,10 @@
     }
 
     function restoreAllSentAnnotations() {
+      flushPendingTextEdit({ silent: true });
       const sent = getSentAnnotations();
       if (!sent.length) return 0;
+      const beforeSnapshot = captureAnnotationHistoryState();
       for (const a of sent) {
         a.status = 'pending';
         a.sentAt = 0;
@@ -3363,6 +3754,7 @@
       }
       selectedAnnotationId = sent[0].id;
       sentHistoryExpanded = false;
+      pushAnnotationHistorySnapshot('还原全部批注', beforeSnapshot);
       renderAnnotationNotebook();
       syncAllAnnotationViews();
       schedulePersistAnnotations({ immediate: true });
@@ -3371,9 +3763,14 @@
     }
 
     function clearSentAnnotations() {
+      flushPendingTextEdit({ silent: true });
+      const sentCount = getSentAnnotations().length;
+      if (!sentCount) return 0;
+      const beforeSnapshot = captureAnnotationHistoryState();
       const before = annotations.length;
       annotations = annotations.filter((a) => a.status !== 'sent');
       sentHistoryExpanded = false;
+      pushAnnotationHistorySnapshot('清空已发送批注', beforeSnapshot);
       renderAnnotationNotebook();
       syncAllAnnotationViews();
       schedulePersistAnnotations({ immediate: true });
@@ -3618,6 +4015,8 @@
       }
 
       // Contract 2.5: NEVER destroy sent annotations — archive into collapsible '已发送' with full restore!
+      flushPendingTextEdit({ silent: true });
+      const beforeArchiveSnapshot = captureAnnotationHistoryState();
       const sentAt = Date.now();
       for (const ann of pending) {
         ann.status = 'sent';
@@ -3625,6 +4024,7 @@
       }
       selectedAnnotationId = '';
       selectedShapeRef = null;
+      pushAnnotationHistorySnapshot('发送批注归档', beforeArchiveSnapshot);
       renderAnnotationNotebook();
       syncAllAnnotationViews();
       schedulePersistAnnotations({ immediate: true });
@@ -3975,14 +4375,54 @@
       }
     }
 
-    function persistFsVertScrubWidth() {
+    function persistFsVertScrubState() {
+      const cleanWidth =
+        Number.isFinite(fsVertScrubWidth) && fsVertScrubWidth >= 220
+          ? Math.round(Math.max(220, Math.min(1360, fsVertScrubWidth)))
+          : null;
+      const isDetached = fsVertScrubMode === 'detached';
+      const cleanRx = isDetached ? clampUnitRatio(fsVertScrubPosRatio?.rx) : null;
+      const cleanRy = isDetached ? clampUnitRatio(fsVertScrubPosRatio?.ry) : null;
+      const payload =
+        !isDetached && cleanWidth === null
+          ? null
+          : {
+              mode: isDetached ? 'detached' : 'attached',
+              rx: cleanRx,
+              ry: cleanRy,
+              width: cleanWidth,
+            };
       try {
-        if (Number.isFinite(fsVertScrubWidth) && fsVertScrubWidth >= 260) {
-          writeLsPref(win, LS_FS_SCRUB_WIDTH_KEY, String(Math.round(fsVertScrubWidth)));
+        if (cleanWidth !== null) {
+          writeLsPref(win, LS_FS_SCRUB_WIDTH_KEY, String(cleanWidth));
         } else {
           win?.localStorage?.removeItem?.(LS_FS_SCRUB_WIDTH_KEY);
         }
+        if (payload) {
+          writeLsPref(win, LS_FS_SCRUB_STATE_KEY, JSON.stringify(payload));
+        } else {
+          win?.localStorage?.removeItem?.(LS_FS_SCRUB_STATE_KEY);
+        }
       } catch {}
+      if (typeof opts.onUpdateFullscreenPrefs === 'function') {
+        opts.onUpdateFullscreenPrefs({ videoFullscreenScrubState: payload });
+      }
+    }
+
+    function persistFsVertScrubWidth() {
+      persistFsVertScrubState();
+    }
+
+    function captureFsVertScrubRatioFromCurrentDom() {
+      if (fsVertScrubMode !== 'detached' || !fsVertScrubPos) return;
+      const stageEl = hostEl.querySelector('.aw-video-stage');
+      if (!stageEl) return;
+      const sr = stageEl.getBoundingClientRect();
+      const stageW = Math.max(260, sr.width || stageEl.clientWidth || win.innerWidth || 1000);
+      const stageH = Math.max(180, sr.height || stageEl.clientHeight || win.innerHeight || 700);
+      const popW = fsVertScrubPopEl?.offsetWidth || fsVertScrubWidth || 360;
+      const popH = fsVertScrubPopEl?.offsetHeight || 74;
+      fsVertScrubPosRatio = computeStageRatioPos(fsVertScrubPos.x, fsVertScrubPos.y, popW, popH, stageW, stageH, 8);
     }
 
     function syncFsVertScrubDetachBtnUi() {
@@ -4038,7 +4478,11 @@
 
       let left = 12;
       let top = 12;
-      if (isDetached && fsVertScrubPos) {
+      if (isDetached && fsVertScrubPosRatio) {
+        const projected = projectStageRatioPos(fsVertScrubPosRatio, popW, popH, stageW, stageH, 8);
+        left = projected.x;
+        top = projected.y;
+      } else if (isDetached && fsVertScrubPos) {
         left = fsVertScrubPos.x;
         top = fsVertScrubPos.y;
       } else if (refRect && (fsEdge === 'left' || fsEdge === 'right')) {
@@ -4056,6 +4500,9 @@
       top = Math.max(8, Math.min(Math.max(8, stageH - popH - 8), top));
       if (isDetached) {
         fsVertScrubPos = { x: Math.round(left), y: Math.round(top) };
+        if (!fsVertScrubPosRatio) {
+          fsVertScrubPosRatio = computeStageRatioPos(left, top, popW, popH, stageW, stageH, 8);
+        }
       }
 
       if (animateDock && isClickMotionActive()) {
@@ -4079,17 +4526,20 @@
       const stageEl = hostEl.querySelector('.aw-video-stage');
 
       if (targetMode === 'detached') {
-        if (fsVertScrubPopEl && stageEl && !fsVertScrubPos) {
+        if (fsVertScrubPopEl && stageEl && !fsVertScrubPos && !fsVertScrubPosRatio) {
           const sr = stageEl.getBoundingClientRect();
           const pr = fsVertScrubPopEl.getBoundingClientRect();
           const stageW = Math.max(260, sr.width || stageEl.clientWidth || win.innerWidth || 1000);
+          const stageH = Math.max(180, sr.height || stageEl.clientHeight || win.innerHeight || 700);
           const curLeft = Math.round(pr.left - sr.left);
           const curTop = Math.round(pr.top - sr.top);
           const curW = Math.round(pr.width || fsVertScrubPopEl.offsetWidth || 320);
+          const curH = Math.round(pr.height || fsVertScrubPopEl.offsetHeight || 74);
           const nextW = fsVertScrubWidth ? Math.min(stageW - 16, fsVertScrubWidth) : Math.max(curW, Math.min(360, stageW - 24));
           const deltaW = Math.max(0, nextW - curW);
           const adjustedX = fsEdge === 'right' ? curLeft - deltaW : curLeft;
           fsVertScrubPos = { x: adjustedX, y: curTop };
+          fsVertScrubPosRatio = computeStageRatioPos(adjustedX, curTop, nextW, curH, stageW, stageH, 8);
         }
         fsVertScrubMode = 'detached';
         syncFsVertScrubDetachBtnUi();
@@ -4097,6 +4547,8 @@
           if (fsVertScrubPopEl) fsVertScrubPopEl.removeAttribute('data-aw-pop-open');
           positionFsVertScrubPopover({ animateDock: true });
           if (fsVertScrubPopEl) triggerShortFx(fsVertScrubPopEl, 'data-aw-scrub-fx', 'detach', 240);
+          captureFsVertScrubRatioFromCurrentDom();
+          persistFsVertScrubState();
         }
         syncFsToolbarUi();
         if (isFullscreen) wakeFullscreenControls();
@@ -4106,6 +4558,8 @@
       // Re-docking back onto the fullscreen toolbar
       fsVertScrubMode = 'attached';
       fsVertScrubPos = null;
+      fsVertScrubPosRatio = null;
+      persistFsVertScrubState();
       const isHoriz = fsEdge === 'bottom' || fsEdge === 'top';
       if (isHoriz) {
         if (fsToolbarCollapsed) setFsToolbarCollapsed(false, { persist: false });
@@ -4133,6 +4587,7 @@
       if (resetMode) {
         fsVertScrubMode = 'attached';
         fsVertScrubPos = null;
+        fsVertScrubPosRatio = null;
       }
       if (fsVertScrubPopEl) {
         const el = fsVertScrubPopEl;
@@ -4147,7 +4602,12 @@
       if (isFullscreen) wakeFullscreenControls();
     }
 
-    function closeAllMediaPopovers({ immediate = false, includeAttachedScrub = false, includeDetachedScrub = false } = {}) {
+    function closeAllMediaPopovers({
+      immediate = false,
+      includeAttachedScrub = false,
+      includeDetachedScrub = false,
+      resetScrubMode = false,
+    } = {}) {
       closeVolumePopover({ immediate });
       closeToolsPopover({ immediate });
       closeSendMenuPopover({ immediate });
@@ -4155,7 +4615,7 @@
       if (fsVertScrubPopEl) {
         const isDetached = fsVertScrubMode === 'detached';
         if ((isDetached && includeDetachedScrub) || (!isDetached && includeAttachedScrub)) {
-          closeFsVertScrubPopover({ immediate, resetMode: includeDetachedScrub });
+          closeFsVertScrubPopover({ immediate, resetMode: Boolean(resetScrubMode) });
         }
       }
     }
@@ -4585,11 +5045,16 @@
         });
         const endScrubDrag = (e) => {
           if (!sDragging) return;
+          const didMove = sMoved;
           sDragging = false;
           sMoved = false;
           fsVertScrubDragging = false;
           pop.setAttribute('data-dragging', '0');
           try { dragHead.releasePointerCapture(e.pointerId); } catch {}
+          if (didMove && fsVertScrubMode === 'detached') {
+            captureFsVertScrubRatioFromCurrentDom();
+            persistFsVertScrubState();
+          }
         };
         dragHead.addEventListener('pointerup', endScrubDrag);
         dragHead.addEventListener('pointercancel', endScrubDrag);
@@ -4666,7 +5131,10 @@
           rActive = false;
           fsVertScrubDragging = false;
           pop.setAttribute('data-resizing', '0');
-          persistFsVertScrubWidth();
+          if (fsVertScrubMode === 'detached') {
+            captureFsVertScrubRatioFromCurrentDom();
+          }
+          persistFsVertScrubState();
           try { resizer.releasePointerCapture(e.pointerId); } catch {}
         };
         resizer.addEventListener('pointerup', endScrubResize);
@@ -4770,7 +5238,12 @@
         btn.addEventListener('click', () => {
           const hex = btn.getAttribute('data-aw-ctx-color');
           if (hex) {
-            curShape.color = hex;
+            if (curShape.color !== hex) {
+              flushPendingTextEdit({ silent: true });
+              const beforeSnapshot = captureAnnotationHistoryState();
+              curShape.color = hex;
+              pushAnnotationHistorySnapshot('修改圈选颜色', beforeSnapshot);
+            }
             annotColor = hex;
             drawAnnotOverlay();
             renderAnnotationNotebook();
@@ -5185,7 +5658,35 @@
       }
     }
 
+    function isMediaUiControlVisible(el) {
+      if (!el || !el.isConnected) return false;
+      if (el.closest?.('[hidden]')) return false;
+      if (isFullscreen && el.closest?.('.aw-video-controls-dock')) return false;
+      const tb = el.closest?.('.aw-fs-toolbar');
+      if (tb) {
+        if (tb.hidden || tb.getAttribute('data-collapsed') === '1') return false;
+        const isVert = tb.getAttribute('data-orientation') === 'vertical';
+        if (isVert && (el.closest?.('.aw-fs-scrub-wrap') || el.classList?.contains('aw-fs-time-btn'))) {
+          return false;
+        }
+        if (tb.getAttribute('data-scrub-detached') === '1' && el.closest?.('.aw-fs-scrub-wrap')) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     function syncTimeUi() {
+      const btns = hostEl.querySelectorAll('.aw-media-time-btn');
+      if (!btns.length) return;
+      let anyVisible = false;
+      for (let i = 0; i < btns.length; i++) {
+        if (isMediaUiControlVisible(btns[i])) {
+          anyVisible = true;
+          break;
+        }
+      }
+      if (!anyVisible) return;
       const cur = getEffectiveTime();
       const dur = getTotalDuration();
       let labelText = '';
@@ -5196,8 +5697,9 @@
         const showHours = dur >= 3600;
         labelText = `${formatTimecode(cur, { showHours })} / ${formatTimecode(dur, { showHours })}`;
       }
-      hostEl.querySelectorAll('.aw-media-time-btn').forEach((btn) => {
-        btn.textContent = labelText;
+      btns.forEach((btn) => {
+        if (!isMediaUiControlVisible(btn)) return;
+        if (btn.textContent !== labelText) btn.textContent = labelText;
       });
     }
 
@@ -5547,48 +6049,84 @@
       if (!isVideo) return;
       const scrubs = hostEl.querySelectorAll('.aw-media-scrub');
       if (!scrubs.length) return;
+      const visibleScrubs = [];
+      scrubs.forEach((s) => {
+        if (isMediaUiControlVisible(s)) visibleScrubs.push(s);
+      });
+      const visiblePlayheads = [];
+      hostEl.querySelectorAll('.aw-scrub-zoom-playhead').forEach((ph) => {
+        if (isMediaUiControlVisible(ph)) visiblePlayheads.push(ph);
+      });
+      if (!visibleScrubs.length && !visiblePlayheads.length) return;
+
       const dur = getTotalDuration();
       const cur = getEffectiveTime();
       const w = getScrubViewWindow();
       const curNorm = dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0;
       const rawPct = dur > 0 ? ((curNorm - w.startNorm) / w.spanNorm) * 100 : 0;
       const clampedFillPct = Math.max(0, Math.min(100, rawPct));
-      const thumbInView = rawPct >= -1 && rawPct <= 101;
+      const fillStr = `${clampedFillPct.toFixed(2)}%`;
+      const thumbOp = rawPct >= -1 && rawPct <= 101 ? '1' : '0';
       const endBufNorm =
         mediaEl?.buffered?.length && dur > 0
           ? Math.max(0, Math.min(1, ((isLiveStream() ? liveOffsetSec : 0) + mediaEl.buffered.end(mediaEl.buffered.length - 1)) / dur))
           : null;
       const endBufPct = endBufNorm !== null ? Math.max(0, Math.min(100, ((endBufNorm - w.startNorm) / w.spanNorm) * 100)) : null;
+      const bufStr = endBufPct !== null ? `${endBufPct.toFixed(2)}%` : '';
       const hasAb = loopA !== null && loopB !== null && dur > 0 && loopB > loopA + 0.05;
-      scrubs.forEach((scrub) => {
+      visibleScrubs.forEach((scrub) => {
         const fill = scrub.querySelector('.aw-media-scrub-fill');
         const thumb = scrub.querySelector('.aw-media-scrub-thumb');
         const bufEl = scrub.querySelector('.aw-media-scrub-buf');
         const abEl = scrub.querySelector('.aw-media-scrub-ab');
-        if (fill) fill.style.width = `${clampedFillPct.toFixed(2)}%`;
-        if (thumb) {
-          thumb.style.left = `${clampedFillPct.toFixed(2)}%`;
-          thumb.style.opacity = thumbInView ? '1' : '0';
+        if (fill && scrub.__awLastFill !== fillStr) {
+          fill.style.width = fillStr;
+          scrub.__awLastFill = fillStr;
         }
-        if (bufEl && endBufPct !== null) bufEl.style.width = `${endBufPct.toFixed(2)}%`;
+        if (thumb) {
+          if (scrub.__awLastThumbLeft !== fillStr) {
+            thumb.style.left = fillStr;
+            scrub.__awLastThumbLeft = fillStr;
+          }
+          if (scrub.__awLastThumbOp !== thumbOp) {
+            thumb.style.opacity = thumbOp;
+            scrub.__awLastThumbOp = thumbOp;
+          }
+        }
+        if (bufEl && endBufPct !== null && scrub.__awLastBuf !== bufStr) {
+          bufEl.style.width = bufStr;
+          scrub.__awLastBuf = bufStr;
+        }
         if (abEl) {
           if (hasAb) {
             const abStartNorm = Math.max(w.startNorm, loopA / dur);
             const abEndNorm = Math.min(w.endNorm, loopB / dur);
             if (abEndNorm > abStartNorm) {
-              abEl.hidden = false;
-              abEl.style.left = `${(((abStartNorm - w.startNorm) / w.spanNorm) * 100).toFixed(2)}%`;
-              abEl.style.width = `${Math.max(0.5, ((abEndNorm - abStartNorm) / w.spanNorm) * 100).toFixed(2)}%`;
-            } else {
+              const abL = `${(((abStartNorm - w.startNorm) / w.spanNorm) * 100).toFixed(2)}%`;
+              const abW = `${Math.max(0.5, ((abEndNorm - abStartNorm) / w.spanNorm) * 100).toFixed(2)}%`;
+              const abKey = `${abL}|${abW}`;
+              if (scrub.__awLastAb !== abKey) {
+                abEl.hidden = false;
+                abEl.style.left = abL;
+                abEl.style.width = abW;
+                scrub.__awLastAb = abKey;
+              }
+            } else if (scrub.__awLastAb !== 'hidden') {
               abEl.hidden = true;
+              scrub.__awLastAb = 'hidden';
             }
-          } else {
+          } else if (scrub.__awLastAb !== 'hidden') {
             abEl.hidden = true;
+            scrub.__awLastAb = 'hidden';
           }
         }
       });
-      hostEl.querySelectorAll('.aw-scrub-zoom-playhead').forEach((ph) => {
-        ph.style.left = `${(curNorm * 100).toFixed(2)}%`;
+      const phLeft = `${(curNorm * 100).toFixed(2)}%`;
+      visiblePlayheads.forEach((ph) => {
+        if (ph.__awLastLeft !== phLeft) {
+          ph.style.left = phLeft;
+          ph.__awLastLeft = phLeft;
+        }
       });
     }
 
@@ -5796,6 +6334,9 @@
             waveDeck?.triggerRevealWave?.(originNorm);
           } else {
             waveDeck?.redraw?.();
+          }
+          if (mediaEl && !mediaEl.paused && !mediaEl.ended) {
+            waveDeck?.startAnim?.();
           }
         });
       } else {
@@ -6058,14 +6599,40 @@
       });
     }
 
+    function captureFsAnnotPanelRatioFromCurrentDom() {
+      if (!fsAnnotPanelPos) return;
+      const stageEl = hostEl.querySelector('.aw-video-stage');
+      const panelEl = hostEl.querySelector('.aw-fs-annot-panel');
+      if (!stageEl || !panelEl) return;
+      const sr = stageEl.getBoundingClientRect();
+      const stageW = Math.max(240, sr.width || stageEl.clientWidth || win.innerWidth || 1000);
+      const stageH = Math.max(180, sr.height || stageEl.clientHeight || win.innerHeight || 700);
+      const pW = panelEl.offsetWidth || fsAnnotPanelSize?.w || Math.min(368, stageW - 24);
+      const pH = panelEl.offsetHeight || fsAnnotPanelSize?.h || Math.min(stageH * 0.56, stageH - 96);
+      fsAnnotPanelPosRatio = computeStageRatioPos(fsAnnotPanelPos.x, fsAnnotPanelPos.y, pW, pH, stageW, stageH, 8);
+    }
+
     function saveFsPanelSizePref() {
+      const rx = clampUnitRatio(fsAnnotPanelPosRatio?.rx);
+      const ry = clampUnitRatio(fsAnnotPanelPosRatio?.ry);
+      const w = fsAnnotPanelSize && Number.isFinite(fsAnnotPanelSize.w) ? Math.round(fsAnnotPanelSize.w) : null;
+      const h = fsAnnotPanelSize && Number.isFinite(fsAnnotPanelSize.h) ? Math.round(fsAnnotPanelSize.h) : null;
+      const layoutPayload = rx === null && ry === null && w === null && h === null ? null : { rx, ry, w, h };
       try {
         if (fsAnnotPanelSize) {
           writeLsPref(win, LS_FS_PANEL_SIZE_KEY, JSON.stringify(fsAnnotPanelSize));
         } else {
           win?.localStorage?.removeItem?.(LS_FS_PANEL_SIZE_KEY);
         }
+        if (rx !== null && ry !== null) {
+          writeLsPref(win, LS_FS_PANEL_POS_KEY, JSON.stringify({ rx, ry }));
+        } else {
+          win?.localStorage?.removeItem?.(LS_FS_PANEL_POS_KEY);
+        }
       } catch {}
+      if (typeof opts.onUpdateFullscreenPrefs === 'function') {
+        opts.onUpdateFullscreenPrefs({ videoFullscreenAnnotPanelLayout: layoutPayload });
+      }
     }
 
     function updateFsAnnotPanelFreeCorner(panelEl, x, pW, stageW) {
@@ -6107,7 +6674,11 @@
 
       let x;
       let y;
-      if (fsAnnotPanelPos) {
+      if (fsAnnotPanelPosRatio) {
+        const projected = projectStageRatioPos(fsAnnotPanelPosRatio, pW, pH, stageW, stageH, 8);
+        x = projected.x;
+        y = projected.y;
+      } else if (fsAnnotPanelPos) {
         x = fsAnnotPanelPos.x;
         y = fsAnnotPanelPos.y;
       } else if (!clampOnly) {
@@ -6130,7 +6701,7 @@
       }
       x = Math.max(8, Math.min(Math.max(8, stageW - pW - 8), x));
       y = Math.max(8, Math.min(Math.max(8, stageH - pH - 8), y));
-      if (fsAnnotPanelPos) fsAnnotPanelPos = { x: Math.round(x), y: Math.round(y) };
+      if (fsAnnotPanelPos || fsAnnotPanelPosRatio) fsAnnotPanelPos = { x: Math.round(x), y: Math.round(y) };
       if (animateReset && isClickMotionActive()) {
         panelEl.setAttribute('data-aw-panel-reset', '1');
         clearTimeout(panelEl.__awResetTimer);
@@ -6201,7 +6772,12 @@
         }
         waveDrawer.hidden = !videoWaveOpen;
       }
-      requestAnimationFrame(() => waveDeck?.redraw?.());
+      requestAnimationFrame(() => {
+        waveDeck?.redraw?.();
+        if (mediaEl && !mediaEl.paused && !mediaEl.ended) {
+          waveDeck?.startAnim?.();
+        }
+      });
     }
 
     function setFsAnnotPanelOpen(nextOpen, { immediate = false } = {}) {
@@ -6564,10 +7140,9 @@
           b.setAttribute('data-active', b.getAttribute('data-aw-annot-color') === annotColor ? '1' : '0');
         });
         const curShapes = getCurrentFrameShapeEntries();
-        const undoBtn = paletteEl.querySelector('[data-aw-annot-act="undo"]');
-        if (undoBtn) undoBtn.disabled = curShapes.length === 0;
         const clearBtn = paletteEl.querySelector('[data-aw-annot-act="clear"]');
         if (clearBtn) clearBtn.disabled = curShapes.length === 0;
+        syncAnnotHistoryButtonsUi();
       }
       if (panelEl) {
         const countEl = panelEl.querySelector('.aw-fs-panel-head-count');
@@ -6807,11 +7382,10 @@
             b.setAttribute('data-active', b.getAttribute('data-aw-annot-color') === annotColor ? '1' : '0');
           });
           const curShapes = getCurrentFrameShapeEntries();
-          const undoBtn = notebook.querySelector('[data-aw-annot-act="undo"]');
-          if (undoBtn) undoBtn.disabled = curShapes.length === 0;
           const clearBtn = notebook.querySelector('[data-aw-annot-act="clear"]');
           if (clearBtn) clearBtn.disabled = curShapes.length === 0;
         }
+        syncAnnotHistoryButtonsUi();
       }
       if (isVideo) {
         const stage = hostEl.querySelector('.aw-video-stage');
@@ -6855,7 +7429,10 @@
           try {
             const res = await opts.onRelinkAnnotations({ recordId: recId, targetPath: curData.path, mode: 'copy' });
             if (!disposed && res?.ok && res.record) {
+              flushPendingTextEdit({ silent: true });
+              const beforeSnapshot = captureAnnotationHistoryState();
               hydrateRecordIntoMemory(res.record, { merge: true });
+              pushAnnotationHistorySnapshot('导入历史批注', beforeSnapshot);
               duplicateCandidates = [];
               annotRecoveryNotice = `已从「${cand.fileName}」复制导入批注到当前文件`;
               annotDrawerOpen = true;
@@ -6962,7 +7539,10 @@
           try {
             const res = await opts.onRelinkAnnotations({ recordId: rid, targetPath: curData.path, mode: 'move' });
             if (!disposed && res?.ok && res.record) {
+              flushPendingTextEdit({ silent: true });
+              const beforeSnapshot = captureAnnotationHistoryState();
               hydrateRecordIntoMemory(res.record, { merge: false });
+              pushAnnotationHistorySnapshot('导入历史批注', beforeSnapshot);
               if (isClickMotionActive()) {
                 for (const a of getPendingAnnotations()) {
                   recentRestoredCardIds.add(a.id);
@@ -7106,6 +7686,11 @@
             inp.addEventListener('compositionend', () => {
               inp.__awComposing = false;
               syncAnnotTextareaHeight(inp);
+              const aid = inp.getAttribute('data-aw-ann-note');
+              const hit = annotations.find((a) => a.id === aid);
+              if (hit) {
+                recordNoteTextChange(hit, inp.value, { composing: false });
+              }
             });
             inp.addEventListener('focus', () => {
               const aid = inp.getAttribute('data-aw-ann-note');
@@ -7118,7 +7703,7 @@
               const hit = annotations.find((a) => a.id === aid);
               syncAnnotTextareaHeight(inp);
               if (hit) {
-                hit.note = String(e.currentTarget.value || '');
+                recordNoteTextChange(hit, e.currentTarget.value, { composing: Boolean(inp.__awComposing) });
                 if (fsInlineOpen && fsInlineRef?.annotationId === aid) {
                   const inlineInp = hostEl.querySelector('.aw-fs-inline-input');
                   if (inlineInp && inlineInp.value !== hit.note) {
@@ -7131,6 +7716,7 @@
               }
             });
             inp.addEventListener('blur', () => {
+              flushPendingTextEdit();
               schedulePersistAnnotations({ immediate: true });
             });
           });
@@ -7138,11 +7724,17 @@
           listHost.querySelectorAll('[data-aw-ann-link]').forEach((btn) => {
             btn.addEventListener('click', (e) => {
               e.stopPropagation();
+              flushPendingTextEdit({ silent: true });
               const aid = btn.getAttribute('data-aw-ann-link');
               const hit = annotations.find((a) => a.id === aid && a.status !== 'sent');
               if (!hit) return;
+              const beforeSnapshot = captureAnnotationHistoryState();
+              const prevCount = (hit.anchors || []).length;
               selectedAnnotationId = hit.id;
               ensureAnchorForTime(hit, getEffectiveTime());
+              if ((hit.anchors || []).length !== prevCount) {
+                pushAnnotationHistorySnapshot('关联时间锚点', beforeSnapshot);
+              }
               renderAnnotationNotebook();
               syncAllAnnotationViews();
               schedulePersistAnnotations({ immediate: true });
@@ -7154,12 +7746,16 @@
               const aid = btn.getAttribute('data-aw-ann-del');
               const cardEl = btn.closest('.aw-annot-card');
               const performDelete = () => {
+                flushPendingTextEdit({ silent: true });
+                if (!annotations.some((a) => a.id === aid)) return;
+                const beforeSnapshot = captureAnnotationHistoryState();
                 annotations = annotations.filter((a) => a.id !== aid);
                 if (selectedAnnotationId === aid) {
                   selectedAnnotationId = getPendingAnnotations()[0]?.id || '';
                 }
                 if (selectedShapeRef?.annotationId === aid) selectedShapeRef = null;
                 if (fsInlineRef?.annotationId === aid) closeFsInlineNote({ immediate: true });
+                pushAnnotationHistorySnapshot('删除批注', beforeSnapshot);
                 renderAnnotationNotebook();
                 syncAllAnnotationViews();
                 schedulePersistAnnotations({ immediate: true });
@@ -7185,11 +7781,15 @@
           listHost.querySelectorAll('[data-aw-anc-del]').forEach((btn) => {
             btn.addEventListener('click', (e) => {
               e.stopPropagation();
+              flushPendingTextEdit({ silent: true });
               const [aid, ancId] = String(btn.getAttribute('data-aw-anc-del') || '').split(':');
               const hit = annotations.find((a) => a.id === aid);
               if (!hit) return;
+              if (!(hit.anchors || []).some((x) => x.id === ancId)) return;
+              const beforeSnapshot = captureAnnotationHistoryState();
               hit.anchors = (hit.anchors || []).filter((x) => x.id !== ancId);
               if (selectedShapeRef?.anchorId === ancId) selectedShapeRef = null;
+              pushAnnotationHistorySnapshot('移除时间锚点', beforeSnapshot);
               renderAnnotationNotebook();
               syncAllAnnotationViews();
               schedulePersistAnnotations({ immediate: true });
@@ -7306,11 +7906,16 @@
     function drawAnnotOverlay() {
       if (!isVideo) return;
       const canvas = hostEl.querySelector('.aw-video-annot-canvas');
+      if (!canvas) return;
+      if (!annotMode && !annotations.length && !annotDraftShape) {
+        if (!canvas.hidden) canvas.hidden = true;
+        return;
+      }
       const frame = hostEl.querySelector('.aw-video-frame');
-      if (!canvas || !frame || !mediaEl) return;
+      if (!frame || !mediaEl) return;
       const entries = getCurrentFrameShapeEntries();
       if (!annotMode && !entries.length) {
-        canvas.hidden = true;
+        if (!canvas.hidden) canvas.hidden = true;
         return;
       }
       canvas.hidden = false;
@@ -7441,6 +8046,7 @@
 
     function startUiSyncLoop() {
       if (disposed || rafUiId) return;
+      let lastUiSyncMs = 0;
       const step = () => {
         if (disposed || !mediaEl) {
           rafUiId = 0;
@@ -7450,11 +8056,17 @@
         if (loopA !== null && loopB !== null && loopB > loopA + 0.05 && !mediaEl.paused && cur >= loopB) {
           seekTo(loopA);
         }
-        if (isVideo && !mediaEl.paused && !mediaEl.ended && !scrubbingActive) {
-          ensureTimeInScrubView(cur, { mode: 'page' });
+        const nowMs = win?.performance?.now ? win.performance.now() : Date.now();
+        // Throttle HUD/progress bar DOM sync to ~30Hz max so high-refresh (120-240Hz) displays never
+        // thrash Blink layout/compositor while playing 60fps fullscreen video.
+        if (nowMs - lastUiSyncMs >= 33 || mediaEl.paused || mediaEl.ended) {
+          lastUiSyncMs = nowMs;
+          if (isVideo && !mediaEl.paused && !mediaEl.ended && !scrubbingActive && scrubZoom > 1.001) {
+            ensureTimeInScrubView(cur, { mode: 'page' });
+          }
+          syncTimeUi();
+          syncScrubUi();
         }
-        syncTimeUi();
-        syncScrubUi();
         if (!mediaEl.paused && !mediaEl.ended) {
           rafUiId = (win?.requestAnimationFrame || setTimeout)(step, 33);
         } else {
@@ -7483,7 +8095,8 @@
               <div class="aw-annot-colors" role="radiogroup" aria-label="圈选颜色">
                 ${ANNOT_COLORS.map((hex, i) => `<button type="button" class="aw-annot-color-btn" data-aw-annot-color="${hex}" data-active="${i === 0 ? '1' : '0'}" style="background:${hex}" title="圈选颜色 ${i + 1}" aria-label="圈选颜色 ${i + 1}"></button>`).join('')}
               </div>
-              <button type="button" class="aw-media-ctrl-btn" data-aw-annot-act="undo" disabled title="撤销当前帧上一处圈选">${MEDIA_ICONS.undo}<span>撤销</span></button>
+              <button type="button" class="aw-media-ctrl-btn" data-aw-annot-act="undo" disabled title="暂无可撤销的批注操作 (Ctrl+Z)">${MEDIA_ICONS.undo}<span>撤销</span></button>
+              <button type="button" class="aw-media-ctrl-btn" data-aw-annot-act="redo" disabled title="暂无可重做的批注操作 (Ctrl+Shift+Z / Ctrl+Y)">${MEDIA_ICONS.redo}<span>重做</span></button>
               <button type="button" class="aw-media-ctrl-btn" data-aw-annot-act="clear" disabled title="清空当前帧全部圈选">${MEDIA_ICONS.trash}<span>清空本帧</span></button>
               <div class="aw-annot-actions-right">
                 ${archiveBtnHtml}
@@ -7502,6 +8115,8 @@
         <div class="aw-annot-notebook aw-annot-notebook-audio" data-aw-media-drag="1" hidden>
           <div class="aw-annot-toolbar">
             <span class="aw-annot-head-title">${MEDIA_ICONS.notebook}<span>音频批注本</span></span>
+            <button type="button" class="aw-media-ctrl-btn" data-aw-annot-act="undo" disabled title="暂无可撤销的批注操作 (Ctrl+Z)">${MEDIA_ICONS.undo}<span>撤销</span></button>
+            <button type="button" class="aw-media-ctrl-btn" data-aw-annot-act="redo" disabled title="暂无可重做的批注操作 (Ctrl+Shift+Z / Ctrl+Y)">${MEDIA_ICONS.redo}<span>重做</span></button>
             <div class="aw-annot-actions-right">
               ${archiveBtnHtml}
               <button type="button" class="aw-ghost-btn" data-aw-annot-act="new" title="新建一条批注并记入当前时间点或 A-B 选区">${MEDIA_ICONS.plus}<span>新建批注</span></button>
@@ -7637,7 +8252,8 @@
                 ${ANNOT_COLORS.map((hex, i) => `<button type="button" class="aw-annot-color-btn" data-aw-annot-color="${hex}" data-active="${i === 0 ? '1' : '0'}" style="background:${hex}" title="颜色 ${i + 1}" aria-label="颜色 ${i + 1}"></button>`).join('')}
               </div>
               <span class="aw-fs-pal-sep" aria-hidden="true"></span>
-              <button type="button" class="aw-fs-pal-btn" data-aw-annot-act="undo" disabled title="撤销当前帧上一笔">${MEDIA_ICONS.undo}</button>
+              <button type="button" class="aw-fs-pal-btn" data-aw-annot-act="undo" disabled title="暂无可撤销的批注操作 (Ctrl+Z)">${MEDIA_ICONS.undo}</button>
+              <button type="button" class="aw-fs-pal-btn" data-aw-annot-act="redo" disabled title="暂无可重做的批注操作 (Ctrl+Shift+Z / Ctrl+Y)">${MEDIA_ICONS.redo}</button>
               <button type="button" class="aw-fs-pal-btn" data-aw-annot-act="clear" disabled title="清空当前帧全部圈选">${MEDIA_ICONS.trash}</button>
             </div>
 
@@ -8060,6 +8676,18 @@
           e.stopPropagation();
           toggleAnnotDrawer(false);
         });
+        if (isAudio) {
+          notebookEl.querySelector('[data-aw-annot-act="undo"]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            triggerShortFx(e.currentTarget, 'data-aw-undo-fx', '1', 280);
+            undoAnnotationAction();
+          });
+          notebookEl.querySelector('[data-aw-annot-act="redo"]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            triggerShortFx(e.currentTarget, 'data-aw-redo-fx', '1', 280);
+            redoAnnotationAction();
+          });
+        }
       }
 
       // Audio-specific controls
@@ -8152,7 +8780,12 @@
               triggerShortFx(btn, 'data-aw-swatch-fx', '1', 280);
               const selCtx = findSelectedShapeContext();
               if (selCtx && annotTool === 'select') {
-                selCtx.shape.color = hex;
+                if (selCtx.shape.color !== hex) {
+                  flushPendingTextEdit({ silent: true });
+                  const beforeSnapshot = captureAnnotationHistoryState();
+                  selCtx.shape.color = hex;
+                  pushAnnotationHistorySnapshot('修改圈选颜色', beforeSnapshot);
+                }
                 drawAnnotOverlay();
                 schedulePersistAnnotations({ immediate: true });
               }
@@ -8162,7 +8795,12 @@
           rootEl.querySelector('[data-aw-annot-act="undo"]')?.addEventListener('click', (e) => {
             e.stopPropagation();
             triggerShortFx(e.currentTarget, 'data-aw-undo-fx', '1', 280);
-            undoLastShapeOnCurrentFrame();
+            undoAnnotationAction();
+          });
+          rootEl.querySelector('[data-aw-annot-act="redo"]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            triggerShortFx(e.currentTarget, 'data-aw-redo-fx', '1', 280);
+            redoAnnotationAction();
           });
           rootEl.querySelector('[data-aw-annot-act="clear"]')?.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -8451,10 +9089,15 @@
             });
             const endPanelDrag = (e) => {
               if (!pDragging) return;
+              const didMove = pMoved;
               pDragging = false;
               pMoved = false;
               setFsDrawingAvoid(false);
               try { panelDragHead.releasePointerCapture(e.pointerId); } catch {}
+              if (didMove) {
+                captureFsAnnotPanelRatioFromCurrentDom();
+                saveFsPanelSizePref();
+              }
             };
             panelDragHead.addEventListener('pointerup', endPanelDrag);
             panelDragHead.addEventListener('pointercancel', endPanelDrag);
@@ -8559,6 +9202,7 @@
               fsAnnotPanelResizing = false;
               panelEl.removeAttribute('data-resizing');
               try { resizer.releasePointerCapture(e.pointerId); } catch {}
+              captureFsAnnotPanelRatioFromCurrentDom();
               saveFsPanelSizePref();
               syncAllAnnotTextareaHeights();
             };
@@ -8590,6 +9234,10 @@
               inlineInput.__awComposing = false;
               syncAnnotTextareaHeight(inlineInput);
               positionFsInlineNote({ useCustomIfSet: true });
+              if (fsInlineRef) {
+                const ann = annotations.find((a) => a.id === fsInlineRef.annotationId && a.status !== 'sent');
+                if (ann) recordNoteTextChange(ann, inlineInput.value, { composing: false });
+              }
             });
             inlineInput.addEventListener('input', () => {
               syncAnnotTextareaHeight(inlineInput);
@@ -8597,7 +9245,7 @@
               if (!fsInlineRef) return;
               const ann = annotations.find((a) => a.id === fsInlineRef.annotationId && a.status !== 'sent');
               if (!ann) return;
-              ann.note = inlineInput.value;
+              recordNoteTextChange(ann, inlineInput.value, { composing: Boolean(inlineInput.__awComposing) });
               const cardInput = hostEl.querySelector(`.aw-annot-card[data-ann-id="${ann.id}"] .aw-annot-card-note`);
               if (cardInput && cardInput.value !== ann.note) {
                 cardInput.value = ann.note;
@@ -8606,15 +9254,21 @@
               renderScrubAnnotDots();
               schedulePersistAnnotations({ immediate: false });
             });
+            inlineInput.addEventListener('blur', () => {
+              flushPendingTextEdit();
+              schedulePersistAnnotations({ immediate: true });
+            });
             inlineInput.addEventListener('keydown', (e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
                 e.preventDefault();
                 e.stopPropagation();
+                flushPendingTextEdit();
                 schedulePersistAnnotations({ immediate: true });
                 closeFsInlineNote({ returnFocus: true });
               } else if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
+                flushPendingTextEdit();
                 schedulePersistAnnotations({ immediate: true });
                 closeFsInlineNote({ returnFocus: true });
               }
@@ -8623,11 +9277,13 @@
 
           inlineEl.querySelector('[data-aw-fs-inline-act="save"]')?.addEventListener('click', (e) => {
             e.stopPropagation();
+            flushPendingTextEdit();
             schedulePersistAnnotations({ immediate: true });
             closeFsInlineNote({ returnFocus: true });
           });
           inlineEl.querySelector('[data-aw-fs-inline-act="close"]')?.addEventListener('click', (e) => {
             e.stopPropagation();
+            flushPendingTextEdit();
             schedulePersistAnnotations({ immediate: true });
             closeFsInlineNote({ returnFocus: true });
           });
@@ -8792,6 +9448,8 @@
             });
 
             if (hit) {
+              flushPendingTextEdit({ silent: true });
+              const beforeDragSnapshot = captureAnnotationHistoryState();
               selectedAnnotationId = hit.annotation.id;
               selectedShapeRef = { annotationId: hit.annotation.id, anchorId: hit.anchor.id, shapeId: hit.shape.id };
               shapeDragging = {
@@ -8803,6 +9461,7 @@
                 startClientY: e.clientY,
                 moved: false,
                 origShape: cloneShapeData(hit.shape),
+                beforeSnapshot: beforeDragSnapshot,
               };
               if (isFullscreen) setFsDrawingAvoid(true);
               try { annotCanvas.setPointerCapture(e.pointerId); } catch {}
@@ -8881,6 +9540,9 @@
               shapeDragging = null;
               setFsDrawingAvoid(false);
               try { annotCanvas.releasePointerCapture(e.pointerId); } catch {}
+              if (dragInfo.moved && dragInfo.beforeSnapshot) {
+                pushAnnotationHistorySnapshot('移动圈选', dragInfo.beforeSnapshot);
+              }
               drawAnnotOverlay();
               schedulePersistAnnotations({ immediate: true });
               if (isFullscreen && !dragInfo.moved && e.type === 'pointerup') {
@@ -9217,6 +9879,41 @@
         }
       }
 
+      // Unified Annotation Undo / Redo (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y)
+      const modPrimary = (ev.ctrlKey || ev.metaKey) && !ev.altKey;
+      if (modPrimary && !ev.isComposing) {
+        const keyLow = String(ev.key || '').toLowerCase();
+        const isUndoKey = keyLow === 'z' && !ev.shiftKey;
+        const isRedoKey = (keyLow === 'z' && ev.shiftKey) || (keyLow === 'y' && !ev.shiftKey);
+        if (isUndoKey || isRedoKey) {
+          const targetEl = ev.target;
+          const activeElNow = doc.activeElement;
+          const inOwnAnnotInput =
+            Boolean(targetEl?.closest?.('.aw-annot-card-note, .aw-fs-inline-input') && hostEl.contains(targetEl)) ||
+            Boolean(activeElNow?.closest?.('.aw-annot-card-note, .aw-fs-inline-input') && hostEl.contains(activeElNow));
+          const stageActiveNow =
+            isFullscreen ||
+            hostEl.contains(targetEl) ||
+            (activeElNow && hostEl.contains(activeElNow)) ||
+            (doc.body?.classList?.contains('aw-shell') && (!activeElNow || activeElNow === doc.body));
+          const annotSurfaceOpen = Boolean(annotMode || annotDrawerOpen || (isFullscreen && fsAnnotPanelOpen));
+          if (inOwnAnnotInput || (!isEditable(targetEl) && !isEditable(activeElNow) && stageActiveNow && annotSurfaceOpen)) {
+            if (isUndoKey && canUndoAnnotation()) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              undoAnnotationAction({ fromKeyboard: true });
+              return;
+            }
+            if (isRedoKey && canRedoAnnotation()) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              redoAnnotationAction({ fromKeyboard: true });
+              return;
+            }
+          }
+        }
+      }
+
       if (isEditable(ev.target) || isEditable(doc.activeElement)) return;
 
       // Never hijack user's custom navigator hotkey (e.g. Tab)
@@ -9451,10 +10148,30 @@
           const rawOp = Number(cfg.videoFullscreenStripOpacity);
           fsToolbarOpacity = Math.max(0.35, Math.min(1, rawOp > 1.5 ? rawOp / 100 : rawOp));
         }
+        if (cfg.videoFullscreenScrubState !== undefined) {
+          if (cfg.videoFullscreenScrubState === null) {
+            fsVertScrubMode = 'attached';
+            fsVertScrubPos = null;
+            fsVertScrubPosRatio = null;
+            fsVertScrubWidth = null;
+          } else if (typeof cfg.videoFullscreenScrubState === 'object') {
+            hydrateFsScrubState(cfg.videoFullscreenScrubState);
+          }
+        }
+        if (cfg.videoFullscreenAnnotPanelLayout !== undefined) {
+          if (cfg.videoFullscreenAnnotPanelLayout === null) {
+            fsAnnotPanelPos = null;
+            fsAnnotPanelPosRatio = null;
+            fsAnnotPanelSize = null;
+          } else if (typeof cfg.videoFullscreenAnnotPanelLayout === 'object') {
+            hydrateFsAnnotPanelLayout(cfg.videoFullscreenAnnotPanelLayout);
+          }
+        }
         syncFsToolbarUi();
         if (isFullscreen) {
           positionFsToolbar();
           positionFsDrawPalette();
+          if (fsVertScrubOpen) positionFsVertScrubPopover();
           if (fsAnnotPanelOpen) positionFsAnnotPanel({ clampOnly: true });
           if (fsInlineOpen) positionFsInlineNote({ useCustomIfSet: true });
         }
@@ -9500,6 +10217,8 @@
       openShapeContextMenu,
       reassignShapeToAnnotation,
       deleteShapeByRef,
+      undoAnnotation: undoAnnotationAction,
+      redoAnnotation: redoAnnotationAction,
       restoreSentAnnotation,
       restoreAllSentAnnotations,
       clearSentAnnotations,
@@ -9549,7 +10268,9 @@
         fsVertScrubOpen,
         fsVertScrubMode,
         fsVertScrubPos: fsVertScrubPos ? { ...fsVertScrubPos } : null,
+        fsVertScrubPosRatio: fsVertScrubPosRatio ? { ...fsVertScrubPosRatio } : null,
         fsVertScrubWidth,
+        fsAnnotPanelPosRatio: fsAnnotPanelPosRatio ? { ...fsAnnotPanelPosRatio } : null,
         scrubZoom,
         scrubViewStart,
         fsInlineOpen,
@@ -9560,6 +10281,10 @@
         annotTool,
         selectedAnnotationId,
         selectedShapeRef,
+        annotUndoCount: annotUndoStack.length + (hasPendingTextDiff() ? 1 : 0),
+        annotRedoCount: annotRedoStack.length,
+        canUndoAnnotation: canUndoAnnotation(),
+        canRedoAnnotation: canRedoAnnotation(),
         pendingAnnotationsCount: getPendingAnnotations().length,
         sentAnnotationsCount: getSentAnnotations().length,
         currentFrameShapesCount: getCurrentFrameShapeEntries().length,
@@ -9576,6 +10301,11 @@
         manualReloadNeeded,
       }),
       destroy() {
+        if (pendingTextEdit?.timer) {
+          clearTimeout(pendingTextEdit.timer);
+          pendingTextEdit.timer = null;
+        }
+        pendingTextEdit = null;
         if (annotDirty || annotPersistTimer) {
           persistAnnotationsNow();
         }

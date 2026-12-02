@@ -129,6 +129,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   videoFullscreenStripOffset: 0.5, // 0.08..0.92 along docked edge
   videoFullscreenToolbarCollapsed: false, // false = expanded compact bar on entry; true = collapsed edge handle
   videoFullscreenStripOpacity: 0.92, // 0.35..1.0 (legacy 0..100 auto-migrated)
+  videoFullscreenScrubState: null, // null | { mode: 'attached'|'detached', rx: 0..1|null, ry: 0..1|null, width: 220..1360|null }
+  videoFullscreenAnnotPanelLayout: null, // null | { rx: 0..1|null, ry: 0..1|null, w: 260..920|null, h: 170..920|null }
   mediaShortcutsEnabled: true,
   mediaPlayPauseHotkey: 'Space',
   mediaAuxShortcutsEnabled: true,
@@ -498,6 +500,45 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     if (Number.isFinite(rawOp)) {
       const normOp = rawOp > 1.5 ? rawOp / 100 : rawOp;
       next.videoFullscreenStripOpacity = Math.round(Math.max(0.35, Math.min(1.0, normOp)) * 100) / 100;
+    }
+  }
+  const parseStrictFiniteNum = (v) => {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : NaN;
+    }
+    return NaN;
+  };
+  if (src.videoFullscreenScrubState !== undefined) {
+    const rawScrub = src.videoFullscreenScrubState;
+    if (rawScrub === null) {
+      next.videoFullscreenScrubState = null;
+    } else if (rawScrub && typeof rawScrub === 'object' && !Array.isArray(rawScrub)) {
+      const mode = rawScrub.mode === 'detached' ? 'detached' : 'attached';
+      const rxNum = parseStrictFiniteNum(rawScrub.rx);
+      const ryNum = parseStrictFiniteNum(rawScrub.ry);
+      const wNum = parseStrictFiniteNum(rawScrub.width);
+      const rx = mode === 'detached' && Number.isFinite(rxNum) ? Math.round(Math.max(0, Math.min(1, rxNum)) * 10000) / 10000 : null;
+      const ry = mode === 'detached' && Number.isFinite(ryNum) ? Math.round(Math.max(0, Math.min(1, ryNum)) * 10000) / 10000 : null;
+      const width = Number.isFinite(wNum) && wNum >= 220 ? Math.round(Math.max(220, Math.min(1360, wNum))) : null;
+      next.videoFullscreenScrubState = mode === 'attached' && width === null ? null : { mode, rx, ry, width };
+    }
+  }
+  if (src.videoFullscreenAnnotPanelLayout !== undefined) {
+    const rawLay = src.videoFullscreenAnnotPanelLayout;
+    if (rawLay === null) {
+      next.videoFullscreenAnnotPanelLayout = null;
+    } else if (rawLay && typeof rawLay === 'object' && !Array.isArray(rawLay)) {
+      const rxNum = parseStrictFiniteNum(rawLay.rx);
+      const ryNum = parseStrictFiniteNum(rawLay.ry);
+      const wNum = parseStrictFiniteNum(rawLay.w);
+      const hNum = parseStrictFiniteNum(rawLay.h);
+      const rx = Number.isFinite(rxNum) ? Math.round(Math.max(0, Math.min(1, rxNum)) * 10000) / 10000 : null;
+      const ry = Number.isFinite(ryNum) ? Math.round(Math.max(0, Math.min(1, ryNum)) * 10000) / 10000 : null;
+      const w = Number.isFinite(wNum) && wNum >= 260 ? Math.round(Math.max(260, Math.min(920, wNum))) : null;
+      const h = Number.isFinite(hNum) && hNum >= 170 ? Math.round(Math.max(170, Math.min(920, hNum))) : null;
+      next.videoFullscreenAnnotPanelLayout = rx === null && ry === null && w === null && h === null ? null : { rx, ry, w, h };
     }
   }
   if (typeof src.mediaShortcutsEnabled === 'boolean') next.mediaShortcutsEnabled = src.mediaShortcutsEnabled;

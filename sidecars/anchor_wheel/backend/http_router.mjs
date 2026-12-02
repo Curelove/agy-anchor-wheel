@@ -304,16 +304,11 @@ export function createRouterHandlers({
     return { ok: true, ...result };
   });
 
-  routes.set('POST /api/nav-context', (data) => {
-    let changed = false;
+  routes.set('POST /api/nav-context', async (data) => {
     if (Array.isArray(data?.workspaceRoots) && data.workspaceRoots.length) {
-      changed = backlinkIndex.updateConfig({ workspaceRoots: data.workspaceRoots });
+      backlinkIndex.updateConfig({ workspaceRoots: data.workspaceRoots });
     }
-    if (changed || backlinkIndex.lastScanMs === 0) {
-      backlinkIndex.rescan({ force: false });
-    } else {
-      backlinkIndex.scheduleBackgroundRescan();
-    }
+    await backlinkIndex.ensureFreshAsync({ maxWaitMs: 220 });
     const ctx = buildNavContext({
       stateStore,
       backlinkIndex,
@@ -364,38 +359,31 @@ export function createRouterHandlers({
     return effectivePreviewService.getPreview(data?.path || '', { animated });
   });
 
-  routes.set('GET /api/backlinks', (data) => {
-    let changed = false;
+  routes.set('GET /api/backlinks', async (data) => {
     if (data?.workspace) {
       const incoming = String(data.workspace).split('|').filter(Boolean);
       if (incoming.length) {
-        changed = backlinkIndex.updateConfig({ workspaceRoots: incoming });
+        backlinkIndex.updateConfig({ workspaceRoots: incoming });
       }
     }
-    if (changed || backlinkIndex.lastScanMs === 0) {
-      backlinkIndex.rescan({ force: false });
-    } else {
-      backlinkIndex.scheduleBackgroundRescan();
-    }
+    await backlinkIndex.ensureFreshAsync({ maxWaitMs: 220 });
     const targetPath = String(data?.path || '').trim();
     return { ok: true, ...backlinkIndex.getLinksForFile(targetPath) };
   });
 
-  routes.set('POST /api/index/rescan', (data) => {
+  routes.set('POST /api/index/rescan', async (data) => {
     if (Array.isArray(data?.workspaceRoots) && data.workspaceRoots.length) {
       backlinkIndex.updateConfig({ workspaceRoots: data.workspaceRoots });
     }
-    const stats = backlinkIndex.rescan({ force: Boolean(data?.force) });
+    const stats = await backlinkIndex.rescanAsync({ force: Boolean(data?.force) });
     return { ok: true, stats };
   });
 
-  routes.set('GET /api/files/tree', (data) => {
+  routes.set('GET /api/files/tree', async (data) => {
     if (data?.root) {
       backlinkIndex.updateConfig({ workspaceRoots: String(data.root).split('|').filter(Boolean) });
     }
-    if (backlinkIndex.lastScanMs === 0) {
-      backlinkIndex.rescan({ force: false });
-    }
+    await backlinkIndex.ensureFreshAsync({ maxWaitMs: 220 });
     const files = backlinkIndex.listFiles({
       filter: data?.filter || 'all',
       query: data?.q || '',

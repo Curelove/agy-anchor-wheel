@@ -1141,6 +1141,8 @@
         videoFullscreenStripOffset: state.settings?.videoFullscreenStripOffset ?? 0.5,
         videoFullscreenToolbarCollapsed: Boolean(state.settings?.videoFullscreenToolbarCollapsed),
         videoFullscreenStripOpacity: state.settings?.videoFullscreenStripOpacity ?? 0.92,
+        videoFullscreenScrubState: state.settings?.videoFullscreenScrubState || null,
+        videoFullscreenAnnotPanelLayout: state.settings?.videoFullscreenAnnotPanelLayout || null,
         mediaShortcutsEnabled: state.settings?.mediaShortcutsEnabled !== false,
         mediaPlayPauseHotkey:
           state.settings?.mediaPlayPauseHotkey !== undefined ? state.settings.mediaPlayPauseHotkey : 'Space',
@@ -2008,6 +2010,8 @@
             videoFullscreenStripOffset: state.settings?.videoFullscreenStripOffset,
             videoFullscreenToolbarCollapsed: state.settings?.videoFullscreenToolbarCollapsed,
             videoFullscreenStripOpacity: state.settings?.videoFullscreenStripOpacity,
+            videoFullscreenScrubState: state.settings?.videoFullscreenScrubState,
+            videoFullscreenAnnotPanelLayout: state.settings?.videoFullscreenAnnotPanelLayout,
           });
           mCtrl?.setMediaShortcutConfig?.({
             mediaShortcutsEnabled: state.settings?.mediaShortcutsEnabled !== false,

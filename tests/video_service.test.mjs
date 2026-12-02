@@ -715,3 +715,48 @@ test('HTTP 206 media streaming emits ETag/Last-Modified, honors If-Range, allows
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
   }
 });
+
+test('VideoService probeMedia deduplicates concurrent in-flight probes for the same file', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-probe-dedup-'));
+  const cacheDir = path.join(tmpRoot, 'cache');
+  const wavPath = path.join(tmpRoot, 'dedup.wav');
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  // Minimal valid 16-bit mono PCM WAV
+  const hdr = Buffer.alloc(44);
+  hdr.write('RIFF', 0, 4, 'ascii');
+  hdr.writeUInt32LE(36 + 320, 4);
+  hdr.write('WAVE', 8, 4, 'ascii');
+  hdr.write('fmt ', 12, 4, 'ascii');
+  hdr.writeUInt32LE(16, 16);
+  hdr.writeUInt16LE(1, 20);
+  hdr.writeUInt16LE(1, 22);
+  hdr.writeUInt32LE(8000, 24);
+  hdr.writeUInt32LE(16000, 28);
+  hdr.writeUInt16LE(2, 32);
+  hdr.writeUInt16LE(16, 34);
+  hdr.write('data', 36, 4, 'ascii');
+  hdr.writeUInt32LE(320, 40);
+  fs.writeFileSync(wavPath, Buffer.concat([hdr, Buffer.alloc(320)]));
+
+  const svc = new VideoService({ cacheDir, tokenSecret: 'dedup-test-secret' });
+  try {
+    const stat = fs.statSync(wavPath);
+    let inflightInserts = 0;
+    const origSet = svc.inflightProbes.set.bind(svc.inflightProbes);
+    svc.inflightProbes.set = (...args) => {
+      inflightInserts += 1;
+      return origSet(...args);
+    };
+    const p1 = svc.probeMedia(wavPath, stat);
+    const p2 = svc.probeMedia(wavPath, stat);
+    assert.equal(svc.inflightProbes.size, 1, 'Concurrent probeMedia calls must share a single inflight entry');
+    assert.equal(inflightInserts, 1, 'Only one underlying probe job must be spawned for concurrent calls');
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.deepEqual(r1, r2);
+    assert.equal(svc.inflightProbes.size, 0, 'inflightProbes must clean up cleanly after completion');
+  } finally {
+    svc.dispose();
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
+  }
+});

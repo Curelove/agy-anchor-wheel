@@ -531,7 +531,10 @@ test('Batch 1 [P0-02]: CDP Bridge enforces strict target allowlist, isolated-wor
       try { browserProc.kill(); } catch {}
     }
     await new Promise((r) => fixtureServer.close(() => r()));
-    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 });
+    await new Promise((r) => setTimeout(r, 120));
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
+    } catch {}
   }
 });
 

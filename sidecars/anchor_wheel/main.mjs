@@ -351,9 +351,9 @@ export async function startServer(options = {}) {
     ...(options.brainDir && !options.fileSearchOptions?.brainDir ? { brainDir: options.brainDir } : {}),
   });
 
-  // Initial lightweight scan in background tick so boot never blocks
+  // Initial cooperative async scan in background tick so boot & media RPCs never block the event loop
   setImmediate(() => {
-    try { backlinkIndex.rescan({ force: false }); } catch {}
+    void backlinkIndex.rescanAsync({ force: false }).catch(() => {});
   });
 
   let activePort = 0;
@@ -657,8 +657,54 @@ export async function startServer(options = {}) {
   });
 
   try { server.requestTimeout = 0; } catch {}
-  await new Promise((resolve) => server.listen(options.port || 0, '127.0.0.1', resolve));
-  activePort = server.address().port;
+  // Avoid OS-assigned ephemeral ports that WHATWG Fetch/Chromium treat as forbidden (>= 1024)
+  const WHATWG_BAD_PORTS = new Set([
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
+  ]);
+  const requestedPort = Number(options.port || 0);
+  const listenOnce = (srv, portNum) =>
+    new Promise((resolve, reject) => {
+      const onErr = (err) => {
+        srv.off('listening', onOk);
+        reject(err);
+      };
+      const onOk = () => {
+        srv.off('error', onErr);
+        resolve();
+      };
+      srv.once('error', onErr);
+      srv.once('listening', onOk);
+      srv.listen(portNum, '127.0.0.1');
+    });
+  const heldBadServers = [];
+  let listeningOk = false;
+  try {
+    const maxAttempts = requestedPort === 0 ? 10 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      await listenOnce(server, requestedPort);
+      activePort = server.address().port;
+      if (requestedPort !== 0 || !WHATWG_BAD_PORTS.has(activePort)) {
+        listeningOk = true;
+        break;
+      }
+      await new Promise((resolve) => server.close(() => resolve()));
+      if (attempt < maxAttempts - 1) {
+        // Briefly hold the bad port with a dummy socket so the OS assigns a different ephemeral port
+        const blocker = http.createServer();
+        try {
+          await listenOnce(blocker, activePort);
+          heldBadServers.push(blocker);
+        } catch {}
+      }
+    }
+  } finally {
+    for (const s of heldBadServers) {
+      try { s.close(); } catch {}
+    }
+  }
+  if (!listeningOk) {
+    throw new Error(`Failed to allocate a non-restricted ephemeral loopback port after retries (last=${activePort})`);
+  }
   console.log(`[anchor-wheel] standalone listening on http://127.0.0.1:${activePort}`);
 
   return {

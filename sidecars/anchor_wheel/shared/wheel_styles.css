@@ -4426,6 +4426,13 @@ mark.aw-doc-hit[data-current="1"] {
   outline: none;
   object-fit: contain;
   transform-origin: center center;
+}
+
+.aw-video-frame:not([data-backdrop="checker"]) .aw-video-el {
+  background: #000000;
+}
+
+.aw-video-frame[data-zoomed="1"] .aw-video-el {
   will-change: transform;
 }
 
@@ -4473,6 +4480,11 @@ mark.aw-doc-hit[data-current="1"] {
   pointer-events: none;
   background: rgba(255, 255, 255, 0.72);
   opacity: 0;
+  visibility: hidden;
+}
+
+.aw-video-hud-flash[data-flash="1"] {
+  visibility: visible;
 }
 
 /* Optional Click Motion Overlays inside Video Frame (zero occlusion, pointer-events: none) */
@@ -4482,6 +4494,7 @@ mark.aw-doc-hit[data-current="1"] {
   z-index: 2;
   pointer-events: none;
   opacity: 0;
+  visibility: hidden;
   background-color: #1c2028;
   background-image:
     linear-gradient(45deg, #272c36 25%, transparent 25%),
@@ -4490,6 +4503,10 @@ mark.aw-doc-hit[data-current="1"] {
     linear-gradient(-45deg, transparent 75%, #272c36 75%);
   background-size: 18px 18px;
   background-position: 0 0, 0 9px, 9px -9px, -9px 0;
+}
+
+.aw-video-checker-wipe[data-to] {
+  visibility: visible;
 }
 
 .aw-video-checker-wipe[data-to="dark"] {
@@ -4515,6 +4532,11 @@ mark.aw-doc-hit[data-current="1"] {
   z-index: 5;
   pointer-events: none;
   opacity: 0;
+  visibility: hidden;
+}
+
+.aw-video-reticle-fx[data-active="1"] {
+  visibility: visible;
 }
 
 .aw-video-reticle-fx .aw-ret-c {
@@ -5327,7 +5349,7 @@ mark.aw-doc-hit[data-current="1"] {
   height: 100%;
   border-radius: 0;
   border: none;
-  background: #07090d;
+  background: #000000;
 }
 
 .aw-video-stage[data-aw-fullscreen] .aw-video-el,
@@ -5406,7 +5428,7 @@ mark.aw-doc-hit[data-current="1"] {
   height: 28px;
   padding: 0 11px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(18, 22, 30, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.24);
   color: #ffffff;
   font-size: 12px;
@@ -5414,7 +5436,6 @@ mark.aw-doc-hit[data-current="1"] {
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  backdrop-filter: blur(8px);
   transition: background-color 0.14s, border-color 0.14s;
 }
 
@@ -5464,10 +5485,9 @@ mark.aw-doc-hit[data-current="1"] {
   width: min(680px, calc(100% - 32px));
   padding: 6px 8px;
   border-radius: 11px;
-  background: color-mix(in srgb, var(--aw-popover) 94%, transparent);
+  background: var(--aw-popover);
   border: 1px solid var(--aw-card-border);
   box-shadow: 0 14px 36px -8px rgba(0, 0, 0, 0.56);
-  backdrop-filter: blur(12px);
   box-sizing: border-box;
 }
 
@@ -5486,12 +5506,10 @@ mark.aw-doc-hit[data-current="1"] {
   justify-content: center;
   box-sizing: border-box;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--aw-popover) 96%, transparent);
+  background: var(--aw-popover);
   color: var(--aw-fg);
   border: 1px solid var(--aw-card-border);
   box-shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.62), inset 0 1px 0 var(--aw-specular);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   opacity: var(--aw-fs-toolbar-opacity, 0.92);
   font-family: var(--aw-font-sans);
   font-size: 12px;
@@ -6001,11 +6019,10 @@ mark.aw-doc-hit[data-current="1"] {
   gap: 4px;
   padding: 5px 8px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--aw-popover) 96%, transparent);
+  background: var(--aw-popover);
   color: var(--aw-fg);
   border: 1px solid var(--aw-card-border);
   box-shadow: 0 12px 28px -8px rgba(0, 0, 0, 0.56);
-  backdrop-filter: blur(12px);
   box-sizing: border-box;
   max-width: calc(100% - 24px);
   max-height: calc(100% - 24px);
@@ -6105,12 +6122,10 @@ mark.aw-doc-hit[data-current="1"] {
   width: 100%;
   max-height: 100%;
   border-radius: 13px;
-  background: color-mix(in srgb, var(--aw-popover) 96%, transparent);
+  background: var(--aw-popover);
   color: var(--aw-fg);
   border: 1px solid var(--aw-card-border);
   box-shadow: 0 18px 46px -10px rgba(0, 0, 0, 0.68), inset 0 1px 0 var(--aw-specular);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   overflow: hidden;
   box-sizing: border-box;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
@@ -6363,7 +6378,7 @@ mark.aw-doc-hit[data-current="1"] {
   flex-shrink: 0;
   padding: 7px 10px;
   gap: 6px;
-  justify-content: flex-end;
+  justify-content: space-between;
   background: color-mix(in srgb, var(--aw-card) 62%, var(--aw-popover));
   border-bottom: 1px solid var(--aw-border);
 }
@@ -6382,15 +6397,15 @@ mark.aw-doc-hit[data-current="1"] {
 
 .aw-fs-annot-panel-body .aw-annot-toolbar .aw-media-seg,
 .aw-fs-annot-panel-body .aw-annot-toolbar .aw-annot-colors,
-.aw-fs-annot-panel-body .aw-annot-toolbar [data-aw-annot-act="undo"],
 .aw-fs-annot-panel-body .aw-annot-toolbar [data-aw-annot-act="clear"],
 .aw-fs-annot-panel-body .aw-annot-toolbar [data-aw-annot-act="close"] {
   display: none;
 }
 
 .aw-fs-annot-panel-body .aw-annot-toolbar .aw-annot-actions-right {
-  width: 100%;
-  justify-content: space-between;
+  margin-left: auto;
+  width: auto;
+  justify-content: flex-end;
 }
 
 .aw-fs-annot-panel-body .aw-annot-list {
@@ -6420,12 +6435,10 @@ mark.aw-doc-hit[data-current="1"] {
   gap: 7px;
   padding: 8px 10px 10px;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--aw-popover) 97%, transparent);
+  background: var(--aw-popover);
   color: var(--aw-fg);
   border: 1px solid color-mix(in srgb, var(--aw-accent) 44%, var(--aw-card-border));
   box-shadow: 0 18px 42px -10px rgba(0, 0, 0, 0.72), inset 0 1px 0 var(--aw-specular);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   box-sizing: border-box;
 }
 
@@ -6551,12 +6564,10 @@ mark.aw-doc-hit[data-current="1"] {
   width: min(320px, calc(100% - 24px));
   padding: 8px 11px 10px;
   border-radius: 12px;
-  background: color-mix(in srgb, var(--aw-popover) 96%, transparent);
+  background: var(--aw-popover);
   color: var(--aw-fg);
   border: 1px solid var(--aw-card-border);
   box-shadow: 0 14px 36px -10px rgba(0, 0, 0, 0.56), inset 0 1px 0 var(--aw-specular);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -9870,7 +9881,7 @@ mark.aw-doc-hit[data-current="1"] {
   z-index: 15;
   padding: 5px 12px;
   border-radius: 999px;
-  background: rgba(12, 16, 24, 0.84);
+  background: rgba(12, 16, 24, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.16);
   color: #f3f6fb;
   font-size: 12px;
@@ -9879,7 +9890,6 @@ mark.aw-doc-hit[data-current="1"] {
   white-space: nowrap;
   pointer-events: none;
   opacity: 0;
-  backdrop-filter: blur(8px);
   transition: opacity 0.16s ease, transform 0.2s cubic-bezier(0.22, 1.2, 0.36, 1);
 }
 
@@ -9901,7 +9911,7 @@ mark.aw-doc-hit[data-current="1"] {
   max-width: calc(100% - 24px);
   padding: 6px 12px;
   border-radius: 999px;
-  background: rgba(12, 16, 24, 0.86);
+  background: rgba(12, 16, 24, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.16);
   color: #f3f6fb;
   font-size: 12px;
@@ -9909,7 +9919,6 @@ mark.aw-doc-hit[data-current="1"] {
   line-height: 1.3;
   white-space: nowrap;
   pointer-events: none;
-  backdrop-filter: blur(8px);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
 }
 
@@ -10680,6 +10689,12 @@ mark.aw-doc-hit[data-current="1"] {
   100% { transform: rotate(0deg); }
 }
 
+@keyframes awRedoClockwiseSpin {
+  0% { transform: rotate(0deg); }
+  50% { transform: rotate(42deg) scale(1.06); }
+  100% { transform: rotate(0deg); }
+}
+
 @keyframes awClearSweep {
   0% { transform: translateX(0) rotate(0deg); }
   35% { transform: translateX(-3px) rotate(-10deg); }
@@ -10884,6 +10899,10 @@ mark.aw-doc-hit[data-current="1"] {
 
 [data-aw-click-motion="1"] [data-aw-undo-fx="1"] .aw-icon {
   animation: awUndoCounterSpin 0.28s cubic-bezier(0.22, 1.18, 0.36, 1) both;
+}
+
+[data-aw-click-motion="1"] [data-aw-redo-fx="1"] .aw-icon {
+  animation: awRedoClockwiseSpin 0.28s cubic-bezier(0.22, 1.18, 0.36, 1) both;
 }
 
 [data-aw-click-motion="1"] [data-aw-clear-fx="1"] .aw-icon {
@@ -11104,6 +11123,7 @@ mark.aw-doc-hit[data-current="1"] {
   [data-aw-click-motion="1"] [data-aw-zoom-fx="1"],
   [data-aw-click-motion="1"] [data-aw-swatch-fx="1"],
   [data-aw-click-motion="1"] [data-aw-undo-fx="1"] .aw-icon,
+  [data-aw-click-motion="1"] [data-aw-redo-fx="1"] .aw-icon,
   [data-aw-click-motion="1"] [data-aw-clear-fx="1"] .aw-icon,
   [data-aw-click-motion="1"] [data-aw-time-flip="1"],
   [data-aw-click-motion="1"] [data-aw-zoom-rebound="1"],

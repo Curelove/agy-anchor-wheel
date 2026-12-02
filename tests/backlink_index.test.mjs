@@ -156,3 +156,67 @@ test('decodes double-encoded Chinese file URIs and avoids duplicate dead entries
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('rescanAsync & ensureFreshAsync yield cooperatively without starving event loop and deduplicate overlapping roots', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-async-scan-'));
+  try {
+    const childRoot = path.join(tmpRoot, 'sub_project');
+    fs.mkdirSync(childRoot, { recursive: true });
+    for (let i = 0; i < 60; i++) {
+      const dir = path.join(childRoot, `folder_${String(i).padStart(2, '0')}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `note_${i}.md`), `# Note ${i}\nSee [root](../../root.md)\n`, 'utf8');
+    }
+    fs.writeFileSync(path.join(tmpRoot, 'root.md'), '# Root\n', 'utf8');
+
+    // Pass overlapping parent + child roots (child should be visited once, not duplicated)
+    const idx = new BacklinkIndex({
+      workspaceRoots: [childRoot, tmpRoot],
+      scanWorkspace: true,
+      scanArtifacts: false,
+    });
+
+    // Measure event-loop responsiveness while cooperative async scan runs
+    let ticksDuringScan = 0;
+    const ticker = setInterval(() => {
+      ticksDuringScan += 1;
+    }, 2);
+    ticker.unref?.();
+    let ensureRes;
+    let summary;
+    try {
+      const scanPromise = idx.rescanAsync({ force: true, budgetMs: 2 });
+      ensureRes = await idx.ensureFreshAsync({ maxWaitMs: 30 });
+      summary = await scanPromise;
+    } finally {
+      clearInterval(ticker);
+    }
+    assert.equal(typeof ensureRes.totalIndexedFiles, 'number');
+
+    assert.equal(summary.totalIndexedFiles, 61, 'Overlapping parent + child roots must index each file exactly once');
+    assert.equal(summary.markdownFiles, 61);
+    const rootLinks = idx.getLinksForFile(path.join(tmpRoot, 'root.md'));
+    assert.equal(rootLinks.backlinks.length, 60, 'All 60 child notes must link cleanly to root.md');
+    assert.ok(ticksDuringScan >= 1, `Expected event-loop timers to fire cooperatively during async scan, got ${ticksDuringScan}`);
+
+    // scheduleBackgroundRescan must be non-blocking (never mutates lastScanMs synchronously)
+    const before = idx.lastScanMs;
+    idx.scheduleBackgroundRescan({ force: true });
+    assert.equal(idx.lastScanMs, before, 'scheduleBackgroundRescan must defer async scan, never run sync');
+
+    // Explicit rescanAsync after updateConfig mid-scan must wait for the updated config and never commit stale root
+    const altRoot = path.join(tmpRoot, 'alt_only');
+    fs.mkdirSync(altRoot, { recursive: true });
+    fs.writeFileSync(path.join(altRoot, 'solo.md'), '# Solo\n', 'utf8');
+    const pOld = idx.rescanAsync({ force: true, budgetMs: 2 });
+    idx.updateConfig({ workspaceRoots: [altRoot] });
+    const pNew = idx.rescanAsync({ force: true, budgetMs: 2 });
+    await Promise.all([pOld, pNew]);
+    const statsAfterSwitch = idx.getStats();
+    assert.equal(statsAfterSwitch.totalIndexedFiles, 1, 'After switching workspaceRoots mid-scan, final published index must reflect only altRoot');
+
+    idx.dispose();
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -781,6 +781,7 @@ export class VideoService {
     this.binarySource = options.ffmpegBin !== undefined ? (options.ffmpegBin ? 'custom' : 'missing') : bins.source;
     this.mediaToken = options.mediaToken || crypto.randomBytes(24).toString('hex');
     this.probeCache = new Map();
+    this.inflightProbes = new Map();
     this.inflightJobs = new Map();
     this.inflightWaveforms = new Map();
     this.inflightSprites = new Map();
@@ -906,177 +907,191 @@ export class VideoService {
     if (this.probeCache.has(cacheKey)) {
       return this.probeCache.get(cacheKey);
     }
-
-    let probe = null;
-    const isAudioExt = AUDIO_EXTENSIONS.has(ext);
-
-    // Zero-spawn fast header probe for standard uncompressed WAV files
-    if (ext === '.wav') {
-      const fast = extractWavWaveformFast(filePath, { buckets: 16, maxSampleWindowBytes: 256 });
-      if (fast.ok) {
-        probe = {
-          duration: Math.round((fast.duration || 0) * 100) / 100,
-          width: 0,
-          height: 0,
-          fps: 0,
-          videoCodec: '',
-          audioCodec: fast.audioCodec || 'pcm_s16le',
-          pixFmt: '',
-          hasAlpha: false,
-          bitrate: fast.bitrate || 0,
-          audioBitrate: fast.bitrate || 0,
-          sampleRate: fast.sampleRate || 0,
-          channels: fast.channels || 0,
-          channelLayout: fast.channelLayout || '',
-          bitsPerSample: fast.bitsPerSample || 0,
-          formatName: 'wav',
-        };
-      }
+    if (this.inflightProbes.has(cacheKey)) {
+      return this.inflightProbes.get(cacheKey);
     }
 
-    if (!probe && this.ffprobeBin) {
-      try {
-        let stdout = '';
-        try {
-          // Fast bounded header probe (1s / 2MB) avoids scanning deep into large high-bitrate MP4/MOV files
-          ({ stdout } = await this.#runCommand(
-            this.ffprobeBin,
-            [
-              '-v',
-              'error',
-              '-protocol_whitelist',
-              'file,pipe',
-              '-analyzeduration',
-              '1000000',
-              '-probesize',
-              '2000000',
-              '-print_format',
-              'json',
-              '-show_format',
-              '-show_streams',
-              filePath,
-            ],
-            4500
-          ));
-        } catch {
-          stdout = '';
-        }
-        let parsed = stdout ? JSON.parse(stdout || '{}') : {};
-        let streams = Array.isArray(parsed.streams) ? parsed.streams : [];
-        const quickV =
-          streams.find((s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1) ||
-          (!isAudioExt ? streams.find((s) => s.codec_type === 'video') : null) ||
-          null;
-        const quickA = streams.find((s) => s.codec_type === 'audio') || null;
-        const quickDur = Number(parsed.format?.duration || quickV?.duration || quickA?.duration || 0);
-        const videoIncomplete =
-          !isAudioExt &&
-          (!quickV?.codec_name || !Number(quickV?.width) || !Number(quickV?.height) || !(quickDur > 0));
-        const audioIncomplete =
-          isAudioExt && (!quickA?.codec_name || !Number(quickA?.sample_rate) || !Number(quickA?.channels));
-        if (!streams.length || videoIncomplete || audioIncomplete) {
-          ({ stdout } = await this.#runCommand(
-            this.ffprobeBin,
-            ['-v', 'error', '-protocol_whitelist', 'file,pipe', '-print_format', 'json', '-show_format', '-show_streams', filePath],
-            4500
-          ));
-          parsed = JSON.parse(stdout || '{}');
-          streams = Array.isArray(parsed.streams) ? parsed.streams : [];
-        }
-        const vStream =
-          streams.find((s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1) ||
-          (!isAudioExt ? streams.find((s) => s.codec_type === 'video') : null) ||
-          null;
-        const aStream = streams.find((s) => s.codec_type === 'audio') || null;
-        const durationRaw = Number(parsed.format?.duration || vStream?.duration || aStream?.duration || 0);
-        const duration = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.round(durationRaw * 100) / 100 : 0;
-        const width = Number(vStream?.width || 0);
-        const height = Number(vStream?.height || 0);
-        const pixFmt = String(vStream?.pix_fmt || '').toLowerCase();
-        const videoCodec = String(vStream?.codec_name || '').toLowerCase();
-        const audioCodec = String(aStream?.codec_name || '').toLowerCase();
-        const fps = parseFrameRate(vStream?.avg_frame_rate) || parseFrameRate(vStream?.r_frame_rate);
-        const bitrate = Number(parsed.format?.bit_rate || 0);
-        const audioBitrate = Number(aStream?.bit_rate || 0);
-        const sampleRate = Number(aStream?.sample_rate || 0);
-        const channels = Number(aStream?.channels || 0);
-        const channelLayout = String(
-          aStream?.channel_layout || (channels === 1 ? 'mono' : channels === 2 ? 'stereo' : channels ? `${channels}ch` : '')
-        );
-        const bitsRaw = Number(aStream?.bits_per_raw_sample || aStream?.bits_per_sample || 0);
-        const bitsPerSample = bitsRaw > 0 ? bitsRaw : inferBitsFromAudioCodec(audioCodec, aStream?.sample_fmt || '');
-        const hasAlpha = ALPHA_PIX_FMT_RE.test(pixFmt);
+    const job = Promise.resolve()
+      .then(async () => {
+        let probe = null;
+        const isAudioExt = AUDIO_EXTENSIONS.has(ext);
 
-        probe = {
-          duration,
-          width,
-          height,
-          fps,
-          videoCodec,
-          audioCodec,
-          pixFmt,
-          hasAlpha,
-          bitrate: Number.isFinite(bitrate) ? bitrate : 0,
-          audioBitrate: Number.isFinite(audioBitrate) ? audioBitrate : 0,
-          sampleRate: Number.isFinite(sampleRate) ? sampleRate : 0,
-          channels: Number.isFinite(channels) ? channels : 0,
-          channelLayout,
-          bitsPerSample: Number.isFinite(bitsPerSample) ? bitsPerSample : 0,
-          formatName: String(parsed.format?.format_name || ''),
-        };
-      } catch {
-        probe = null;
-      }
-    }
+        // Zero-spawn fast header probe for standard uncompressed WAV files
+        if (ext === '.wav') {
+          const fast = extractWavWaveformFast(filePath, { buckets: 16, maxSampleWindowBytes: 256 });
+          if (fast.ok) {
+            probe = {
+              duration: Math.round((fast.duration || 0) * 100) / 100,
+              width: 0,
+              height: 0,
+              fps: 0,
+              videoCodec: '',
+              audioCodec: fast.audioCodec || 'pcm_s16le',
+              pixFmt: '',
+              hasAlpha: false,
+              bitrate: fast.bitrate || 0,
+              audioBitrate: fast.bitrate || 0,
+              sampleRate: fast.sampleRate || 0,
+              channels: fast.channels || 0,
+              channelLayout: fast.channelLayout || '',
+              bitsPerSample: fast.bitsPerSample || 0,
+              formatName: 'wav',
+            };
+          }
+        }
 
-    // Fallback when ffprobe binary is missing (e.g. single-binary ffmpeg install)
-    if (!probe && this.ffmpegBin) {
-      try {
-        const stderrOut = await new Promise((resolve) => {
-          const child = execFile(
-            this.ffmpegBin,
-            ['-hide_banner', '-protocol_whitelist', 'file,pipe', '-i', filePath],
-            { timeout: 4000, windowsHide: true, maxBuffer: 512 * 1024 },
-            (_err, _stdout, stderr) => {
-              this.activeProcs.delete(child);
-              resolve(String(stderr || ''));
+        if (!probe && this.ffprobeBin) {
+          try {
+            let stdout = '';
+            try {
+              // Fast bounded header probe (1s / 2MB) avoids scanning deep into large high-bitrate MP4/MOV files
+              ({ stdout } = await this.#runCommand(
+                this.ffprobeBin,
+                [
+                  '-v',
+                  'error',
+                  '-protocol_whitelist',
+                  'file,pipe',
+                  '-analyzeduration',
+                  '1000000',
+                  '-probesize',
+                  '2000000',
+                  '-print_format',
+                  'json',
+                  '-show_format',
+                  '-show_streams',
+                  filePath,
+                ],
+                7500
+              ));
+            } catch {
+              stdout = '';
             }
-          );
-          this.activeProcs.add(child);
-        });
-        probe = parseFfmpegStderrProbe(stderrOut);
-      } catch {
-        probe = null;
-      }
-    }
+            let parsed = stdout ? JSON.parse(stdout || '{}') : {};
+            let streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+            const quickV =
+              streams.find((s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1) ||
+              (!isAudioExt ? streams.find((s) => s.codec_type === 'video') : null) ||
+              null;
+            const quickA = streams.find((s) => s.codec_type === 'audio') || null;
+            const quickDur = Number(parsed.format?.duration || quickV?.duration || quickA?.duration || 0);
+            const videoIncomplete =
+              !isAudioExt &&
+              (!quickV?.codec_name || !Number(quickV?.width) || !Number(quickV?.height) || !(quickDur > 0));
+            const audioIncomplete =
+              isAudioExt && (!quickA?.codec_name || !Number(quickA?.sample_rate) || !Number(quickA?.channels));
+            if (!streams.length || videoIncomplete || audioIncomplete) {
+              ({ stdout } = await this.#runCommand(
+                this.ffprobeBin,
+                ['-v', 'error', '-protocol_whitelist', 'file,pipe', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+                8000
+              ));
+              parsed = JSON.parse(stdout || '{}');
+              streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+            }
+            const vStream =
+              streams.find((s) => s.codec_type === 'video' && s.disposition?.attached_pic !== 1) ||
+              (!isAudioExt ? streams.find((s) => s.codec_type === 'video') : null) ||
+              null;
+            const aStream = streams.find((s) => s.codec_type === 'audio') || null;
+            const durationRaw = Number(parsed.format?.duration || vStream?.duration || aStream?.duration || 0);
+            const duration = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.round(durationRaw * 100) / 100 : 0;
+            const width = Number(vStream?.width || 0);
+            const height = Number(vStream?.height || 0);
+            const pixFmt = String(vStream?.pix_fmt || '').toLowerCase();
+            const videoCodec = String(vStream?.codec_name || '').toLowerCase();
+            const audioCodec = String(aStream?.codec_name || '').toLowerCase();
+            const fps = parseFrameRate(vStream?.avg_frame_rate) || parseFrameRate(vStream?.r_frame_rate);
+            const bitrate = Number(parsed.format?.bit_rate || 0);
+            const audioBitrate = Number(aStream?.bit_rate || 0);
+            const sampleRate = Number(aStream?.sample_rate || 0);
+            const channels = Number(aStream?.channels || 0);
+            const channelLayout = String(
+              aStream?.channel_layout || (channels === 1 ? 'mono' : channels === 2 ? 'stereo' : channels ? `${channels}ch` : '')
+            );
+            const bitsRaw = Number(aStream?.bits_per_raw_sample || aStream?.bits_per_sample || 0);
+            const bitsPerSample = bitsRaw > 0 ? bitsRaw : inferBitsFromAudioCodec(audioCodec, aStream?.sample_fmt || '');
+            const hasAlpha = ALPHA_PIX_FMT_RE.test(pixFmt);
 
-    const parts = [];
-    if (isAudioExt) {
-      parts.push(ext.slice(1).toUpperCase());
-      if (probe?.duration) parts.push(formatDurationShort(probe.duration));
-      parts.push(formatBytesShort(stat.size));
-    } else {
-      if (probe?.width && probe?.height) parts.push(`${probe.width}×${probe.height}`);
-      if (probe?.duration) parts.push(formatDurationShort(probe.duration));
-      if (probe?.fps) parts.push(`${probe.fps} fps`);
-      if (probe?.videoCodec) parts.push(probe.videoCodec.toUpperCase());
-      if (probe?.audioCodec) parts.push(probe.audioCodec.toUpperCase());
-      parts.push(formatBytesShort(stat.size));
-    }
+            probe = {
+              duration,
+              width,
+              height,
+              fps,
+              videoCodec,
+              audioCodec,
+              pixFmt,
+              hasAlpha,
+              bitrate: Number.isFinite(bitrate) ? bitrate : 0,
+              audioBitrate: Number.isFinite(audioBitrate) ? audioBitrate : 0,
+              sampleRate: Number.isFinite(sampleRate) ? sampleRate : 0,
+              channels: Number.isFinite(channels) ? channels : 0,
+              channelLayout,
+              bitsPerSample: Number.isFinite(bitsPerSample) ? bitsPerSample : 0,
+              formatName: String(parsed.format?.format_name || ''),
+            };
+          } catch {
+            probe = null;
+          }
+        }
 
-    const out = {
-      ok: true,
-      path: filePath,
-      key,
-      ext,
-      isAudio: isAudioExt,
-      sizeBytes: stat.size,
-      mtimeMs: stat.mtimeMs,
-      probe,
-      statsLabel: parts.filter(Boolean).join(' · '),
-    };
-    this.#setProbeCache(cacheKey, out);
-    return out;
+        // Fallback when ffprobe binary is missing (e.g. single-binary ffmpeg install)
+        if (!probe && this.ffmpegBin) {
+          try {
+            const stderrOut = await new Promise((resolve) => {
+              const child = execFile(
+                this.ffmpegBin,
+                ['-hide_banner', '-protocol_whitelist', 'file,pipe', '-i', filePath],
+                { timeout: 6000, windowsHide: true, maxBuffer: 512 * 1024 },
+                (_err, _stdout, stderr) => {
+                  this.activeProcs.delete(child);
+                  resolve(String(stderr || ''));
+                }
+              );
+              this.activeProcs.add(child);
+            });
+            probe = parseFfmpegStderrProbe(stderrOut);
+          } catch {
+            probe = null;
+          }
+        }
+
+        const parts = [];
+        if (isAudioExt) {
+          parts.push(ext.slice(1).toUpperCase());
+          if (probe?.duration) parts.push(formatDurationShort(probe.duration));
+          parts.push(formatBytesShort(stat.size));
+        } else {
+          if (probe?.width && probe?.height) parts.push(`${probe.width}×${probe.height}`);
+          if (probe?.duration) parts.push(formatDurationShort(probe.duration));
+          if (probe?.fps) parts.push(`${probe.fps} fps`);
+          if (probe?.videoCodec) parts.push(probe.videoCodec.toUpperCase());
+          if (probe?.audioCodec) parts.push(probe.audioCodec.toUpperCase());
+          parts.push(formatBytesShort(stat.size));
+        }
+
+        const out = {
+          ok: true,
+          path: filePath,
+          key,
+          ext,
+          isAudio: isAudioExt,
+          sizeBytes: stat.size,
+          mtimeMs: stat.mtimeMs,
+          probe,
+          statsLabel: parts.filter(Boolean).join(' · '),
+        };
+        this.#setProbeCache(cacheKey, out);
+        return out;
+      })
+      .finally(() => {
+        if (this.inflightProbes.get(cacheKey) === job) {
+          this.inflightProbes.delete(cacheKey);
+        }
+      });
+
+    this.inflightProbes.set(cacheKey, job);
+    return job;
   }
 
   #getCachedMp4Path(hash, strategy, hasAlpha = false) {

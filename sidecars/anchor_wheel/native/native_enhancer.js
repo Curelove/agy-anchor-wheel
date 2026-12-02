@@ -406,13 +406,25 @@
     };
     try {
       const st = reduxStore?.getState?.();
+      const sel = st?.settingsScreen?.selectedWorkspaceUri;
+      if (sel) pushRoot(sel);
       const byWs = st?.vcsWorkspaceState?.byWorkspaceUri;
       if (byWs && typeof byWs === 'object') {
         for (const u of Object.keys(byWs)) pushRoot(u);
       }
-      const sel = st?.settingsScreen?.selectedWorkspaceUri;
-      if (sel) pushRoot(sel);
     } catch {}
+    if (roots.length > 1 && activeFilePath) {
+      const curKey = normKey(activeFilePath);
+      roots.sort((a, b) => {
+        const ka = normKey(a);
+        const kb = normKey(b);
+        const matchA = curKey === ka || curKey.startsWith(`${ka}/`);
+        const matchB = curKey === kb || curKey.startsWith(`${kb}/`);
+        if (matchA !== matchB) return matchA ? -1 : 1;
+        if (matchA && matchB) return kb.length - ka.length;
+        return 0;
+      });
+    }
     return roots;
   }
 
@@ -3252,13 +3264,27 @@
         : '正在加载插件预览';
       host.innerHTML = `<div class="aw-doc-loading-card">${loadingPrefix} ${S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath)} ...</div>`;
     }
-    const res = meta.isAudio
-      ? await callRpc('prepareMedia', { path: targetPath }, 15000)
-      : meta.isVideo
-      ? await callRpc('prepareVideo', { path: targetPath }, 15000)
-      : await callRpc('renderDocument', { path: targetPath }, 15000);
+    const rpcAction = meta.isAudio ? 'prepareMedia' : meta.isVideo ? 'prepareVideo' : 'renderDocument';
+    let res = await callRpc(rpcAction, { path: targetPath }, 18000);
     if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
       return false;
+    }
+    if (!res || (!res.ok && (res.offline || res.timeout))) {
+      if (!hadPriorSameKey) {
+        const safeName = S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath);
+        const retryHint = res?.offline
+          ? `正在重新连接后台服务，自动重试 ${safeName} ...`
+          : `后台服务响应较慢，正在自动重试 ${safeName} ...`;
+        host.innerHTML = `<div class="aw-doc-loading-card">${retryHint}</div>`;
+      }
+      await new Promise((resolve) => setTimeout(resolve, res?.offline ? 350 : 120));
+      if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
+        return false;
+      }
+      res = await callRpc(rpcAction, { path: targetPath }, 22000);
+      if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
+        return false;
+      }
     }
     if (!res || !res.ok) {
       const rawErr = String(res?.error || '');
@@ -3366,6 +3392,8 @@
       videoFullscreenStripOffset: settings.videoFullscreenStripOffset ?? 0.5,
       videoFullscreenToolbarCollapsed: Boolean(settings.videoFullscreenToolbarCollapsed),
       videoFullscreenStripOpacity: settings.videoFullscreenStripOpacity ?? 0.92,
+      videoFullscreenScrubState: settings.videoFullscreenScrubState || null,
+      videoFullscreenAnnotPanelLayout: settings.videoFullscreenAnnotPanelLayout || null,
       mediaShortcutsEnabled: settings.mediaShortcutsEnabled !== false,
       mediaPlayPauseHotkey:
         settings.mediaPlayPauseHotkey !== undefined ? settings.mediaPlayPauseHotkey : 'Space',
@@ -3680,6 +3708,8 @@
           videoFullscreenStripOffset: settings.videoFullscreenStripOffset,
           videoFullscreenToolbarCollapsed: settings.videoFullscreenToolbarCollapsed,
           videoFullscreenStripOpacity: settings.videoFullscreenStripOpacity,
+          videoFullscreenScrubState: settings.videoFullscreenScrubState,
+          videoFullscreenAnnotPanelLayout: settings.videoFullscreenAnnotPanelLayout,
         });
         mCtrl?.setMediaShortcutConfig?.({
           mediaShortcutsEnabled: settings.mediaShortcutsEnabled !== false,
@@ -5263,6 +5293,8 @@
           videoFullscreenStripOffset: settings.videoFullscreenStripOffset,
           videoFullscreenToolbarCollapsed: settings.videoFullscreenToolbarCollapsed,
           videoFullscreenStripOpacity: settings.videoFullscreenStripOpacity,
+          videoFullscreenScrubState: settings.videoFullscreenScrubState,
+          videoFullscreenAnnotPanelLayout: settings.videoFullscreenAnnotPanelLayout,
         });
         mCtrlSync?.setMediaShortcutConfig?.({
           mediaShortcutsEnabled: settings.mediaShortcutsEnabled !== false,

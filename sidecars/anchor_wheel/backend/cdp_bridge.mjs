@@ -615,15 +615,10 @@ export class CdpBridge {
         return { ok: true, ...result };
       }
       case 'getNavContext': {
-        let changed = false;
         if (Array.isArray(req.workspaceRoots) && req.workspaceRoots.length) {
-          changed = this.backlinkIndex.updateConfig({ workspaceRoots: req.workspaceRoots });
+          this.backlinkIndex.updateConfig({ workspaceRoots: req.workspaceRoots });
         }
-        if (changed || this.backlinkIndex.lastScanMs === 0) {
-          this.backlinkIndex.rescan({ force: false });
-        } else {
-          this.backlinkIndex.scheduleBackgroundRescan();
-        }
+        await this.backlinkIndex.ensureFreshAsync({ maxWaitMs: 220 });
         return {
           ok: true,
           ...buildNavContext({
@@ -691,22 +686,17 @@ export class CdpBridge {
         return { ok: true, settings: next, updateInfo };
       }
       case 'getBacklinks': {
-        let changed = false;
         if (Array.isArray(req.workspaceRoots) && req.workspaceRoots.length) {
-          changed = this.backlinkIndex.updateConfig({ workspaceRoots: req.workspaceRoots });
+          this.backlinkIndex.updateConfig({ workspaceRoots: req.workspaceRoots });
         }
-        if (changed || this.backlinkIndex.lastScanMs === 0) {
-          this.backlinkIndex.rescan({ force: false });
-        } else {
-          this.backlinkIndex.scheduleBackgroundRescan();
-        }
+        await this.backlinkIndex.ensureFreshAsync({ maxWaitMs: 220 });
         return { ok: true, ...this.backlinkIndex.getLinksForFile(req.path || '') };
       }
       case 'rescanIndex': {
         if (Array.isArray(req.workspaceRoots) && req.workspaceRoots.length) {
           this.backlinkIndex.updateConfig({ workspaceRoots: req.workspaceRoots });
         }
-        return { ok: true, stats: this.backlinkIndex.rescan({ force: Boolean(req.force) }) };
+        return { ok: true, stats: await this.backlinkIndex.rescanAsync({ force: Boolean(req.force) }) };
       }
       case 'inspectEncoding':
         return inspectFileEncoding(req.path, { overrideEncoding: req.encoding || '', maxBytes: 256 * 1024 });

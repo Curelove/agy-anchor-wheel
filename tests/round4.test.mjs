@@ -1967,7 +1967,12 @@ test('Round 4 E2E 8 (Headless Chromium): Persistent & detachable fullscreen prog
 
     // Mount video fullscreen with vertical left toolbar + click motion ON
     const setupRes = await cdp.evalAsync(`(async () => {
-      try { localStorage.removeItem('aw_video_fs_panel_size_v1'); localStorage.removeItem('aw_video_fs_scrub_width_v1'); } catch {}
+      try {
+        localStorage.removeItem('aw_video_fs_panel_size_v1');
+        localStorage.removeItem('aw_video_fs_panel_pos_v1');
+        localStorage.removeItem('aw_video_fs_scrub_width_v1');
+        localStorage.removeItem('aw_video_fs_scrub_state_v1');
+      } catch {}
       document.documentElement.setAttribute('data-aw-theme', 'obsidian');
       document.documentElement.setAttribute('data-aw-click-motion', '1');
       const host = document.createElement('div');
@@ -2334,7 +2339,12 @@ test('Round 4 E2E 9 (Headless Chromium): pinned fullscreen annotation toolbar, a
     assert.equal(readyCheck, true, 'AnchorWheelMediaStudio must load in headless Chromium');
 
     const res = await cdp.evalAsync(`(async () => {
-      try { localStorage.removeItem('aw_video_fs_panel_size_v1'); localStorage.removeItem('aw_video_fs_scrub_width_v1'); } catch {}
+      try {
+        localStorage.removeItem('aw_video_fs_panel_size_v1');
+        localStorage.removeItem('aw_video_fs_panel_pos_v1');
+        localStorage.removeItem('aw_video_fs_scrub_width_v1');
+        localStorage.removeItem('aw_video_fs_scrub_state_v1');
+      } catch {}
       document.documentElement.setAttribute('data-aw-theme', 'obsidian');
       document.documentElement.setAttribute('data-aw-click-motion', '1');
       const host = document.createElement('div');
@@ -2528,6 +2538,489 @@ test('Round 4 E2E 9 (Headless Chromium): pinned fullscreen annotation toolbar, a
     assert.equal(res.zoomAfterReset, 1, 'Clicking zoom badge must reset timeline zoom to 1x');
     assert.equal(res.railHiddenAfterReset, true, 'PR minimap zoom rail must hide again after resetting to 1x');
     assert.ok(res.widthAfterDblReset <= 340, `Double-clicking resizer must restore default width, got ${res.widthAfterDblReset}px`);
+    assert.deepEqual(cdp.errors, [], `Zero uncaught JS errors expected, got ${cdp.errors.join('; ')}`);
+  } finally {
+    try { ws?.close(); } catch {}
+    if (browserProc) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        browserProc.once('exit', () => { clearTimeout(timer); resolve(); });
+        try { browserProc.kill(); } catch { resolve(); }
+      });
+    }
+    await inst.stop();
+    await new Promise((r) => setTimeout(r, 250));
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('Round 4 Unit 10: Fullscreen DirectComposition CSS hygiene & StateStore fullscreen layout persistence sanitization', () => {
+  const css = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
+
+  // 1. Ensure video fullscreen/stage overlays never carry backdrop-filter blur (prevents DirectComposition overlay failure)
+  const videoOverlayBlocks = [
+    '.aw-fs-toolbar-inner',
+    '.aw-video-fs-exit',
+    '.aw-fs-wave-float',
+    '.aw-fs-draw-palette',
+    '.aw-fs-annot-panel-inner',
+    '.aw-fs-inline-card',
+    '.aw-fs-vert-scrub-pop',
+    '.aw-media-seek-hud',
+    '.aw-media-buffer-pill',
+  ];
+  for (const sel of videoOverlayBlocks) {
+    const idx = css.indexOf(sel);
+    assert.ok(idx >= 0, `Expected CSS selector ${sel}`);
+    const blockEnd = css.indexOf('}', idx);
+    const blockText = css.slice(idx, blockEnd + 1);
+    assert.equal(
+      /backdrop-filter\s*:\s*blur/i.test(blockText),
+      false,
+      `Video overlay ${sel} must not use backdrop-filter: blur(...)`
+    );
+  }
+
+  // 2. Ensure base .aw-video-el rule does NOT permanently force will-change: transform
+  const videoElMatch = css.match(/\.aw-video-el\s*\{[^}]*\}/);
+  assert.ok(videoElMatch, 'Expected .aw-video-el CSS rule');
+  assert.equal(
+    /will-change\s*:\s*transform/i.test(videoElMatch[0]),
+    false,
+    'Base .aw-video-el must not permanently pin will-change: transform (only when zoomed)'
+  );
+  assert.ok(
+    /\.aw-video-frame\[data-zoomed="1"\]\s+\.aw-video-el\s*\{[^}]*will-change\s*:\s*transform/i.test(css),
+    'Zoomed .aw-video-el must promote will-change: transform only while zoomed'
+  );
+
+  // 3. StateStore sanitization of videoFullscreenScrubState & videoFullscreenAnnotPanelLayout
+  const cleaned = sanitizeSettings({
+    videoFullscreenScrubState: { mode: 'detached', rx: 1.4, ry: -0.2, width: 9999 },
+    videoFullscreenAnnotPanelLayout: { rx: 0.72, ry: 0.15, w: 460, h: 520 },
+  });
+  assert.deepEqual(cleaned.videoFullscreenScrubState, {
+    mode: 'detached',
+    rx: 1,
+    ry: 0,
+    width: 1360,
+  });
+  assert.deepEqual(cleaned.videoFullscreenAnnotPanelLayout, {
+    rx: 0.72,
+    ry: 0.15,
+    w: 460,
+    h: 520,
+  });
+
+  const nullish = sanitizeSettings({
+    videoFullscreenScrubState: { mode: 'invalid', rx: { toString: 0 }, ry: [1], width: true },
+    videoFullscreenAnnotPanelLayout: { rx: { valueOf: null }, ry: null, w: {}, h: [] },
+  });
+  assert.equal(nullish.videoFullscreenScrubState, null);
+  assert.equal(nullish.videoFullscreenAnnotPanelLayout, null);
+});
+
+test('Round 4 E2E 11 (Headless Chromium): Cross-video & cross-viewport fullscreen scrub memory + Unified Annotation Undo/Redo', async (t) => {
+  const exe = findBrowserExe();
+  if (!exe) {
+    t.skip('No headless Chromium binary available');
+    return;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-r4-e2e11-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const wsDir = path.join(tmpDir, 'ws');
+  const profileDir = path.join(tmpDir, 'profile');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(profileDir, { recursive: true });
+
+  const inst = await startServer({ standalone: true, noCdp: true, noUpdateCheck: true, dataDir, workspaceRoots: [wsDir] });
+  const baseUrl = `http://127.0.0.1:${inst.port}`;
+
+  let browserProc = null;
+  let ws = null;
+  try {
+    browserProc = spawn(
+      exe,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-extensions',
+        '--disable-sync',
+        '--no-sandbox',
+        '--disable-dev-shm-usage',
+        `--user-data-dir=${profileDir}`,
+        '--remote-debugging-port=0',
+        '--window-size=1440,900',
+        `${baseUrl}/`,
+      ],
+      { stdio: 'ignore', windowsHide: true }
+    );
+    const cdpPort = await waitForPortFile(profileDir);
+    const pages = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
+    const pageTarget = pages.find((p) => p.type === 'page') || pages[0];
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await new Promise((r) => ws.addEventListener('open', r));
+    const cdp = new MiniCdp(ws);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    let readyCheck = false;
+    for (let i = 0; i < 60; i++) {
+      try {
+        const ok = await cdp.evalAsync(`Boolean(window.AnchorWheelMediaStudio && window.AnchorWheelMediaStudio.mountMediaStudio)`);
+        if (ok) { readyCheck = true; break; }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    assert.equal(readyCheck, true, 'AnchorWheelMediaStudio must load in headless Chromium');
+
+    // Part A: Fullscreen detached scrub bar persistence across videos + screen sizes
+    const partA = await cdp.evalAsync(`(async () => {
+      try {
+        localStorage.removeItem('aw_video_fs_panel_size_v1');
+        localStorage.removeItem('aw_video_fs_panel_pos_v1');
+        localStorage.removeItem('aw_video_fs_scrub_width_v1');
+        localStorage.removeItem('aw_video_fs_scrub_state_v1');
+      } catch {}
+      document.documentElement.setAttribute('data-aw-theme', 'obsidian');
+      document.documentElement.setAttribute('data-aw-click-motion', '0');
+
+      let savedPrefs = {};
+      const mountVideo = (pathStr, titleStr, hostW, hostH) => {
+        const host = document.createElement('div');
+        host.style.cssText = 'position:fixed;left:0;top:0;width:' + hostW + 'px;height:' + hostH + 'px;z-index:99999;background:#000;';
+        document.body.appendChild(host);
+        const ctrl = window.AnchorWheelMediaStudio.mountMediaStudio(
+          host,
+          {
+            ok: true,
+            ready: true,
+            format: 'video',
+            path: pathStr,
+            title: titleStr,
+            streamUrl: '',
+            durationSec: 120,
+            videoMeta: { width: 1920, height: 1080, fps: 30, duration: 120, videoCodec: 'h264', audioCodec: 'aac' },
+          },
+          document,
+          {
+            videoFullscreenEdge: 'left',
+            videoFullscreenOffset: 0.5,
+            videoFullscreenToolbarCollapsed: false,
+            videoFullscreenScrubState: savedPrefs.videoFullscreenScrubState ?? null,
+            videoFullscreenAnnotPanelLayout: savedPrefs.videoFullscreenAnnotPanelLayout ?? null,
+            onUpdateFullscreenPrefs: (patch) => {
+              Object.assign(savedPrefs, patch || {});
+            },
+          }
+        );
+        return { host, ctrl };
+      };
+
+      // Video 1 at 1440x900: open scrub, detach, drag to bottom-right quadrant, resize to ~540px
+      const v1 = mountVideo('C:/mock/video_alpha.mp4', 'video_alpha.mp4', 1440, 900);
+      v1.ctrl.enterFullscreen();
+      await new Promise((r) => setTimeout(r, 40));
+      v1.host.querySelector('[data-aw-fs-act="vert-scrub"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      let pop = v1.host.querySelector('.aw-fs-vert-scrub-pop');
+      pop.querySelector('[data-aw-fs-act="scrub-detach"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Drag header to custom position
+      const dragHead = pop.querySelector('[data-aw-scrub-drag="1"]');
+      const hr = dragHead.getBoundingClientRect();
+      dragHead.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 1, clientX: hr.left + 30, clientY: hr.top + 10 }));
+      dragHead.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 1, clientX: hr.left + 30 + 360, clientY: hr.top + 10 + 180 }));
+      dragHead.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 1, clientX: hr.left + 30 + 360, clientY: hr.top + 10 + 180 }));
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Resize east edge wider by +180px
+      const eRes = pop.querySelector('[data-aw-scrub-resize="e"]');
+      const er = eRes.getBoundingClientRect();
+      eRes.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerId: 2, clientX: er.left + 3, clientY: er.top + 15 }));
+      eRes.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, button: 0, pointerId: 2, clientX: er.left + 3 + 180, clientY: er.top + 15 }));
+      eRes.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0, pointerId: 2, clientX: er.left + 3 + 180, clientY: er.top + 15 }));
+      await new Promise((r) => setTimeout(r, 40));
+
+      const v1Rect = pop.getBoundingClientRect();
+      const v1Saved = savedPrefs.videoFullscreenScrubState ? { ...savedPrefs.videoFullscreenScrubState } : null;
+      v1.ctrl.exitFullscreen();
+      v1.ctrl.destroy();
+      v1.host.remove();
+
+      // Video 2 at SAME 1440x900: click left scrub button -> must restore detached mode, exact pos & exact width!
+      const v2 = mountVideo('C:/mock/video_beta.mp4', 'video_beta.mp4', 1440, 900);
+      v2.ctrl.enterFullscreen();
+      await new Promise((r) => setTimeout(r, 40));
+      v2.host.querySelector('[data-aw-fs-act="vert-scrub"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      const pop2 = v2.host.querySelector('.aw-fs-vert-scrub-pop');
+      const v2Detached = pop2?.getAttribute('data-detached') === '1';
+      const v2Rect = pop2.getBoundingClientRect();
+      v2.ctrl.destroy();
+      v2.host.remove();
+
+      window.__awE2e11SavedPrefs = savedPrefs;
+      return {
+        v1Saved,
+        v1Rect: { left: Math.round(v1Rect.left), top: Math.round(v1Rect.top), width: Math.round(v1Rect.width) },
+        v2Detached,
+        v2Rect: { left: Math.round(v2Rect.left), top: Math.round(v2Rect.top), width: Math.round(v2Rect.width) },
+      };
+    })()`);
+
+    // Resize real Chromium viewport to small 420x520 screen & verify new video adapts cleanly without clipping!
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 420,
+      height: 520,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    const partASmall = await cdp.evalAsync(`(async () => {
+      const savedPrefs = window.__awE2e11SavedPrefs || {};
+      const host = document.createElement('div');
+      host.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#000;';
+      document.body.appendChild(host);
+      const ctrl = window.AnchorWheelMediaStudio.mountMediaStudio(
+        host,
+        {
+          ok: true,
+          ready: true,
+          format: 'video',
+          path: 'C:/mock/video_gamma.mp4',
+          title: 'video_gamma.mp4',
+          streamUrl: '',
+          durationSec: 120,
+          videoMeta: { width: 1920, height: 1080, fps: 30, duration: 120, videoCodec: 'h264', audioCodec: 'aac' },
+        },
+        document,
+        {
+          videoFullscreenEdge: 'left',
+          videoFullscreenOffset: 0.5,
+          videoFullscreenToolbarCollapsed: false,
+          videoFullscreenScrubState: savedPrefs.videoFullscreenScrubState ?? null,
+          videoFullscreenAnnotPanelLayout: savedPrefs.videoFullscreenAnnotPanelLayout ?? null,
+        }
+      );
+      ctrl.enterFullscreen();
+      await new Promise((r) => setTimeout(r, 40));
+      host.querySelector('[data-aw-fs-act="vert-scrub"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      const pop3 = host.querySelector('.aw-fs-vert-scrub-pop');
+      const v3Detached = pop3?.getAttribute('data-detached') === '1';
+      const v3Rect = pop3.getBoundingClientRect();
+      ctrl.destroy();
+      host.remove();
+      return {
+        v3Detached,
+        v3Rect: { left: Math.round(v3Rect.left), top: Math.round(v3Rect.top), right: Math.round(v3Rect.right), bottom: Math.round(v3Rect.bottom), width: Math.round(v3Rect.width) },
+      };
+    })()`);
+
+    // Restore 1440x900 viewport for Part B
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    assert.equal(partA.v1Saved?.mode, 'detached', 'Detached scrub mode must be persisted');
+    assert.ok(partA.v1Rect.width >= 480, `Expected resized scrub width >= 480, got ${partA.v1Rect.width}`);
+    assert.equal(partA.v2Detached, true, 'New video must automatically restore detached scrub mode');
+    assert.ok(Math.abs(partA.v2Rect.width - partA.v1Rect.width) <= 2, `New video must restore exact width (${partA.v1Rect.width} vs ${partA.v2Rect.width})`);
+    assert.ok(Math.abs(partA.v2Rect.left - partA.v1Rect.left) <= 3, `New video must restore exact X (${partA.v1Rect.left} vs ${partA.v2Rect.left})`);
+    assert.ok(Math.abs(partA.v2Rect.top - partA.v1Rect.top) <= 3, `New video must restore exact Y (${partA.v1Rect.top} vs ${partA.v2Rect.top})`);
+    assert.equal(partASmall.v3Detached, true, 'Narrow screen must still preserve detached mode');
+    assert.ok(partASmall.v3Rect.left >= 7 && partASmall.v3Rect.right <= 413 && partASmall.v3Rect.top >= 7 && partASmall.v3Rect.bottom <= 513, `Narrow screen must clamp detached scrub bar strictly inside 420x520 viewport, got ${JSON.stringify(partASmall.v3Rect)}`);
+
+    // Part B: Unified Annotation Session Undo & Redo (normal dock + fullscreen panel/palette + keyboard + audio)
+    const partB = await cdp.evalAsync(`(async () => {
+      const host = document.createElement('div');
+      host.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#0d0e14;';
+      document.body.appendChild(host);
+      const ctrl = window.AnchorWheelMediaStudio.mountMediaStudio(
+        host,
+        {
+          ok: true,
+          ready: true,
+          format: 'video',
+          path: 'C:/mock/undo_redo_test.mp4',
+          title: 'undo_redo_test.mp4',
+          streamUrl: '',
+          durationSec: 60,
+          videoMeta: { width: 1920, height: 1080, fps: 30, duration: 60, videoCodec: 'h264', audioCodec: 'aac' },
+        },
+        document,
+        { videoFullscreenEdge: 'bottom', videoFullscreenToolbarCollapsed: false }
+      );
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Open annotation dock
+      host.querySelector('[data-aw-vid-act="annotate-toggle"]').click();
+      await new Promise((r) => setTimeout(r, 20));
+      const undoBtn = () => host.querySelector('.aw-annot-notebook [data-aw-annot-act="undo"]');
+      const redoBtn = () => host.querySelector('.aw-annot-notebook [data-aw-annot-act="redo"]');
+
+      const initialUndoDisabled = undoBtn().disabled;
+      const initialRedoDisabled = redoBtn().disabled;
+
+      // 1. Switching tools & picking brush color must NOT create undo steps!
+      host.querySelector('.aw-annot-notebook [data-aw-annot-tool="ellipse"]').click();
+      host.querySelector('.aw-annot-notebook [data-aw-annot-color="#2AD6C6"]').click();
+      const undoDisabledAfterToolSwitch = undoBtn().disabled;
+
+      // 2. Create new annotation -> Undo -> Redo
+      host.querySelector('.aw-annot-notebook [data-aw-annot-act="new"]').click();
+      await new Promise((r) => setTimeout(r, 20));
+      const countAfterNew = ctrl.getDebugState().pendingAnnotationsCount;
+      const undoEnabledAfterNew = !undoBtn().disabled;
+
+      undoBtn().click();
+      const countAfterUndoNew = ctrl.getDebugState().pendingAnnotationsCount;
+      const redoEnabledAfterUndoNew = !redoBtn().disabled;
+
+      // Switching tools while redo stack is non-empty must NOT clear redo stack!
+      host.querySelector('.aw-annot-notebook [data-aw-annot-tool="arrow"]').click();
+      const redoStillEnabledAfterToolSwitch = !redoBtn().disabled;
+
+      redoBtn().click();
+      const countAfterRedoNew = ctrl.getDebugState().pendingAnnotationsCount;
+
+      // 3. Edit note text -> immediately undo BEFORE 650ms debounce fires -> redo!
+      const ta = host.querySelector('.aw-annot-card-note');
+      ta.focus();
+      ta.value = '这里画面闪烁偏严重';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      const undoEnabledDuringTyping = !undoBtn().disabled;
+
+      // Ctrl+Z inside note textarea must undo text cleanly
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+      const noteAfterCtrlZ = ctrl.getAnnotationsSnapshot()[0]?.note || '';
+
+      // Ctrl+Y must redo text cleanly
+      const ta2 = host.querySelector('.aw-annot-card-note');
+      ta2.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', ctrlKey: true, bubbles: true, cancelable: true }));
+      const noteAfterCtrlY = ctrl.getAnnotationsSnapshot()[0]?.note || '';
+
+      // 4. Add a shape, then delete the entire pending annotation card -> Undo restores card + note + shape -> Redo deletes again!
+      ctrl.addAnnotShape({ type: 'rect', x1: 0.1, y1: 0.1, x2: 0.4, y2: 0.4 });
+      const shapesBeforeDel = ctrl.getDebugState().currentFrameShapesCount;
+      host.querySelector('[data-aw-ann-del]').click();
+      await new Promise((r) => setTimeout(r, 20));
+      const countAfterDeleteCard = ctrl.getDebugState().pendingAnnotationsCount;
+
+      undoBtn().click();
+      const snapAfterUndoDel = ctrl.getAnnotationsSnapshot();
+      const restoredCount = snapAfterUndoDel.length;
+      const restoredNote = snapAfterUndoDel[0]?.note || '';
+      const restoredShapes = snapAfterUndoDel[0]?.anchors?.[0]?.shapes?.length || 0;
+
+      redoBtn().click();
+      const countAfterRedoDel = ctrl.getDebugState().pendingAnnotationsCount;
+
+      // Undo delete again so card is present, then enter fullscreen & check panel toolbar undo/redo visibility with drawing OFF!
+      undoBtn().click();
+      ctrl.setAnnotMode(false);
+      ctrl.enterFullscreen();
+      ctrl.setFsAnnotPanelOpen(true);
+      await new Promise((r) => setTimeout(r, 30));
+      const fsPanelUndoVisible = getComputedStyle(host.querySelector('.aw-fs-annot-panel-body [data-aw-annot-act="undo"]')).display !== 'none';
+      const fsPanelRedoVisible = getComputedStyle(host.querySelector('.aw-fs-annot-panel-body [data-aw-annot-act="redo"]')).display !== 'none';
+      const fsPaletteHasRedo = Boolean(host.querySelector('.aw-fs-draw-palette [data-aw-annot-act="redo"]'));
+
+      ctrl.destroy();
+      host.remove();
+
+      // 5. Audio annotation notebook also has unified Undo/Redo!
+      const audioHost = document.createElement('div');
+      audioHost.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#0d0e14;';
+      document.body.appendChild(audioHost);
+      const audioCtrl = window.AnchorWheelMediaStudio.mountMediaStudio(
+        audioHost,
+        {
+          ok: true,
+          ready: true,
+          format: 'audio',
+          path: 'C:/mock/voice.wav',
+          title: 'voice.wav',
+          streamUrl: '',
+          audioMeta: { duration: 15, sampleRate: 48000, channels: 2 },
+        },
+        document,
+        {}
+      );
+      audioCtrl.createNewAnnotation({ note: '人声齿音偏重', attachCurrentTime: true });
+      const audioCountBeforeUndo = audioCtrl.getDebugState().pendingAnnotationsCount;
+      audioHost.querySelector('.aw-annot-notebook [data-aw-annot-act="undo"]').click();
+      const audioCountAfterUndo = audioCtrl.getDebugState().pendingAnnotationsCount;
+      audioHost.querySelector('.aw-annot-notebook [data-aw-annot-act="redo"]').click();
+      const audioCountAfterRedo = audioCtrl.getDebugState().pendingAnnotationsCount;
+      audioCtrl.destroy();
+      audioHost.remove();
+
+      return {
+        initialUndoDisabled,
+        initialRedoDisabled,
+        undoDisabledAfterToolSwitch,
+        countAfterNew,
+        undoEnabledAfterNew,
+        countAfterUndoNew,
+        redoEnabledAfterUndoNew,
+        redoStillEnabledAfterToolSwitch,
+        countAfterRedoNew,
+        undoEnabledDuringTyping,
+        noteAfterCtrlZ,
+        noteAfterCtrlY,
+        shapesBeforeDel,
+        countAfterDeleteCard,
+        restoredCount,
+        restoredNote,
+        restoredShapes,
+        countAfterRedoDel,
+        fsPanelUndoVisible,
+        fsPanelRedoVisible,
+        fsPaletteHasRedo,
+        audioCountBeforeUndo,
+        audioCountAfterUndo,
+        audioCountAfterRedo,
+      };
+    })()`);
+
+    assert.equal(partB.initialUndoDisabled, true);
+    assert.equal(partB.initialRedoDisabled, true);
+    assert.equal(partB.undoDisabledAfterToolSwitch, true, 'Switching drawing tools/colors must NOT create an undo step');
+    assert.equal(partB.countAfterNew, 1);
+    assert.equal(partB.undoEnabledAfterNew, true);
+    assert.equal(partB.countAfterUndoNew, 0, 'Undo must revert newly created annotation');
+    assert.equal(partB.redoEnabledAfterUndoNew, true);
+    assert.equal(partB.redoStillEnabledAfterToolSwitch, true, 'Switching tools must NOT wipe the Redo stack');
+    assert.equal(partB.countAfterRedoNew, 1, 'Redo must restore undone annotation');
+    assert.equal(partB.undoEnabledDuringTyping, true, 'Undo button must activate immediately upon text input');
+    assert.equal(partB.noteAfterCtrlZ, '', 'Ctrl+Z must revert note text edit');
+    assert.equal(partB.noteAfterCtrlY, '这里画面闪烁偏严重', 'Ctrl+Y must redo note text edit');
+    assert.equal(partB.shapesBeforeDel, 1);
+    assert.equal(partB.countAfterDeleteCard, 0);
+    assert.equal(partB.restoredCount, 1, 'Undo must restore deleted pending annotation card');
+    assert.equal(partB.restoredNote, '这里画面闪烁偏严重', 'Undo of deleted card must restore its text note');
+    assert.equal(partB.restoredShapes, 1, 'Undo of deleted card must restore its drawn shapes');
+    assert.equal(partB.countAfterRedoDel, 0, 'Redo must re-apply card deletion');
+    assert.equal(partB.fsPanelUndoVisible, true, 'Fullscreen annotation panel must expose Undo button even when drawing mode is OFF');
+    assert.equal(partB.fsPanelRedoVisible, true, 'Fullscreen annotation panel must expose Redo button even when drawing mode is OFF');
+    assert.equal(partB.fsPaletteHasRedo, true, 'Fullscreen drawing palette must include Redo button');
+    assert.equal(partB.audioCountBeforeUndo, 1);
+    assert.equal(partB.audioCountAfterUndo, 0, 'Audio notebook Undo must revert annotation creation');
+    assert.equal(partB.audioCountAfterRedo, 1, 'Audio notebook Redo must restore annotation creation');
     assert.deepEqual(cdp.errors, [], `Zero uncaught JS errors expected, got ${cdp.errors.join('; ')}`);
   } finally {
     try { ws?.close(); } catch {}
