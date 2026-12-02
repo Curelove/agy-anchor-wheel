@@ -562,6 +562,23 @@ export class CdpBridge {
         return this.updateService.checkForUpdates({
           force: req.force === true || req.force === 'true' || req.force === '1',
         });
+      case 'getUpdateApplyStatus':
+        if (!this.updateService) return { ok: false, error: 'Update service unavailable' };
+        return this.updateService.getApplyStatus();
+      case 'applyUpdate': {
+        if (!this.updateService) return { ok: false, error: 'Update service unavailable' };
+        return this.updateService.applyUpdate({
+          confirm: req.confirm !== false,
+          force: req.force === true || req.force === 'true' || req.force === '1',
+        });
+      }
+      case 'reloadFrontend': {
+        const reloadTimer = setTimeout(() => {
+          void this._hotReloadSessions();
+        }, 80);
+        reloadTimer.unref?.();
+        return { ok: true };
+      }
       case 'ignoreUpdateVersion': {
         const version = String(req.version || '').trim();
         const next = this.stateStore.updateSettings({ ignoredUpdateVersion: version });

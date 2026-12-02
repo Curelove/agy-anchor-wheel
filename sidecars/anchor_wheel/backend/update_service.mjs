@@ -6,6 +6,7 @@ import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './atomic_fs.mjs';
 
@@ -13,6 +14,263 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_UPDATE_RESP_BYTES = 2 * 1024 * 1024;
+const MAX_UPDATE_ARCHIVE_BYTES = 32 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES = 64 * 1024 * 1024;
+const MAX_EXTRACTED_ENTRIES = 4096;
+
+export const TRUSTED_RELEASE_HOSTS = Object.freeze([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+]);
+const TRUSTED_RELEASE_HOST_SET = new Set(TRUSTED_RELEASE_HOSTS);
+const SELF_UPDATE_DEPLOY_ENTRIES = Object.freeze([
+  'plugin.json',
+  'agy-market.json',
+  'package.json',
+  'README.md',
+  'LICENSE',
+  'assets',
+  'skills',
+  'sidecars',
+]);
+const SELF_UPDATE_REQUIRED_FILES = Object.freeze([
+  'plugin.json',
+  'package.json',
+  path.join('sidecars', 'anchor_wheel', 'main.mjs'),
+]);
+const SELF_UPDATE_PRESERVE_NAMES = new Set(['data', 'node_modules', '.git', 'backups']);
+
+export function isTrustedReleaseAssetUrl(rawUrl, expectedOwnerRepo = '') {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 4096) return false;
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:') return false;
+  if (u.username || u.password) return false;
+  if (u.port && u.port !== '443') return false;
+  const host = u.hostname.toLowerCase();
+  if (!TRUSTED_RELEASE_HOST_SET.has(host)) return false;
+  if (expectedOwnerRepo && host === 'github.com') {
+    const cleanRepo = String(expectedOwnerRepo).trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+    if (cleanRepo && !u.pathname.toLowerCase().startsWith(`/${cleanRepo}/releases/`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function parseSha256Text(text, expectedFileName = '') {
+  const src = String(text || '').trim();
+  if (!src) return '';
+  const targetBase = expectedFileName ? path.posix.basename(String(expectedFileName).replace(/\\/g, '/')) : '';
+  let firstHex = '';
+  for (const rawLine of src.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const bare = /^([0-9a-fA-F]{64})$/.exec(line);
+    if (bare) {
+      if (!firstHex) firstHex = bare[1].toLowerCase();
+      if (!targetBase) return bare[1].toLowerCase();
+      continue;
+    }
+    const pair = /^([0-9a-fA-F]{64})\s+[* ]?(.+)$/.exec(line);
+    if (!pair) continue;
+    const hex = pair[1].toLowerCase();
+    if (!firstHex) firstHex = hex;
+    const filePart = pair[2].trim().replace(/^\.[\\/]/, '');
+    const base = filePart.split(/[\\/]/).filter(Boolean).pop() || '';
+    if (!targetBase || base === targetBase) {
+      return hex;
+    }
+  }
+  return targetBase ? '' : firstHex;
+}
+
+function parseTarOctalOrBase256(buf, start, len) {
+  if ((buf[start] & 0x80) !== 0) {
+    let val = 0;
+    for (let i = start + 1; i < start + len; i++) {
+      val = val * 256 + buf[i];
+    }
+    return val;
+  }
+  const str = buf.subarray(start, start + len).toString('ascii').replace(/\0.*$/, '').trim();
+  if (!str) return 0;
+  if (!/^[0-7]+$/.test(str)) {
+    throw new Error(`Invalid tar octal size: ${str}`);
+  }
+  return parseInt(str, 8);
+}
+
+function readTarString(buf, start, len) {
+  const slice = buf.subarray(start, start + len);
+  const nul = slice.indexOf(0);
+  return (nul === -1 ? slice : slice.subarray(0, nul)).toString('utf8');
+}
+
+function parsePaxHeader(paxBuf) {
+  const attrs = Object.create(null);
+  let pos = 0;
+  while (pos < paxBuf.length) {
+    const sp = paxBuf.indexOf(0x20, pos);
+    if (sp === -1) break;
+    const recLen = parseInt(paxBuf.subarray(pos, sp).toString('ascii'), 10);
+    if (!Number.isFinite(recLen) || recLen <= 0 || pos + recLen > paxBuf.length) break;
+    const rec = paxBuf.subarray(sp + 1, pos + recLen).toString('utf8').replace(/\n$/, '');
+    const eq = rec.indexOf('=');
+    if (eq > 0) {
+      const k = rec.slice(0, eq);
+      const v = rec.slice(eq + 1);
+      if (k === 'path' || k === 'size') attrs[k] = v;
+    }
+    pos += recLen;
+  }
+  return attrs;
+}
+
+function sanitizeArchiveRelativePath(rawName, stripTopDir = '') {
+  let norm = String(rawName || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!norm || norm === '.') return '';
+  if (norm.includes('\0') || norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) {
+    throw new Error(`Unsafe archive path: ${rawName}`);
+  }
+  const parts = norm.split('/').filter((s) => s.length > 0 && s !== '.');
+  for (const seg of parts) {
+    if (seg === '..') {
+      throw new Error(`Path traversal in archive entry: ${rawName}`);
+    }
+  }
+  if (stripTopDir && parts.length > 0 && parts[0] === stripTopDir) {
+    parts.shift();
+  }
+  return parts.join('/');
+}
+
+/**
+ * Pure-Node zero-shell `.tar.gz` extractor:
+ * Rejects symlinks, hardlinks, devices, path traversal, and decompression bombs.
+ */
+export function extractTarGzSafe(
+  gzBuffer,
+  outDir,
+  {
+    stripTopDir = '',
+    maxExtractedBytes = MAX_EXTRACTED_BYTES,
+    maxEntries = MAX_EXTRACTED_ENTRIES,
+  } = {}
+) {
+  if (!Buffer.isBuffer(gzBuffer) || gzBuffer.length === 0) {
+    throw new Error('Empty archive buffer');
+  }
+  const tarBuf = zlib.gunzipSync(gzBuffer, { maxOutputLength: maxExtractedBytes + 4 * 1024 * 1024 });
+  fs.mkdirSync(outDir, { recursive: true });
+  const resolvedOut = path.resolve(outDir);
+
+  let pos = 0;
+  let entryCount = 0;
+  let totalBytes = 0;
+  let nextLongName = '';
+  let nextPax = null;
+  let inferredStrip = stripTopDir;
+  const extractedFiles = [];
+
+  while (pos + 512 <= tarBuf.length) {
+    const hdr = tarBuf.subarray(pos, pos + 512);
+    // Two zero blocks mark EOF
+    let allZero = true;
+    for (let i = 0; i < 512; i++) {
+      if (hdr[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = readTarString(hdr, 0, 100);
+    const mode = parseTarOctalOrBase256(hdr, 100, 8);
+    let size = parseTarOctalOrBase256(hdr, 124, 12);
+    const typeFlag = String.fromCharCode(hdr[156] || 0);
+    const prefix = readTarString(hdr, 345, 155);
+    let fullName = nextLongName || (prefix ? `${prefix}/${rawName}` : rawName);
+    if (nextPax?.path) fullName = nextPax.path;
+    if (nextPax?.size && /^\d+$/.test(nextPax.size)) size = Number(nextPax.size);
+
+    pos += 512;
+    if (size < 0 || pos + size > tarBuf.length) {
+      throw new Error(`Truncated tar entry: ${fullName}`);
+    }
+    const content = tarBuf.subarray(pos, pos + size);
+    const padded = Math.ceil(size / 512) * 512;
+    pos += padded;
+
+    if (typeFlag === 'L') {
+      nextLongName = content.toString('utf8').replace(/\0+$/, '');
+      continue;
+    }
+    if (typeFlag === 'x') {
+      nextPax = parsePaxHeader(content);
+      continue;
+    }
+    if (typeFlag === 'g') {
+      continue;
+    }
+
+    nextLongName = '';
+    nextPax = null;
+
+    if (typeFlag === '2' || typeFlag === '1' || typeFlag === '3' || typeFlag === '4' || typeFlag === '6') {
+      throw new Error(`Refusing unsafe tar entry type "${typeFlag}": ${fullName}`);
+    }
+    if (typeFlag !== '0' && typeFlag !== '\0' && typeFlag !== '5') {
+      // Ignore benign vendor metadata blocks (e.g. macOS PAX 'X' / 'V')
+      continue;
+    }
+
+    entryCount += 1;
+    if (entryCount > maxEntries) {
+      throw new Error(`Archive exceeds maximum entry limit (${maxEntries})`);
+    }
+
+    if (!inferredStrip && fullName) {
+      const firstSeg = String(fullName).replace(/\\/g, '/').replace(/^\.\//, '').split('/').filter(Boolean)[0] || '';
+      if (firstSeg === 'agy-anchor-wheel') inferredStrip = firstSeg;
+    }
+
+    const rel = sanitizeArchiveRelativePath(fullName, inferredStrip);
+    if (!rel) continue;
+
+    const targetPath = path.resolve(resolvedOut, rel);
+    if (targetPath !== resolvedOut && !targetPath.startsWith(resolvedOut + path.sep)) {
+      throw new Error(`Extracted path escapes staging dir: ${rel}`);
+    }
+
+    if (typeFlag === '5') {
+      fs.mkdirSync(targetPath, { recursive: true });
+      continue;
+    }
+
+    totalBytes += size;
+    if (totalBytes > maxExtractedBytes) {
+      throw new Error(`Archive exceeds extracted size ceiling (${maxExtractedBytes} bytes)`);
+    }
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, content);
+    if (process.platform !== 'win32' && mode) {
+      try { fs.chmodSync(targetPath, mode & 0o755); } catch {}
+    }
+    extractedFiles.push(rel);
+  }
+
+  return { extractedFiles, totalBytes, entryCount };
+}
 
 export function parseGithubRepo(repoUrl) {
   const raw = String(repoUrl || '').trim();
@@ -181,7 +439,11 @@ export function detectSystemProxyUrl() {
   return '';
 }
 
-function requestViaHttpConnect(targetUrl, proxyUrl, { timeoutMs = 7000, headers = {} } = {}) {
+function requestViaHttpConnect(
+  targetUrl,
+  proxyUrl,
+  { timeoutMs = 7000, headers = {}, maxBytes = MAX_UPDATE_RESP_BYTES, asBuffer = false, onProgress = null } = {}
+) {
   return new Promise((resolve, reject) => {
     const target = new URL(targetUrl);
     const proxy = new URL(proxyUrl);
@@ -256,26 +518,36 @@ function requestViaHttpConnect(targetUrl, proxyUrl, { timeoutMs = 7000, headers 
           agent: null,
         },
         (httpsRes) => {
+          const declaredLen = Number(httpsRes.headers?.['content-length'] || 0);
+          if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+            finishErr(new Error('HTTPS response exceeded size limit'));
+            return;
+          }
           const chunks = [];
           let totalBytes = 0;
           httpsRes.on('error', finishErr);
           httpsRes.on('data', (c) => {
             totalBytes += c.length;
-            if (totalBytes > MAX_UPDATE_RESP_BYTES) {
+            if (totalBytes > maxBytes) {
               finishErr(new Error('HTTPS response exceeded size limit'));
               return;
             }
             chunks.push(c);
+            if (typeof onProgress === 'function' && httpsRes.statusCode >= 200 && httpsRes.statusCode < 300) {
+              const pct = declaredLen > 0 ? Math.min(100, Math.round((totalBytes / declaredLen) * 100)) : 0;
+              try { onProgress({ bytesDownloaded: totalBytes, totalBytes: declaredLen, percent: pct }); } catch {}
+            }
           });
           httpsRes.on('end', () => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
             try { tlsSock?.destroy?.(); } catch {}
+            const rawBuf = Buffer.concat(chunks, totalBytes);
             resolve({
               statusCode: httpsRes.statusCode || 0,
               headers: httpsRes.headers || {},
-              body: Buffer.concat(chunks).toString('utf8'),
+              body: asBuffer ? rawBuf : rawBuf.toString('utf8'),
             });
           });
         }
@@ -290,7 +562,10 @@ function requestViaHttpConnect(targetUrl, proxyUrl, { timeoutMs = 7000, headers 
   });
 }
 
-function requestDirectHttps(targetUrl, { timeoutMs = 7000, headers = {} } = {}) {
+function requestDirectHttps(
+  targetUrl,
+  { timeoutMs = 7000, headers = {}, maxBytes = MAX_UPDATE_RESP_BYTES, asBuffer = false, onProgress = null } = {}
+) {
   return new Promise((resolve, reject) => {
     const target = new URL(targetUrl);
     let settled = false;
@@ -314,25 +589,35 @@ function requestDirectHttps(targetUrl, { timeoutMs = 7000, headers = {} } = {}) 
         },
       },
       (res) => {
+        const declaredLen = Number(res.headers?.['content-length'] || 0);
+        if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+          finishErr(new Error('HTTPS response exceeded size limit'));
+          return;
+        }
         const chunks = [];
         let totalBytes = 0;
         res.on('error', finishErr);
         res.on('data', (c) => {
           totalBytes += c.length;
-          if (totalBytes > MAX_UPDATE_RESP_BYTES) {
+          if (totalBytes > maxBytes) {
             finishErr(new Error('HTTPS response exceeded size limit'));
             return;
           }
           chunks.push(c);
+          if (typeof onProgress === 'function' && res.statusCode >= 200 && res.statusCode < 300) {
+            const pct = declaredLen > 0 ? Math.min(100, Math.round((totalBytes / declaredLen) * 100)) : 0;
+            try { onProgress({ bytesDownloaded: totalBytes, totalBytes: declaredLen, percent: pct }); } catch {}
+          }
         });
         res.on('end', () => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          const rawBuf = Buffer.concat(chunks, totalBytes);
           resolve({
             statusCode: res.statusCode || 0,
             headers: res.headers || {},
-            body: Buffer.concat(chunks).toString('utf8'),
+            body: asBuffer ? rawBuf : rawBuf.toString('utf8'),
           });
         });
       }
@@ -345,6 +630,68 @@ function requestDirectHttps(targetUrl, { timeoutMs = 7000, headers = {} } = {}) 
     req.on('error', finishErr);
     req.end();
   });
+}
+
+export async function httpsGetBuffer(
+  url,
+  {
+    proxyUrl = '',
+    noProxy = undefined,
+    timeoutMs = 60000,
+    headers = {},
+    maxRedirects = 5,
+    maxBytes = MAX_UPDATE_ARCHIVE_BYTES,
+    trustedHostsOnly = true,
+    expectedOwnerRepo = '',
+    onProgress = null,
+  } = {}
+) {
+  let curUrl = String(url || '').trim();
+  if (trustedHostsOnly && !isTrustedReleaseAssetUrl(curUrl, expectedOwnerRepo)) {
+    throw new Error(`Untrusted release asset URL: ${curUrl}`);
+  }
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    let resp;
+    const bypass = shouldBypassProxy(curUrl, noProxy);
+    const reqOpts = { timeoutMs, headers, maxBytes, asBuffer: true, onProgress };
+    if (proxyUrl && !bypass) {
+      const proxyTimeout = timeoutMs;
+      const directTimeout = Math.min(timeoutMs, 20000);
+      try {
+        resp = await requestViaHttpConnect(curUrl, proxyUrl, { ...reqOpts, timeoutMs: proxyTimeout });
+      } catch (proxyErr) {
+        try {
+          resp = await requestDirectHttps(curUrl, { ...reqOpts, timeoutMs: directTimeout });
+        } catch {
+          throw proxyErr;
+        }
+      }
+    } else {
+      resp = await requestDirectHttps(curUrl, reqOpts);
+    }
+
+    if ([301, 302, 303, 307, 308].includes(resp.statusCode) && resp.headers?.location) {
+      const nextParsed = new URL(resp.headers.location, curUrl);
+      if (nextParsed.protocol !== 'https:') {
+        throw new Error(`Unsafe redirect protocol: ${nextParsed.protocol}`);
+      }
+      const nextUrl = nextParsed.toString();
+      if (trustedHostsOnly && !isTrustedReleaseAssetUrl(nextUrl)) {
+        throw new Error(`Untrusted redirect host: ${nextParsed.hostname}`);
+      }
+      curUrl = nextUrl;
+      continue;
+    }
+
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      const err = new Error(`HTTP ${resp.statusCode}`);
+      err.statusCode = resp.statusCode;
+      throw err;
+    }
+
+    return Buffer.isBuffer(resp.body) ? resp.body : Buffer.from(resp.body || '');
+  }
+  throw new Error('Too many redirects');
 }
 
 export async function httpsGetText(
@@ -640,27 +987,162 @@ export function detectInstalledAntigravityVersion(compatibility = {}) {
   return evaluateCompatibility(installedVersion, compatibility);
 }
 
+function formatUpdateBackupStamp(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+function assertNoSymlinksTree(rootPath, { skipNames = SELF_UPDATE_PRESERVE_NAMES, label = 'path' } = {}) {
+  if (!fs.existsSync(rootPath)) return;
+  const lst = fs.lstatSync(rootPath);
+  if (lst.isSymbolicLink()) {
+    throw new Error(`Refusing symlink/junction at ${label}: ${rootPath}`);
+  }
+  if (!lst.isDirectory()) return;
+  for (const ent of fs.readdirSync(rootPath, { withFileTypes: true })) {
+    if (skipNames.has(ent.name)) continue;
+    const full = path.join(rootPath, ent.name);
+    const cLst = fs.lstatSync(full);
+    if (cLst.isSymbolicLink()) {
+      throw new Error(`Refusing symlink/junction inside ${label}: ${full}`);
+    }
+    if (cLst.isDirectory()) {
+      assertNoSymlinksTree(full, { skipNames, label });
+    }
+  }
+}
+
+function copyTreeChecked(src, dst, { skipNames = SELF_UPDATE_PRESERVE_NAMES, atomic = false } = {}) {
+  if (fs.existsSync(dst)) {
+    const dLst = fs.lstatSync(dst);
+    if (dLst.isSymbolicLink()) throw new Error(`Refusing symlink in target tree: ${dst}`);
+    if (!dLst.isDirectory()) fs.unlinkSync(dst);
+  }
+  fs.mkdirSync(dst, { recursive: true });
+  for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+    if (skipNames.has(ent.name)) continue;
+    const s = path.join(src, ent.name);
+    const d = path.join(dst, ent.name);
+    const sLst = fs.lstatSync(s);
+    if (sLst.isSymbolicLink()) throw new Error(`Refusing symlink in source tree: ${s}`);
+    if (fs.existsSync(d)) {
+      const dLst = fs.lstatSync(d);
+      if (dLst.isSymbolicLink()) throw new Error(`Refusing symlink in target tree: ${d}`);
+      if (sLst.isDirectory() && !dLst.isDirectory()) fs.unlinkSync(d);
+      else if (sLst.isFile() && dLst.isDirectory()) fs.rmSync(d, { recursive: true, force: true });
+    }
+    if (sLst.isDirectory()) {
+      copyTreeChecked(s, d, { skipNames, atomic });
+    } else if (sLst.isFile()) {
+      if (atomic) {
+        const buf = fs.readFileSync(s);
+        const mode = process.platform === 'win32' ? 0o666 : (sLst.mode & 0o777) || 0o644;
+        atomicWriteFileSync(d, buf, { mode });
+      } else {
+        fs.copyFileSync(s, d);
+      }
+    }
+  }
+}
+
+function pruneStaleCodeTree(stageDir, targetDir, preserveNames = SELF_UPDATE_PRESERVE_NAMES) {
+  if (!fs.existsSync(targetDir)) return;
+  for (const ent of fs.readdirSync(targetDir, { withFileTypes: true })) {
+    if (preserveNames.has(ent.name)) continue;
+    const tChild = path.join(targetDir, ent.name);
+    const sChild = path.join(stageDir, ent.name);
+    if (fs.lstatSync(tChild).isSymbolicLink()) {
+      throw new Error(`Refusing symlink during cleanup: ${tChild}`);
+    }
+    if (!fs.existsSync(sChild)) {
+      fs.rmSync(tChild, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
+    } else if (ent.isDirectory() && fs.statSync(sChild).isDirectory()) {
+      pruneStaleCodeTree(sChild, tChild, new Set(['data', 'node_modules', '.git']));
+    }
+  }
+}
+
+function pruneOldUpdateBackups(backupRoot, maxKeep = 5) {
+  if (!backupRoot || !fs.existsSync(backupRoot)) return;
+  const dirs = fs
+    .readdirSync(backupRoot, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  while (dirs.length > maxKeep) {
+    const oldest = dirs.shift();
+    try { fs.rmSync(path.join(backupRoot, oldest), { recursive: true, force: true }); } catch {}
+  }
+}
+
 export class UpdateService {
   constructor({
     dataDir,
     pluginRoot = DEFAULT_PLUGIN_ROOT,
     fetchJsonImpl = null,
     fetchTextImpl = null,
+    fetchBufferImpl = null,
     detectAgyImpl = null,
     detectProxyImpl = null,
     getIgnoredVersion = null,
+    onApplyProgress = null,
+    onApplied = null,
+    _afterStageHook = null,
   } = {}) {
     this.dataDir = dataDir;
     this.pluginRoot = pluginRoot;
     this.cachePath = dataDir ? path.join(dataDir, 'update_cache.json') : '';
     this.fetchJsonImpl = fetchJsonImpl;
     this.fetchTextImpl = fetchTextImpl;
+    this.fetchBufferImpl = fetchBufferImpl;
     this.detectAgyImpl = detectAgyImpl;
     this.detectProxyImpl = detectProxyImpl;
     this.getIgnoredVersion = typeof getIgnoredVersion === 'function' ? getIgnoredVersion : () => '';
+    this.onApplyProgress = typeof onApplyProgress === 'function' ? onApplyProgress : null;
+    this.onApplied = typeof onApplied === 'function' ? onApplied : null;
+    this._afterStageHook = typeof _afterStageHook === 'function' ? _afterStageHook : null;
     this._localAgyCache = null;
     this._localAgyAt = 0;
     this._inflightCheck = null;
+    this._applyInFlight = null;
+    this._applyState = {
+      phase: 'idle',
+      applying: false,
+      targetVersion: '',
+      installedVersion: '',
+      percent: 0,
+      bytesDownloaded: 0,
+      totalBytes: 0,
+      message: '',
+      error: '',
+      sha256: '',
+      backupPath: '',
+      restartRecommended: false,
+      updatedAt: 0,
+    };
+  }
+
+  isGitCheckout() {
+    try {
+      return fs.existsSync(path.join(this.pluginRoot, '.git'));
+    } catch {
+      return false;
+    }
+  }
+
+  getApplyStatus() {
+    return { ...this._applyState };
+  }
+
+  _setApplyState(patch) {
+    this._applyState = {
+      ...this._applyState,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    if (this.onApplyProgress) {
+      try { this.onApplyProgress({ ...this._applyState }); } catch {}
+    }
   }
 
   _withNotificationState(res) {
@@ -669,8 +1151,12 @@ export class UpdateService {
     try {
       ignored = String(this.getIgnoredVersion?.() || '');
     } catch {}
+    const isGit = this.isGitCheckout();
     return {
       ...res,
+      canSelfUpdate: !isGit,
+      selfUpdateBlockedReason: isGit ? 'git_checkout' : '',
+      applyState: this.getApplyStatus(),
       ...computeUpdateNotificationState(res, ignored),
     };
   }
@@ -889,10 +1375,11 @@ export class UpdateService {
         .trim()
         .slice(0, 900);
       const assets = Array.isArray(release.assets)
-        ? release.assets.slice(0, 6).map((a) => ({
+        ? release.assets.slice(0, 8).map((a) => ({
             name: String(a.name || ''),
             size: Number(a.size || 0),
             downloadUrl: String(a.browser_download_url || ''),
+            digest: String(a.digest || ''),
           }))
         : [];
 
@@ -932,5 +1419,348 @@ export class UpdateService {
         checkedAt,
       });
     }
+  }
+
+  async _fetchReleaseBuffer(url, { maxBytes = MAX_UPDATE_ARCHIVE_BYTES, timeoutMs = 90000, expectedOwnerRepo = '', onProgress = null } = {}) {
+    const proxyUrl = this.detectProxyImpl ? this.detectProxyImpl() : detectSystemProxyUrl();
+    if (this.fetchBufferImpl) {
+      if (!isTrustedReleaseAssetUrl(url, expectedOwnerRepo)) {
+        throw new Error(`Untrusted release asset URL: ${url}`);
+      }
+      const res = await this.fetchBufferImpl(url, { proxyUrl, maxBytes, timeoutMs, onProgress });
+      const buf = Buffer.isBuffer(res) ? res : Buffer.from(res || '');
+      if (buf.length > maxBytes) throw new Error('HTTPS response exceeded size limit');
+      return buf;
+    }
+    return httpsGetBuffer(url, {
+      proxyUrl,
+      timeoutMs,
+      maxBytes,
+      trustedHostsOnly: true,
+      expectedOwnerRepo,
+      headers: { Accept: 'application/octet-stream, text/plain;q=0.8' },
+      onProgress,
+    });
+  }
+
+  _resolveArchiveAssets(checkRes, meta) {
+    const tagName = String(checkRes?.tagName || (checkRes?.latestVersion ? `v${checkRes.latestVersion}` : '')).trim();
+    const expectedName = `${meta.name || 'agy-anchor-wheel'}-${tagName}.tar.gz`;
+    const expectedShaName = `${expectedName}.sha256`;
+    const assets = Array.isArray(checkRes?.assets) ? checkRes.assets : [];
+
+    const tarAsset =
+      assets.find((a) => String(a?.name || '').toLowerCase() === expectedName.toLowerCase()) ||
+      assets.find((a) => /\.tar\.gz$/i.test(String(a?.name || ''))) ||
+      null;
+    const shaAsset =
+      assets.find((a) => String(a?.name || '').toLowerCase() === expectedShaName.toLowerCase()) ||
+      assets.find((a) => /\.tar\.gz\.sha256$/i.test(String(a?.name || '')) || String(a?.name || '') === 'SHA256SUMS.txt') ||
+      null;
+
+    const ownerRepo = `${meta.owner}/${meta.repo}`;
+    const fallbackTarUrl = tagName ? `${meta.repoUrl}/releases/download/${encodeURIComponent(tagName)}/${encodeURIComponent(expectedName)}` : '';
+    const archiveName = tarAsset?.name || expectedName;
+    const archiveUrl = String(tarAsset?.downloadUrl || fallbackTarUrl).trim();
+    const sha256Url = String(shaAsset?.downloadUrl || (archiveUrl ? `${archiveUrl}.sha256` : '')).trim();
+    const digestMatch = /^sha256:([0-9a-f]{64})$/i.exec(String(tarAsset?.digest || '').trim());
+    const assetDigestSha256 = digestMatch ? digestMatch[1].toLowerCase() : '';
+
+    return {
+      tagName,
+      ownerRepo,
+      archiveName,
+      archiveUrl,
+      sha256Url,
+      assetDigestSha256,
+    };
+  }
+
+  /**
+   * One-click in-plugin self-update (Windows / macOS / Linux):
+   * Downloads official `.tar.gz` + `.sha256` from trusted GitHub Release hosts,
+   * verifies SHA-256 integrity, extracts cleanly in pure Node (rejecting symlinks/traversal),
+   * backs up the existing plugin tree, commits atomically while preserving all `data/`,
+   * and automatically rolls back on any mid-commit error.
+   */
+  async applyUpdate({ confirm = true, force = false, allowGitWorktree = false } = {}) {
+    if (confirm !== true) {
+      return { ok: false, applied: false, error: '需要明确确认后才能执行一键更新' };
+    }
+    if (this._applyInFlight) {
+      return this._applyInFlight;
+    }
+
+    const run = async () => {
+      let tmpDir = '';
+      let backupPath = '';
+      try {
+        const meta = this.getPluginMeta();
+        if (this.isGitCheckout() && !allowGitWorktree) {
+          const msg = '当前运行在 Git 源码开发目录中，请使用 git pull && npm run install:plugin 更新，避免覆盖未提交源码';
+          this._setApplyState({ phase: 'error', applying: false, error: msg, message: msg });
+          return { ok: false, applied: false, blocked: 'git_checkout', error: msg };
+        }
+
+        this._setApplyState({
+          phase: 'checking',
+          applying: true,
+          targetVersion: '',
+          percent: 5,
+          bytesDownloaded: 0,
+          totalBytes: 0,
+          message: '正在核对最新发行版本信息...',
+          error: '',
+          restartRecommended: false,
+        });
+
+        const checkRes = await this.checkForUpdates({ force: Boolean(force) || !this.getCachedResult() });
+        if (!checkRes?.ok) {
+          const msg = checkRes?.error || '无法获取最新 Release 信息';
+          this._setApplyState({ phase: 'error', applying: false, error: msg, message: msg });
+          return { ok: false, applied: false, error: msg };
+        }
+        if (!checkRes.updateAvailable) {
+          this._setApplyState({
+            phase: 'idle',
+            applying: false,
+            targetVersion: checkRes.latestVersion,
+            installedVersion: meta.version,
+            percent: 100,
+            message: `当前已是最新版本 v${meta.version}`,
+            error: '',
+          });
+          return {
+            ok: true,
+            applied: false,
+            upToDate: true,
+            currentVersion: meta.version,
+            latestVersion: checkRes.latestVersion,
+            updateInfo: checkRes,
+          };
+        }
+
+        const targetVersion = checkRes.latestVersion;
+        const resolved = this._resolveArchiveAssets(checkRes, meta);
+        if (!resolved.archiveUrl || !isTrustedReleaseAssetUrl(resolved.archiveUrl, resolved.ownerRepo)) {
+          throw new Error('发行包下载地址不受信任或缺失，已中止自动更新');
+        }
+
+        // 1. Resolve expected SHA-256 digest (mandatory cryptographic integrity gate)
+        this._setApplyState({
+          phase: 'verifying',
+          applying: true,
+          targetVersion,
+          percent: 12,
+          message: `正在获取 v${targetVersion} 校验指纹（SHA-256）...`,
+        });
+        let expectedSha256 = resolved.assetDigestSha256;
+        if (!expectedSha256) {
+          if (!resolved.sha256Url || !isTrustedReleaseAssetUrl(resolved.sha256Url, resolved.ownerRepo)) {
+            throw new Error('缺少可信 SHA-256 校验文件，已拒绝自动覆盖');
+          }
+          const shaBuf = await this._fetchReleaseBuffer(resolved.sha256Url, {
+            maxBytes: 256 * 1024,
+            timeoutMs: 20000,
+            expectedOwnerRepo: resolved.ownerRepo,
+          });
+          expectedSha256 = parseSha256Text(shaBuf.toString('utf8'), resolved.archiveName);
+        }
+        if (!/^[0-9a-f]{64}$/i.test(expectedSha256)) {
+          throw new Error('SHA-256 校验值格式无效，已中止自动更新');
+        }
+
+        // 2. Download `.tar.gz` archive with live progress
+        this._setApplyState({
+          phase: 'downloading',
+          applying: true,
+          targetVersion,
+          percent: 18,
+          bytesDownloaded: 0,
+          totalBytes: 0,
+          message: `正在下载 v${targetVersion} 更新包...`,
+        });
+        let lastProgressEmit = 0;
+        const archiveBuf = await this._fetchReleaseBuffer(resolved.archiveUrl, {
+          maxBytes: MAX_UPDATE_ARCHIVE_BYTES,
+          timeoutMs: 120000,
+          expectedOwnerRepo: resolved.ownerRepo,
+          onProgress: ({ bytesDownloaded, totalBytes, percent }) => {
+            const now = Date.now();
+            if (now - lastProgressEmit < 140 && percent < 100) return;
+            lastProgressEmit = now;
+            const mappedPct = 18 + Math.round((Math.max(0, Math.min(100, percent)) / 100) * 58);
+            const mbText = `${(bytesDownloaded / (1024 * 1024)).toFixed(1)} MB`;
+            const totalText = totalBytes > 0 ? ` / ${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : '';
+            this._setApplyState({
+              phase: 'downloading',
+              applying: true,
+              targetVersion,
+              percent: mappedPct,
+              bytesDownloaded,
+              totalBytes,
+              message: `正在下载 v${targetVersion}（${mbText}${totalText}）...`,
+            });
+          },
+        });
+
+        // 3. Verify SHA-256 digest with constant-time comparison
+        this._setApplyState({
+          phase: 'verifying',
+          applying: true,
+          targetVersion,
+          percent: 78,
+          message: '正在校验更新包 SHA-256 完整性...',
+        });
+        const actualSha256 = crypto.createHash('sha256').update(archiveBuf).digest('hex').toLowerCase();
+        const eq = crypto.timingSafeEqual(Buffer.from(actualSha256, 'hex'), Buffer.from(expectedSha256.toLowerCase(), 'hex'));
+        if (!eq) {
+          throw new Error('更新包 SHA-256 校验不匹配，文件可能已损坏，已自动中止');
+        }
+
+        // 4. Extract safely into isolated temp staging directory (pure Node, zero symlinks, zero traversal)
+        this._setApplyState({
+          phase: 'extracting',
+          applying: true,
+          targetVersion,
+          percent: 84,
+          message: '正在安全解包并校验插件文件...',
+        });
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-selfupd-'));
+        const stageDir = path.join(tmpDir, 'stage');
+        extractTarGzSafe(archiveBuf, stageDir, {
+          maxExtractedBytes: MAX_EXTRACTED_BYTES,
+          maxEntries: MAX_EXTRACTED_ENTRIES,
+        });
+
+        for (const reqFile of SELF_UPDATE_REQUIRED_FILES) {
+          if (!fs.existsSync(path.join(stageDir, reqFile))) {
+            throw new Error(`更新包缺少关键文件：${reqFile}`);
+          }
+        }
+        const stagedManifest = JSON.parse(fs.readFileSync(path.join(stageDir, 'plugin.json'), 'utf8'));
+        if (String(stagedManifest?.name || '') !== meta.name) {
+          throw new Error('更新包插件标识不匹配，已拒绝覆盖');
+        }
+        const installedVersion = String(stagedManifest?.version || targetVersion).trim();
+        if (!installedVersion || compareSemver(installedVersion, meta.version) < 0) {
+          throw new Error(`更新包版本（v${installedVersion}）低于当前版本（v${meta.version}），已拒绝覆盖`);
+        }
+
+        // Assemble clean allowlisted staging root before touching pluginRoot
+        const cleanStage = path.join(tmpDir, 'clean');
+        fs.mkdirSync(cleanStage, { recursive: true });
+        for (const entry of SELF_UPDATE_DEPLOY_ENTRIES) {
+          const src = path.join(stageDir, entry);
+          const dst = path.join(cleanStage, entry);
+          if (!fs.existsSync(src)) continue;
+          const lst = fs.lstatSync(src);
+          if (lst.isSymbolicLink()) throw new Error(`更新包包含非法符号链接：${entry}`);
+          if (lst.isDirectory()) copyTreeChecked(src, dst, { skipNames: SELF_UPDATE_PRESERVE_NAMES, atomic: false });
+          else if (lst.isFile()) fs.copyFileSync(src, dst);
+        }
+
+        // 5. Transactional backup + atomic commit + automatic rollback on failure (preserving all data/)
+        this._setApplyState({
+          phase: 'installing',
+          applying: true,
+          targetVersion: installedVersion,
+          percent: 91,
+          message: `正在备份旧版并无损升级至 v${installedVersion}（保留全部个人数据）...`,
+        });
+        assertNoSymlinksTree(this.pluginRoot, { skipNames: SELF_UPDATE_PRESERVE_NAMES, label: 'pluginRoot' });
+
+        const backupBase = this.dataDir ? path.join(this.dataDir, 'update_backups') : path.join(tmpDir, 'backup');
+        backupPath = path.join(backupBase, `${formatUpdateBackupStamp()}-v${meta.version}`);
+        copyTreeChecked(this.pluginRoot, backupPath, { skipNames: SELF_UPDATE_PRESERVE_NAMES, atomic: false });
+        if (this.dataDir) pruneOldUpdateBackups(backupBase, 5);
+
+        try {
+          if (this._afterStageHook) {
+            this._afterStageHook({ cleanStage, pluginRoot: this.pluginRoot, backupPath });
+          }
+          copyTreeChecked(cleanStage, this.pluginRoot, { skipNames: SELF_UPDATE_PRESERVE_NAMES, atomic: true });
+          pruneStaleCodeTree(cleanStage, this.pluginRoot, SELF_UPDATE_PRESERVE_NAMES);
+        } catch (commitErr) {
+          if (backupPath && fs.existsSync(backupPath)) {
+            try {
+              copyTreeChecked(backupPath, this.pluginRoot, { skipNames: SELF_UPDATE_PRESERVE_NAMES, atomic: true });
+              pruneStaleCodeTree(backupPath, this.pluginRoot, SELF_UPDATE_PRESERVE_NAMES);
+            } catch (rbErr) {
+              commitErr.rollbackError = rbErr;
+            }
+          }
+          throw commitErr;
+        }
+
+        // Refresh cached update status so plugin immediately reflects the upgraded version
+        const updatedCache = {
+          ...checkRes,
+          currentVersion: installedVersion,
+          latestVersion: installedVersion,
+          updateAvailable: false,
+          checkedAt: Date.now(),
+        };
+        delete updatedCache.applyState;
+        this._writeCacheFile(updatedCache);
+
+        const doneState = {
+          phase: 'completed',
+          applying: false,
+          targetVersion: installedVersion,
+          installedVersion,
+          percent: 100,
+          message: `已一键更新至 v${installedVersion}（原有设置、分组与批注已完整保留）`,
+          error: '',
+          sha256: actualSha256,
+          backupPath,
+          restartRecommended: true,
+        };
+        this._setApplyState(doneState);
+
+        const freshInfo = this.getCachedResult() || this._withNotificationState(updatedCache);
+        const finalOut = {
+          ok: true,
+          applied: true,
+          previousVersion: meta.version,
+          installedVersion,
+          targetVersion: installedVersion,
+          sha256: actualSha256,
+          sha256Verified: true,
+          backupPath,
+          dataPreserved: true,
+          restartRecommended: true,
+          updateInfo: freshInfo,
+          applyState: this.getApplyStatus(),
+        };
+        if (this.onApplied) {
+          try { await this.onApplied(finalOut); } catch {}
+        }
+        return finalOut;
+      } catch (err) {
+        const msg = String(err?.message || err || '一键更新失败');
+        this._setApplyState({
+          phase: 'error',
+          applying: false,
+          error: msg,
+          message: msg,
+        });
+        return {
+          ok: false,
+          applied: false,
+          error: msg,
+          applyState: this.getApplyStatus(),
+        };
+      } finally {
+        if (tmpDir) {
+          try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 }); } catch {}
+        }
+        this._applyInFlight = null;
+      }
+    };
+
+    const p = run();
+    this._applyInFlight = p;
+    return p;
   }
 }

@@ -3516,8 +3516,12 @@
       <div class="aw-update-push-body">${esc(summaryText)}</div>
       <div class="aw-update-push-actions">
         <button type="button" class="aw-ghost-btn" data-aw-upd-act="ignore">忽略此版本</button>
-        <button type="button" class="aw-ghost-btn" data-aw-upd-act="later">稍后</button>
-        <button type="button" class="aw-primary-btn" data-aw-upd-act="view">查看更新</button>
+        <button type="button" class="aw-ghost-btn" data-aw-upd-act="view">查看详情</button>
+        ${
+          latestUpdateInfo?.canSelfUpdate === false
+            ? `<button type="button" class="aw-primary-btn" data-aw-upd-act="view">前往更新</button>`
+            : `<button type="button" class="aw-primary-btn" data-aw-upd-act="apply">一键更新</button>`
+        }
       </div>
     `;
     card.addEventListener('click', (e) => e.stopPropagation());
@@ -3533,11 +3537,19 @@
       e.stopPropagation();
       void ignoreUpdateVersionUi(latestVer);
     });
-    card.querySelector('[data-aw-upd-act="view"]')?.addEventListener('click', (e) => {
+    card.querySelectorAll('[data-aw-upd-act="view"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        sessionDismissedUpdateVer = latestVer;
+        closeUpdatePushCard();
+        openSettingsModal({ initialTab: 'storage', focusUpdateSection: true });
+      });
+    });
+    card.querySelector('[data-aw-upd-act="apply"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       sessionDismissedUpdateVer = latestVer;
       closeUpdatePushCard();
-      openSettingsModal({ initialTab: 'storage', focusUpdateSection: true });
+      openSettingsModal({ initialTab: 'storage', focusUpdateSection: true, autoApplyUpdate: true });
     });
     D.body.appendChild(card);
   }
@@ -3599,6 +3611,7 @@
       ffmpegStatus: latestFfmpegStatus,
       initialTab: opts.initialTab || 'modes',
       focusUpdateSection: Boolean(opts.focusUpdateSection),
+      autoApplyUpdate: Boolean(opts.autoApplyUpdate),
       onGetFfmpegStatus: async (force = false) => {
         const res = await callRpc('getFfmpegStatus', { force: Boolean(force) }, 6000);
         if (res?.ok) latestFfmpegStatus = res;
@@ -3629,6 +3642,17 @@
         return res;
       },
       onIgnoreUpdate: (ver) => ignoreUpdateVersionUi(ver),
+      onApplyUpdate: async (payload = {}) => {
+        const res = await callRpc('applyUpdate', { confirm: payload.confirm !== false, force: Boolean(payload.force) }, 150000);
+        if (res?.updateInfo) {
+          latestUpdateInfo = res.updateInfo;
+          renderStrip();
+          syncUpdatePushCard();
+        }
+        return res;
+      },
+      onGetUpdateApplyStatus: () => callRpc('getUpdateApplyStatus', {}, 6000),
+      onReloadFrontend: () => callRpc('reloadFrontend', {}, 4000),
       onOpenFileFinder: () => openFileFinderModal(),
       onListAnnotations: () => callRpc('listMediaAnnotations', { checkExists: true }, 8000),
       onPruneMissingAnnotations: () => callRpc('pruneMissingMediaAnnotations', {}, 8000),
@@ -5276,6 +5300,9 @@
       }
       if (payload.updateInfo !== undefined) {
         latestUpdateInfo = payload.updateInfo;
+      }
+      if (payload.updateApplyState) {
+        settingsModalInstance?.updateApplyProgress?.(payload.updateApplyState, payload.updateInfo || null);
       }
       if (payload.session && (!payload.conversationId || payload.conversationId === resolveConversationId())) {
         session = payload.session;

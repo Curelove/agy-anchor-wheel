@@ -1114,6 +1114,8 @@
     let presetFeedbackTone = '';
     let presetFeedbackTimer = null;
     let ffmpegPollTimer = null;
+    let updateApplyPollTimer = null;
+    let currentUpdateApplyState = null;
     let advTriggerExpanded = false;
     let moreMediaKeysExpanded = false;
     let mediaAdvExpanded = false;
@@ -1244,6 +1246,10 @@
       if (ffmpegPollTimer) {
         clearTimeout(ffmpegPollTimer);
         ffmpegPollTimer = null;
+      }
+      if (updateApplyPollTimer) {
+        clearTimeout(updateApplyPollTimer);
+        updateApplyPollTimer = null;
       }
     }
 
@@ -2594,12 +2600,158 @@
       }
     }
 
-    function renderUpdateBoxHtml(upd, pluginVer, fallbackReleasesUrl, ignoredVer = '') {
+    function stopUpdateApplyPolling() {
+      if (updateApplyPollTimer) {
+        clearTimeout(updateApplyPollTimer);
+        updateApplyPollTimer = null;
+      }
+    }
+
+    function scheduleUpdateApplyPolling(modalEl) {
+      stopUpdateApplyPolling();
+      if (!backdropEl || typeof currentCallbacks?.onGetUpdateApplyStatus !== 'function') return;
+      updateApplyPollTimer = setTimeout(async () => {
+        updateApplyPollTimer = null;
+        if (!backdropEl) return;
+        try {
+          const st = await currentCallbacks.onGetUpdateApplyStatus();
+          if (!backdropEl) return;
+          if (st && typeof st === 'object') {
+            currentUpdateApplyState = st;
+            refreshUpdateBoxDom(modalEl);
+            if (st.applying) scheduleUpdateApplyPolling(modalEl);
+          }
+        } catch {}
+      }, 320);
+    }
+
+    function refreshUpdateBoxDom(modalEl) {
+      const box = modalEl?.querySelector?.('#aw-sm-update-box');
+      if (!box) return;
+      const pluginVer = currentCallbacks?.versionInfo?.version || '';
+      const fallbackRel = currentCallbacks?.versionInfo?.releasesUrl || 'https://github.com/Curelove/agy-anchor-wheel/releases';
+      box.innerHTML = renderUpdateBoxHtml(
+        currentCallbacks?.updateInfo || null,
+        pluginVer,
+        fallbackRel,
+        draft?.ignoredUpdateVersion || '',
+        currentUpdateApplyState
+      );
+      bindUpdateBoxButtons(modalEl);
+    }
+
+    async function triggerOneClickUpdate(modalEl) {
+      if (!modalEl || typeof currentCallbacks?.onApplyUpdate !== 'function') return;
+      if (currentUpdateApplyState?.applying) return;
+      const latestVer = currentCallbacks?.updateInfo?.latestVersion || '';
+      currentUpdateApplyState = {
+        phase: 'checking',
+        applying: true,
+        targetVersion: latestVer,
+        percent: 8,
+        message: latestVer ? `正在启动一键更新至 v${latestVer}...` : '正在准备一键更新...',
+        error: '',
+      };
+      refreshUpdateBoxDom(modalEl);
+      scheduleUpdateApplyPolling(modalEl);
+      try {
+        const res = await currentCallbacks.onApplyUpdate({ confirm: true });
+        stopUpdateApplyPolling();
+        if (!backdropEl) return;
+        if (res?.updateInfo && currentCallbacks) {
+          currentCallbacks.updateInfo = res.updateInfo;
+        }
+        if (res?.applyState) {
+          currentUpdateApplyState = res.applyState;
+        } else if (res?.ok && res.applied) {
+          const ver = res.installedVersion || res.targetVersion || latestVer;
+          currentUpdateApplyState = {
+            phase: 'completed',
+            applying: false,
+            installedVersion: ver,
+            targetVersion: ver,
+            percent: 100,
+            message: `已一键更新至 v${ver}（原有设置、分组与批注已完整保留）`,
+            error: '',
+            restartRecommended: true,
+          };
+        } else if (res?.ok && res.upToDate) {
+          currentUpdateApplyState = {
+            phase: 'idle',
+            applying: false,
+            percent: 100,
+            message: '',
+            error: '',
+          };
+        } else {
+          currentUpdateApplyState = {
+            phase: 'error',
+            applying: false,
+            targetVersion: latestVer,
+            percent: 0,
+            message: res?.error || '一键更新失败，可重试或手动下载安装包',
+            error: res?.error || '一键更新失败',
+          };
+        }
+        refreshUpdateBoxDom(modalEl);
+      } catch (err) {
+        stopUpdateApplyPolling();
+        if (!backdropEl) return;
+        const msg = String(err?.message || err || '一键更新失败');
+        currentUpdateApplyState = {
+          phase: 'error',
+          applying: false,
+          targetVersion: latestVer,
+          percent: 0,
+          message: msg,
+          error: msg,
+        };
+        refreshUpdateBoxDom(modalEl);
+      }
+    }
+
+    function renderUpdateBoxHtml(upd, pluginVer, fallbackReleasesUrl, ignoredVer = '', applyState = null) {
       const releasesUrl = upd?.releasesUrl || fallbackReleasesUrl || 'https://github.com/Curelove/agy-anchor-wheel/releases';
+      const stApply = applyState || upd?.applyState || null;
+      const canInvokeApply = typeof currentCallbacks?.onApplyUpdate === 'function';
+
+      if (stApply?.applying) {
+        const pct = Math.max(4, Math.min(100, Number(stApply.percent) || 10));
+        const label = stApply.message || (stApply.targetVersion ? `正在更新至 v${stApply.targetVersion}...` : '正在下载并安装更新...');
+        return `
+          <div class="aw-update-progress-wrap">
+            <div class="aw-update-status-row">
+              <span><strong>${S.esc(label)}</strong></span>
+              <span>${pct}%</span>
+            </div>
+            <div class="aw-update-progress-bar"><div class="aw-update-progress-fill" style="width:${pct}%"></div></div>
+            <div class="aw-update-subhint">自动核验 SHA-256 完整性并备份旧版，个人设置、分组与批注数据保持不变。</div>
+          </div>
+        `;
+      }
+
+      if (stApply?.phase === 'completed' && stApply.installedVersion) {
+        const canReloadUi = typeof currentCallbacks?.onReloadFrontend === 'function';
+        return `
+          <div class="aw-update-done-banner">
+            <div class="aw-update-status-row">
+              <span><strong>已一键更新至 v${S.esc(stApply.installedVersion)}</strong> · 原有设置、分组与批注已完整保留</span>
+              <a class="aw-inline-link" href="${S.esc(upd?.releaseUrl || releasesUrl)}" target="_blank" rel="noopener">查看更新日志</a>
+            </div>
+            <div class="aw-update-subhint">请在 Antigravity 左侧「插件管理」将锚点轮盘关闭再重新开启一次，以同步启用新版后台与界面。</div>
+            ${
+              canReloadUi
+                ? `<div class="aw-update-actions"><button type="button" class="aw-primary-btn" id="aw-sm-reload-ui">立即刷新当前界面</button></div>`
+                : ''
+            }
+          </div>
+        `;
+      }
+
       if (!upd) {
         return `
           <div class="aw-update-status-row">
-            <span>当前版本 <strong>v${S.esc(pluginVer)}</strong> · 点击右侧按钮即可从 GitHub Releases 检查新版</span>
+            <span>当前版本 <strong>v${S.esc(pluginVer)}</strong> · 点击右侧按钮即可检查并一键升级新版</span>
             <a class="aw-inline-link" href="${S.esc(releasesUrl)}" target="_blank" rel="noopener">查看 Releases</a>
           </div>
         `;
@@ -2619,21 +2771,41 @@
         : { updateAvailable: Boolean(upd.updateAvailable), isIgnored: Boolean(upd.isIgnored), ignoredVersion: ignoredVer };
 
       if (st.updateAvailable) {
+        const isGitBlocked = upd.selfUpdateBlockedReason === 'git_checkout' || upd.canSelfUpdate === false;
+        const applyErrHtml =
+          stApply?.phase === 'error' && stApply.error
+            ? `<div class="aw-update-err-banner">一键更新未完成：${S.esc(stApply.error)}</div>`
+            : '';
         return `
           <div class="aw-update-status-row">
             <span><strong>发现新版本 v${S.esc(upd.latestVersion)}</strong>（当前 v${S.esc(upd.currentVersion)}${dateStr ? ` · ${S.esc(dateStr)}` : ''}${targetAgy}）</span>
             ${st.isIgnored ? `<span class="aw-update-ignored-tag">已忽略 v${S.esc(upd.latestVersion)} · 更高版本发布时恢复提醒</span>` : ''}
           </div>
           ${upd.bodySnippet ? `<div class="aw-update-notes">${S.esc(upd.bodySnippet)}</div>` : ''}
+          ${applyErrHtml}
           <div class="aw-update-actions">
-            <a class="aw-primary-btn aw-inline-link" href="${S.esc(upd.releaseUrl || releasesUrl)}" target="_blank" rel="noopener">下载 v${S.esc(upd.latestVersion)}</a>
+            ${
+              canInvokeApply && !isGitBlocked
+                ? `<button type="button" class="aw-primary-btn" id="aw-sm-apply-update">${stApply?.phase === 'error' ? '重试一键更新' : `一键更新至 v${S.esc(upd.latestVersion)}`}</button>`
+                : `<a class="aw-primary-btn aw-inline-link" href="${S.esc(upd.releaseUrl || releasesUrl)}" target="_blank" rel="noopener">下载 v${S.esc(upd.latestVersion)}</a>`
+            }
+            ${
+              canInvokeApply && !isGitBlocked
+                ? `<a class="aw-ghost-btn aw-inline-link" href="${S.esc(upd.releaseUrl || releasesUrl)}" target="_blank" rel="noopener">手动下载</a>`
+                : ''
+            }
             ${
               st.isIgnored
                 ? `<button type="button" class="aw-ghost-btn" id="aw-sm-unignore-update">取消忽略</button>`
                 : `<button type="button" class="aw-ghost-btn" id="aw-sm-ignore-update" data-aw-ignore-ver="${S.esc(upd.latestVersion)}">忽略此版本</button>`
             }
-            <button type="button" class="aw-ghost-btn" id="aw-sm-copy-update-cmd">复制更新命令</button>
+            ${isGitBlocked ? `<button type="button" class="aw-ghost-btn" id="aw-sm-copy-update-cmd">复制更新命令</button>` : ''}
           </div>
+          ${
+            isGitBlocked
+              ? `<div class="aw-update-subhint">检测到当前运行在 Git 源码开发目录中，已禁用原地覆盖以保护未提交代码；可通过命令或安装包升级。</div>`
+              : ''
+          }
         `;
       }
       return `
@@ -2649,6 +2821,23 @@
       const pluginVer = currentCallbacks?.versionInfo?.version || '';
       const fallbackRel = currentCallbacks?.versionInfo?.releasesUrl || 'https://github.com/Curelove/agy-anchor-wheel/releases';
 
+      const applyBtn = modalEl.querySelector('#aw-sm-apply-update');
+      if (applyBtn) {
+        applyBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void triggerOneClickUpdate(modalEl);
+        });
+      }
+
+      const reloadUiBtn = modalEl.querySelector('#aw-sm-reload-ui');
+      if (reloadUiBtn) {
+        reloadUiBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          close();
+          void currentCallbacks?.onReloadFrontend?.();
+        });
+      }
+
       const ignoreBtn = modalEl.querySelector('#aw-sm-ignore-update');
       if (ignoreBtn) {
         ignoreBtn.addEventListener('click', async (e) => {
@@ -2663,7 +2852,7 @@
             }
           }
           if (box) {
-            box.innerHTML = renderUpdateBoxHtml(currentCallbacks?.updateInfo || null, pluginVer, fallbackRel, draft?.ignoredUpdateVersion || ver);
+            box.innerHTML = renderUpdateBoxHtml(currentCallbacks?.updateInfo || null, pluginVer, fallbackRel, draft?.ignoredUpdateVersion || ver, currentUpdateApplyState);
             bindUpdateBoxButtons(modalEl);
           }
         });
@@ -2681,7 +2870,7 @@
             }
           }
           if (box) {
-            box.innerHTML = renderUpdateBoxHtml(currentCallbacks?.updateInfo || null, pluginVer, fallbackRel, '');
+            box.innerHTML = renderUpdateBoxHtml(currentCallbacks?.updateInfo || null, pluginVer, fallbackRel, '', currentUpdateApplyState);
             bindUpdateBoxButtons(modalEl);
           }
         });
@@ -3389,11 +3578,11 @@
                   <input type="checkbox" id="aw-sm-auto-update" ${s.autoCheckUpdates !== false ? 'checked' : ''} />
                 </div>
                 <div class="aw-form-row">
-                  <div class="aw-form-label"><strong>检查 GitHub Releases 最新版本</strong><span>支持下载打包好的安装包直接覆盖升级，保留全部个人配置</span></div>
+                  <div class="aw-form-label"><strong>检查 GitHub Releases 最新版本</strong><span>支持在插件内一键检查并原地升级，自动校验 SHA-256 并保留全部个人数据</span></div>
                   <button type="button" id="aw-sm-check-update" class="aw-ghost-btn">${currentCallbacks?.onCheckUpdate ? '立即检查更新' : '打开 Releases'}</button>
                 </div>
                 <div class="aw-update-box" id="aw-sm-update-box">
-                  ${renderUpdateBoxHtml(currentCallbacks?.updateInfo || null, pluginVer, fallbackRel, s.ignoredUpdateVersion || '')}
+                  ${renderUpdateBoxHtml(currentCallbacks?.updateInfo || null, pluginVer, fallbackRel, s.ignoredUpdateVersion || '', currentUpdateApplyState)}
                 </div>
               `;
             })()}
@@ -3828,13 +4017,16 @@
         try {
           const res = await currentCallbacks.onCheckUpdate(true);
           if (currentCallbacks) currentCallbacks.updateInfo = res;
+          if (res?.applyState && !currentUpdateApplyState?.applying) {
+            currentUpdateApplyState = res.applyState;
+          }
           if (box) {
-            box.innerHTML = renderUpdateBoxHtml(res, pluginVer, fallbackRel, draft?.ignoredUpdateVersion || '');
+            box.innerHTML = renderUpdateBoxHtml(res, pluginVer, fallbackRel, draft?.ignoredUpdateVersion || '', currentUpdateApplyState);
             bindUpdateBoxButtons(modal);
           }
         } catch (err) {
           if (box) {
-            box.innerHTML = renderUpdateBoxHtml({ ok: false, error: String(err?.message || err) }, pluginVer, fallbackRel, draft?.ignoredUpdateVersion || '');
+            box.innerHTML = renderUpdateBoxHtml({ ok: false, error: String(err?.message || err) }, pluginVer, fallbackRel, draft?.ignoredUpdateVersion || '', currentUpdateApplyState);
           }
         } finally {
           btn.disabled = false;
@@ -3933,12 +4125,16 @@
       initialTab = 'modes',
       initialFocusChannel = 'middle',
       focusUpdateSection = false,
+      autoApplyUpdate = false,
       resolveHostTheme = null,
       onSave,
       onRestoreEvicted,
       onGenerateLauncher,
       onCheckUpdate,
       onIgnoreUpdate,
+      onApplyUpdate,
+      onGetUpdateApplyStatus,
+      onReloadFrontend,
       onGetFfmpegStatus,
       onDownloadFfmpeg,
       onCancelFfmpegDownload,
@@ -3957,8 +4153,9 @@
       docAdvExpanded = false;
       storageAdvExpanded = false;
       ffmpegFoldExpanded = false;
-      updateFoldExpanded = Boolean(focusUpdateSection);
+      updateFoldExpanded = Boolean(focusUpdateSection || autoApplyUpdate);
       evictedFoldExpanded = false;
+      currentUpdateApplyState = updateInfo?.applyState || null;
       savedAnnotSummary = null;
       isRecordingHotkey = false;
       isRecordingMediaHotkey = false;
@@ -4025,6 +4222,9 @@
         onGenerateLauncher,
         onCheckUpdate,
         onIgnoreUpdate,
+        onApplyUpdate,
+        onGetUpdateApplyStatus,
+        onReloadFrontend,
         onGetFfmpegStatus,
         onDownloadFfmpeg,
         onCancelFfmpegDownload,
@@ -4073,9 +4273,12 @@
       backdropEl.appendChild(modal);
       mountRoot.appendChild(backdropEl);
       render();
-      if (focusUpdateSection) {
+      if (focusUpdateSection || autoApplyUpdate) {
         requestAnimationFrame(() => {
           modal.querySelector('#aw-sm-update-box')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+          if (autoApplyUpdate && typeof onApplyUpdate === 'function') {
+            void triggerOneClickUpdate(modal);
+          }
         });
       }
       doc.addEventListener('keydown', onKeyDown, true);
@@ -4090,6 +4293,13 @@
         currentCallbacks.ffmpegStatus = nextSt;
         const modal = backdropEl.querySelector('.aw-settings-modal');
         if (modal) refreshFfmpegCardDom(modal);
+      },
+      updateApplyProgress(nextApplyState, nextUpdateInfo = null) {
+        if (!backdropEl || !currentCallbacks) return;
+        if (nextUpdateInfo) currentCallbacks.updateInfo = nextUpdateInfo;
+        if (nextApplyState) currentUpdateApplyState = nextApplyState;
+        const modal = backdropEl.querySelector('.aw-settings-modal');
+        if (modal) refreshUpdateBoxDom(modal);
       },
     };
   }

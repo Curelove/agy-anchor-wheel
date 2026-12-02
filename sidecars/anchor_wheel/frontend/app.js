@@ -1965,6 +1965,21 @@
         return res;
       },
       onIgnoreUpdate: (ver) => ignoreUpdateVersionUi(ver),
+      onApplyUpdate: async (payload = {}) => {
+        const res = await apiPost('/api/update/apply', {
+          confirm: payload.confirm !== false,
+          force: Boolean(payload.force),
+        });
+        if (res?.updateInfo) {
+          state.updateInfo = res.updateInfo;
+          syncUpdateBadge();
+        }
+        return res;
+      },
+      onGetUpdateApplyStatus: () => apiGet('/api/update/status'),
+      onReloadFrontend: () => {
+        window.location.reload();
+      },
       onOpenFileFinder: () => {
         settingsModal.close();
         fileFinderModal?.open?.();

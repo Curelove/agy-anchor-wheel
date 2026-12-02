@@ -206,6 +206,24 @@ export function createRouterHandlers({
     effectiveUpdateService.checkForUpdates({ force: parseBoolFlag(data?.force, false) })
   );
 
+  routes.set('GET /api/update/status', () => effectiveUpdateService.getApplyStatus());
+
+  routes.set('POST /api/update/apply', async (data) => {
+    const res = await effectiveUpdateService.applyUpdate({
+      confirm: parseBoolFlag(data?.confirm, true),
+      force: parseBoolFlag(data?.force, false),
+    });
+    if (typeof pushNativeSync === 'function') {
+      try {
+        pushNativeSync({
+          updateInfo: res?.updateInfo || effectiveUpdateService.getCachedResult(),
+          updateApplyState: res?.applyState || effectiveUpdateService.getApplyStatus(),
+        });
+      } catch {}
+    }
+    return res;
+  });
+
   routes.set('POST /api/update/ignore', (data) => {
     const version = String(data?.version || '').trim();
     const next = stateStore.updateSettings({ ignoredUpdateVersion: version });

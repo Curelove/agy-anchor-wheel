@@ -324,6 +324,19 @@ export async function startServer(options = {}) {
     dataDir,
     pluginRoot: PLUGIN_ROOT,
     getIgnoredVersion: () => stateStore.getSettings().ignoredUpdateVersion,
+    onApplyProgress: (applyState) => {
+      pushNativeSync({ updateApplyState: applyState });
+    },
+    onApplied: (res) => {
+      // Advance fingerprint so the 3s CDP tick does not abruptly close the user's open settings modal mid-read
+      if (cdpBridge && typeof cdpBridge.computeSourceFingerprint === 'function') {
+        try { cdpBridge.lastSourceFingerprint = cdpBridge.computeSourceFingerprint(); } catch {}
+      }
+      pushNativeSync({
+        updateInfo: res?.updateInfo || updateService.getCachedResult(),
+        updateApplyState: res?.applyState || updateService.getApplyStatus(),
+      });
+    },
   });
   const settings = stateStore.getSettings();
   const backlinkIndex = new BacklinkIndex({

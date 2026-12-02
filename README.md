@@ -207,7 +207,7 @@ node scripts/remove-plugin.mjs --keep-data  # 仅卸载代码，保留个人设�
 ## 🧩 宿主适配与双模式对比
 
 - **当前已验证基线**：`Antigravity 2.34.0`（`2.34.x` 已实测），本机需 `Node.js >= 22`（推荐 `>= 22.5` 以启用内置只读 SQLite 查看器）。
-- **内置更新提醒**：启动与后台定时静默检查 [GitHub Releases](https://github.com/Curelove/agy-anchor-wheel/releases)（自动适配系统代理，支持一键忽略当前版本），在「设置 → 收纳与高级 → 版本更新与 Antigravity 适配」中可随时核查本机适配状态。
+- **内置一键检查与原地升级**：启动与后台定时静默检查 [GitHub Releases](https://github.com/Curelove/agy-anchor-wheel/releases)（自动适配系统代理，支持一键忽略当前版本）；发现新版后可直接在推送浮卡或「设置 → 收纳与高级 → 版本更新与 Antigravity 适配」点击「**一键更新**」，自动下载、校验 SHA-256、备份旧版并保留个人数据原地完成升级。
 
 | 对比项 | Mode 1 · 原生侧栏伴生增强 | Mode 2 · 独立 Sidecar 工作台 |
 | :--- | :--- | :--- |

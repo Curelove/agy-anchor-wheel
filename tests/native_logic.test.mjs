@@ -27,12 +27,17 @@ function findBrowserExe() {
   return null;
 }
 
-async function waitForPortFile(userDataDir, timeoutMs = 10000) {
+async function waitForPortFile(userDataDir, timeoutMs = 15000) {
   const portFile = path.join(userDataDir, 'DevToolsActivePort');
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (fs.existsSync(portFile)) {
-      const lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+      let lines = [];
+      try {
+        lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+      } catch {
+        lines = [];
+      }
       const port = Number(lines[0]);
       if (lines.length >= 2 && Number.isInteger(port) && port > 0 && port <= 65535) {
         try {
