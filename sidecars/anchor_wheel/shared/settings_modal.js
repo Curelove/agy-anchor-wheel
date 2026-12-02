@@ -1515,6 +1515,7 @@
       if (g('#aw-sm-rich-paper')) draft.richDocPaperMode = Boolean(g('#aw-sm-rich-paper').checked);
       if (g('#aw-sm-media-en')) draft.mediaPreviewEnabled = Boolean(g('#aw-sm-media-en').checked);
       if (g('#aw-sm-media-strategy')) draft.mediaPreviewStrategy = g('#aw-sm-media-strategy').value;
+      if (g('#aw-sm-media-quality')) draft.mediaPreviewQuality = g('#aw-sm-media-quality').value;
       if (g('#aw-sm-sel-menu')) draft.rightPaneSelectionMenuEnabled = Boolean(g('#aw-sm-sel-menu').checked);
 
       const ruleRows = modalEl.querySelectorAll('[data-aw-rule-idx]');
@@ -3247,6 +3248,17 @@
                   <option value="auto_yield" ${(s.mediaPreviewStrategy || 'auto_yield') === 'auto_yield' ? 'selected' : ''}>官方优先（推荐：无法解码、需转码或大音频时接管）</option>
                   <option value="always_plugin" ${s.mediaPreviewStrategy === 'always_plugin' ? 'selected' : ''}>始终默认进入插件预览</option>
                   <option value="manual_only" ${s.mediaPreviewStrategy === 'manual_only' ? 'selected' : ''}>仅手动点击顶栏按钮开启</option>
+                </select>
+              </div>
+              <div class="aw-form-row" id="aw-sm-row-media-quality">
+                <div class="aw-form-label">
+                  <strong>音视频默认预览画质与流控</strong>
+                  <span>可在右侧栏播放器内随时按文件临时切换；「极速」更省内存与带宽，「原画」积极预缓冲并保留 4K 转码</span>
+                </div>
+                <select id="aw-sm-media-quality" class="aw-select aw-reactive-ctrl">
+                  <option value="fast" ${s.mediaPreviewQuality === 'fast' ? 'selected' : ''}>极速流畅（2MB 轻量分片 · 4K 自动 720p 速览）</option>
+                  <option value="balanced" ${(s.mediaPreviewQuality || 'balanced') === 'balanced' ? 'selected' : ''}>均衡标准（推荐 · 4MB 分片 · 兼容原画直出）</option>
+                  <option value="high" ${s.mediaPreviewQuality === 'high' ? 'selected' : ''}>原画高保真（8MB 积极预缓冲 · 最高 4K / 320k）</option>
                 </select>
               </div>
               <div class="aw-form-row" id="aw-sm-row-fs-side">

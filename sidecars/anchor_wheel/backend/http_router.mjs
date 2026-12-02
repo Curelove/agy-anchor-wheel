@@ -460,8 +460,31 @@ export function createRouterHandlers({
     });
   });
 
-  routes.set('POST /api/doc/render', (data) => {
-    return renderDocument(data?.path || '', { snippetOnly: Boolean(data?.snippetOnly) });
+  routes.set('POST /api/doc/render', async (data) => {
+    const targetPath = data?.path || '';
+    const wsRoots = Array.isArray(data?.workspaceRoots) ? data.workspaceRoots : [];
+    if (/\.(?:md|mdx|markdown)$/i.test(targetPath)) {
+      if (wsRoots.length) backlinkIndex.updateConfig({ workspaceRoots: wsRoots });
+      await backlinkIndex.ensureFreshAsync({ maxWaitMs: 120 });
+    }
+    return renderDocument(targetPath, {
+      snippetOnly: Boolean(data?.snippetOnly),
+      backlinkIndex,
+      workspaceRoots: wsRoots,
+    });
+  });
+
+  routes.set('POST /api/md/resolve-ref', (data) => {
+    const wsRoots = Array.isArray(data?.workspaceRoots) ? data.workspaceRoots : [];
+    if (wsRoots.length) backlinkIndex.updateConfig({ workspaceRoots: wsRoots });
+    // Non-blocking refresh: live disk stat runs immediately in <3ms without stalling click response on brain scan
+    backlinkIndex.scheduleBackgroundRescan({ force: false });
+    const ref = backlinkIndex.resolveReference(data?.sourcePath || '', data?.rawTarget || '', {
+      kind: data?.kind || 'inline_path',
+      label: data?.label || '',
+      workspaceRoots: wsRoots,
+    });
+    return { ok: true, ref };
   });
 
   routes.set('POST /api/doc/render-hires', async (data) => {
@@ -472,12 +495,14 @@ export function createRouterHandlers({
   });
 
   routes.set('POST /api/media/probe', async (data) => {
-    return effectiveVideoService.inspectMediaCompatibility(data?.path || '');
+    const quality = data?.quality || stateStore.getSettings().mediaPreviewQuality || 'balanced';
+    return effectiveVideoService.inspectMediaCompatibility(data?.path || '', { quality });
   });
 
   routes.set('POST /api/media/prepare', async (data) => {
     const targetPath = data?.path || '';
     const isAud = isAudioFilePath(targetPath);
+    const quality = data?.quality || stateStore.getSettings().mediaPreviewQuality || 'balanced';
     const cachedPoster =
       !isAud && effectivePreviewService?.getCachedVideoPosterDataUrl
         ? effectivePreviewService.getCachedVideoPosterDataUrl(targetPath)
@@ -485,6 +510,7 @@ export function createRouterHandlers({
     const res = await effectiveVideoService.prepareMedia(targetPath, {
       mediaBaseUrl: '',
       posterDataUrl: String(cachedPoster || ''),
+      quality,
     });
     if (!isAud && res?.ok && !res.posterDataUrl && effectivePreviewService) {
       const hasAlpha = Boolean(res.hasAlpha || res.videoMeta?.hasAlpha);
@@ -513,14 +539,18 @@ export function createRouterHandlers({
   });
 
   routes.set('POST /api/media/waveform', async (data) => {
+    const quality = data?.quality || stateStore.getSettings().mediaPreviewQuality || 'balanced';
     return effectiveVideoService.getWaveform(data?.path || '', {
-      buckets: Number(data?.buckets) || 960,
+      buckets: Number(data?.buckets) || 0,
+      quality,
     });
   });
 
   routes.set('POST /api/media/sprite', async (data) => {
+    const quality = data?.quality || stateStore.getSettings().mediaPreviewQuality || 'balanced';
     return effectiveVideoService.getVideoSprite(data?.path || '', {
       mediaBaseUrl: '',
+      quality,
     });
   });
 
@@ -535,8 +565,10 @@ export function createRouterHandlers({
   });
 
   routes.set('POST /api/media/blob', async (data) => {
+    const quality = data?.quality || stateStore.getSettings().mediaPreviewQuality || 'balanced';
     return effectiveVideoService.readMediaBlob(data?.path || '', {
       mode: data?.mode || '',
+      quality,
     });
   });
 

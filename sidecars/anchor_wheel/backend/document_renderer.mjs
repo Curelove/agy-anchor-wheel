@@ -25,6 +25,14 @@ import {
   parseSqliteDb,
   parseSubtitleTimeline,
 } from './extra_formats_renderer.mjs';
+import {
+  SAFE_EXTERNAL_DATA_EXTS,
+  buildBasenameMultiIndex,
+  extractMarkdownOutline,
+  extractRawMarkdownRefs,
+  resolveMarkdownRef,
+  summarizeResolvedRefs,
+} from './md_ref_resolver.mjs';
 import { parseOoxmlTheme, renderVisualPptx } from './pptx_visual_renderer.mjs';
 import { escapeHtml, resolveSafeReadPath } from './security.mjs';
 import {
@@ -122,6 +130,11 @@ export const RICH_DOC_TYPES = Object.freeze({
   '.sesx': Object.freeze({ format: 'adobe_sesx', label: 'Audition 多轨工程', badge: 'SESX', autoRender: true, preferWhenRawCode: true, boundedRead: true, supportsPaperMode: false }),
   '.indd': Object.freeze({ format: 'adobe_indd', label: 'InDesign 排版文档', badge: 'INDD', autoRender: true, boundedRead: true, supportsPaperMode: false }),
 
+  // Optional Markdown Plugin Preview (strictly keeps Antigravity official preview by default; manual 1-click toggle)
+  '.md': Object.freeze({ format: 'markdown', label: 'Markdown 插件预览', badge: 'MD', autoRender: false, optionalMarkdown: true, supportsPaperMode: true, pillLabel: 'MD 插件预览' }),
+  '.mdx': Object.freeze({ format: 'markdown', label: 'MDX 插件预览', badge: 'MDX', autoRender: false, optionalMarkdown: true, supportsPaperMode: true, pillLabel: 'MD 插件预览' }),
+  '.markdown': Object.freeze({ format: 'markdown', label: 'Markdown 插件预览', badge: 'MD', autoRender: false, optionalMarkdown: true, supportsPaperMode: true, pillLabel: 'MD 插件预览' }),
+
   // Optional Table / Timeline / LUT Toggle Formats (keep native text/code view by default; offer 1-click structured view)
   '.cube': Object.freeze({ format: 'adobe_cube', label: '3D LUT 调色预设', badge: 'CUBE', autoRender: false, optionalTable: true, boundedRead: true, supportsPaperMode: false }),
   '.csv': Object.freeze({ format: 'csv', label: 'CSV 数据表', badge: 'CSV', autoRender: false, optionalTable: true, supportsPaperMode: false }),
@@ -151,7 +164,7 @@ export function getSupportedDocumentMeta(filePath) {
 export function isBinaryOfficeFormat(filePath) {
   const meta = getSupportedDocumentMeta(filePath);
   if (!meta) return false;
-  return !['csv', 'tsv', 'jsonl', 'subtitle', 'rtf', 'ipynb', 'eml', 'adobe_prtextstyle', 'adobe_sesx', 'adobe_cube'].includes(meta.format) &&
+  return !['markdown', 'csv', 'tsv', 'jsonl', 'subtitle', 'rtf', 'ipynb', 'eml', 'adobe_prtextstyle', 'adobe_sesx', 'adobe_cube'].includes(meta.format) &&
     !['.obj', '.aepx'].includes(path.extname(String(filePath)).toLowerCase());
 }
 
@@ -484,8 +497,9 @@ function parseWordPPr(pPrNode, wordTheme = null) {
   const numPr = findChild(pPrNode, 'numPr');
   if (numPr) {
     const numId = getAttr(findChild(numPr, 'numId'), 'val');
-    const ilvl = Number(getAttr(findChild(numPr, 'ilvl'), 'val') || 0);
-    if (numId && numId !== '0') p.numPr = { numId, ilvl: Number.isFinite(ilvl) ? ilvl : 0 };
+    const rawIlvl = Number(getAttr(findChild(numPr, 'ilvl'), 'val') || 0);
+    const safeIlvl = Number.isFinite(rawIlvl) ? Math.max(0, Math.min(8, Math.trunc(rawIlvl))) : 0;
+    if (numId && numId !== '0') p.numPr = { numId, ilvl: safeIlvl };
   }
   const shd = findChild(pPrNode, 'shd');
   if (shd) {
@@ -649,7 +663,8 @@ function parseDocxNumbering(zip) {
 
   const counters = new Map(); // numId -> Array<number>
 
-  function nextMarker(numId, ilvl = 0) {
+  function nextMarker(numId, rawIlvl = 0) {
+    const ilvl = Number.isFinite(Number(rawIlvl)) ? Math.max(0, Math.min(8, Math.trunc(Number(rawIlvl)))) : 0;
     const numDef = numMap.get(String(numId));
     if (!numDef) return null;
     const levels = abstractMap.get(numDef.absId);
@@ -1270,7 +1285,8 @@ function parseDocx(buf, filePath, stat, { snippetOnly = false } = {}) {
 
       for (const tc of findChildren(tr, 'tc')) {
         const tcPr = findChild(tc, 'tcPr');
-        const gridSpan = Math.max(1, Number(getAttr(findChild(tcPr, 'gridSpan'), 'val') || 1));
+        const rawSpan = Number(getAttr(findChild(tcPr, 'gridSpan'), 'val') || 1);
+        const gridSpan = Number.isFinite(rawSpan) ? Math.max(1, Math.min(64, Math.trunc(rawSpan))) : 1;
         const vMergeNode = findChild(tcPr, 'vMerge');
         const vMergeVal = vMergeNode ? getAttr(vMergeNode, 'val') : null;
         const shdFill = normalizeHexColor(getAttr(findChild(tcPr, 'shd'), 'fill'));
@@ -1708,14 +1724,22 @@ function parseXlsx(buf, filePath, stat, { snippetOnly = false } = {}) {
     } else {
       const colHeaders = Array.from({ length: colCount }, (_, c) => `<th>${indexToColLetters(c)}</th>`).join('');
       const bodyRowsHtml = [];
+      const MAX_CELL_CHARS = 4096;
+      const MAX_SHEET_HTML_CHARS = 3 * 1024 * 1024;
+      let sheetHtmlChars = 0;
       for (let r = 0; r < rowCount; r++) {
+        if (sheetHtmlChars >= MAX_SHEET_HTML_CHARS) {
+          truncated = true;
+          break;
+        }
         const rowCells = rowMap.get(r);
         const tds = [`<td class="aw-sheet-rn">${r + 1}</td>`];
         const rowVals = [];
         for (let c = 0; c < colCount; c++) {
           const key = `${r},${c}`;
           if (mergeCovered.has(key)) continue;
-          const v = rowCells?.get(c) ?? '';
+          const rawVal = String(rowCells?.get(c) ?? '');
+          const v = rawVal.length > MAX_CELL_CHARS ? `${rawVal.slice(0, MAX_CELL_CHARS)}…` : rawVal;
           if (v !== '') rowVals.push(v);
           const span = mergeMaster.get(key);
           const attrs = [];
@@ -1729,7 +1753,9 @@ function parseXlsx(buf, filePath, stat, { snippetOnly = false } = {}) {
           if (sIdx === 0 && snippetLines.length < 12) snippetLines.push(rowVals.slice(0, 6).join(' | '));
           plainChunks.push(rowVals.join('\t'));
         }
-        bodyRowsHtml.push(`<tr data-aw-row="${r + 1}">${tds.join('')}</tr>`);
+        const rowHtml = `<tr data-aw-row="${r + 1}">${tds.join('')}</tr>`;
+        sheetHtmlChars += rowHtml.length;
+        bodyRowsHtml.push(rowHtml);
       }
       html = `<div class="aw-sheet-wrap"><table class="aw-sheet-table"><thead><tr><th class="aw-sheet-corner">#</th>${colHeaders}</tr></thead><tbody>${bodyRowsHtml.join('')}</tbody></table></div>`;
     }
@@ -2780,6 +2806,18 @@ function estimateDocPayloadBytes(val) {
   if (typeof val.bodyHtml === 'string') bytes += val.bodyHtml.length * 2;
   if (typeof val.plainText === 'string') bytes += val.plainText.length * 2;
   if (typeof val.pdfBase64 === 'string') bytes += val.pdfBase64.length * 2;
+  if (Array.isArray(val.sections)) {
+    for (let i = 0; i < val.sections.length; i++) {
+      const sec = val.sections[i];
+      if (!sec) continue;
+      // Avoid double counting section 0 when bodyHtml aliases sections[0].html
+      if (typeof sec.html === 'string' && !(i === 0 && sec.html === val.bodyHtml)) {
+        bytes += sec.html.length * 2;
+      }
+      bytes += 128;
+    }
+  }
+  if (Array.isArray(val.outline)) bytes += val.outline.length * 96;
   return bytes;
 }
 
@@ -2824,7 +2862,197 @@ export function getDocumentCacheStats() {
   return { items: docRenderCache.size, approxBytes: docRenderCacheBytes };
 }
 
-export function renderDocument(rawPath, { snippetOnly = false } = {}) {
+const MAX_MD_RENDER_BYTES = 4 * 1024 * 1024;
+
+function readDocFileBoundedSync(filePath, maxBytes) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile()) {
+      return { ok: false, error: '目标不是常规文件，无法渲染。' };
+    }
+    if (fst.size > maxBytes) {
+      return { ok: false, tooLarge: true, actualSize: fst.size };
+    }
+    const allocLen = Math.min(maxBytes + 1, Math.max(1, fst.size + 1));
+    const raw = Buffer.allocUnsafe(allocLen);
+    let offset = 0;
+    while (offset <= maxBytes) {
+      const n = fs.readSync(fd, raw, offset, raw.length - offset, null);
+      if (n <= 0) break;
+      offset += n;
+      if (offset > maxBytes) {
+        return { ok: false, tooLarge: true, actualSize: offset };
+      }
+      if (offset === raw.length) {
+        const probe = Buffer.allocUnsafe(1);
+        if (fs.readSync(fd, probe, 0, 1, null) > 0) {
+          return { ok: false, tooLarge: true, actualSize: offset + 1 };
+        }
+        break;
+      }
+    }
+    return { ok: true, buf: raw.subarray(0, offset), actualSize: offset };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function extractMdHeadingTitle(text, filePath) {
+  const lines = String(text || '').split(/\r?\n/, 25);
+  for (const line of lines) {
+    const m = /^\s*#\s+(.+?)\s*$/.exec(line);
+    if (m && m[1]) return m[1].replace(/[*_`]/g, '').trim().slice(0, 96);
+  }
+  return path.basename(filePath || 'Untitled.md');
+}
+
+export function renderMarkdownDocument(rawPath, { backlinkIndex = null, workspaceRoots = [], snippetOnly = false } = {}) {
+  const safe = resolveSafeReadPath(rawPath);
+  if (!safe.ok) return { ok: false, error: safe.error };
+  const { filePath, stat } = safe;
+  const meta = getSupportedDocumentMeta(filePath) || {
+    format: 'markdown',
+    label: 'Markdown 插件预览',
+    badge: 'MD',
+    autoRender: false,
+    optionalMarkdown: true,
+    supportsPaperMode: true,
+  };
+  if (stat.size > MAX_MD_RENDER_BYTES) {
+    return {
+      ok: false,
+      tooLarge: true,
+      format: 'markdown',
+      formatLabel: meta.label,
+      path: filePath,
+      error: `Markdown 文件体积 ${formatBytesShort(stat.size)} 超过插件预览上限（${formatBytesShort(MAX_MD_RENDER_BYTES)}），请保持官方预览或使用系统软件查看。`,
+    };
+  }
+  const bounded = readDocFileBoundedSync(filePath, MAX_MD_RENDER_BYTES);
+  if (!bounded.ok) {
+    if (bounded.tooLarge) {
+      return {
+        ok: false,
+        tooLarge: true,
+        format: 'markdown',
+        formatLabel: meta.label,
+        path: filePath,
+        error: `Markdown 文件体积 ${formatBytesShort(bounded.actualSize || stat.size)} 超过插件预览上限（${formatBytesShort(MAX_MD_RENDER_BYTES)}），请保持官方预览或使用系统软件查看。`,
+      };
+    }
+    return { ok: false, format: 'markdown', path: filePath, error: bounded.error || '读取 Markdown 失败' };
+  }
+  const buf = bounded.buf;
+  const decoded = decodeBuffer(buf);
+  if (decoded.isBinary) {
+    return { ok: false, format: 'markdown', path: filePath, error: '该文件包含二进制内容，无法按 Markdown 渲染。' };
+  }
+  const text = String(decoded.text || '');
+  const title = extractMdHeadingTitle(text, filePath);
+  const allLines = text.split(/\r?\n/);
+  if (snippetOnly) {
+    return {
+      ok: true,
+      format: 'markdown',
+      formatLabel: meta.label,
+      badge: meta.badge,
+      path: filePath,
+      title,
+      snippetLines: allLines.slice(0, 14),
+      meta: { statsLabel: `${allLines.length} 行 · ${formatBytesShort(stat.size)}` },
+      mtimeMs: stat.mtimeMs,
+    };
+  }
+
+  const sourceDir = path.dirname(filePath);
+  const searchRoots =
+    typeof backlinkIndex?.getSearchRoots === 'function'
+      ? backlinkIndex.getSearchRoots(workspaceRoots)
+      : Array.isArray(workspaceRoots)
+      ? workspaceRoots
+      : [];
+  const allFilesMap = backlinkIndex?.allFiles || null;
+  const basenameMultiMap = allFilesMap ? buildBasenameMultiIndex(allFilesMap) : null;
+
+  const rawRefs = extractRawMarkdownRefs(text, {
+    sourceDir,
+    allowExistingDir: true,
+    allowWildcard: true,
+  });
+
+  const resolveCache = new Map();
+  const refs = [];
+  const refMap = Object.create(null);
+  for (const ref of rawRefs) {
+    const cacheKey = `${ref.kind}|${ref.rawTarget}`;
+    let res = resolveCache.get(cacheKey);
+    if (!res) {
+      res = resolveMarkdownRef({
+        rawTarget: ref.rawTarget,
+        kind: ref.kind,
+        label: ref.label,
+        line: ref.line,
+        snippet: ref.snippet,
+        sourcePath: filePath,
+        sourceDir,
+        searchRoots,
+        allFilesMap,
+        basenameMultiMap,
+      });
+      resolveCache.set(cacheKey, res);
+    }
+    const item = {
+      ...res,
+      kind: ref.kind,
+      label: ref.label || res.label,
+      line: ref.line,
+      lineStart: res.explicitLineStart || ref.line,
+      snippet: ref.snippet,
+    };
+    refs.push(item);
+    const mapKey = String(ref.rawTarget || '').trim();
+    const existing = mapKey && Object.hasOwn(refMap, mapKey) ? refMap[mapKey] : null;
+    if (mapKey && (!existing || (item.openable && !existing.openable))) {
+      refMap[mapKey] = item;
+    }
+  }
+
+  const outline = extractMarkdownOutline(text);
+  const refSummary = summarizeResolvedRefs(refs);
+
+  return {
+    ok: true,
+    format: 'markdown',
+    formatLabel: meta.label,
+    badge: meta.badge,
+    path: filePath,
+    title,
+    text,
+    encoding: decoded.encoding || 'utf-8',
+    fileSize: stat.size,
+    mtimeMs: stat.mtimeMs,
+    lineCount: allLines.length,
+    outline,
+    refs,
+    refMap,
+    refSummary,
+    supportsPaperMode: true,
+    optionalMarkdown: true,
+    autoRender: false,
+    meta: {
+      title,
+      statsLabel: `${allLines.length} 行 · ${refSummary.openableFiles + refSummary.openableDirs} 处可打开引用`,
+    },
+  };
+}
+
+export function renderDocument(rawPath, { snippetOnly = false, backlinkIndex = null, workspaceRoots = [] } = {}) {
   const safe = resolveSafeReadPath(rawPath);
   if (!safe.ok) return { ok: false, error: safe.error };
 
@@ -2832,6 +3060,10 @@ export function renderDocument(rawPath, { snippetOnly = false } = {}) {
   const meta = getSupportedDocumentMeta(filePath);
   if (!meta) {
     return { ok: false, unsupported: true, error: `暂不支持该文件格式：${path.extname(filePath) || '未知'}` };
+  }
+  // Markdown Plugin Preview always resolves referenced local files live against disk state (no stale ref cache)
+  if (meta.format === 'markdown') {
+    return renderMarkdownDocument(filePath, { backlinkIndex, workspaceRoots, snippetOnly });
   }
   if (!meta.boundedRead && stat.size > MAX_DOC_FILE_BYTES) {
     return {
@@ -2898,12 +3130,18 @@ export function renderDocument(rawPath, { snippetOnly = false } = {}) {
     }
   }
 
-  let buf;
-  try {
-    buf = fs.readFileSync(filePath);
-  } catch (err) {
-    return { ok: false, error: String(err?.message || err) };
+  const boundedDoc = readDocFileBoundedSync(filePath, MAX_DOC_FILE_BYTES);
+  if (!boundedDoc.ok) {
+    if (boundedDoc.tooLarge) {
+      return {
+        ok: false,
+        tooLarge: true,
+        error: `文件体积 ${formatBytesShort(boundedDoc.actualSize || stat.size)} 超过侧边栏直览上限（${formatBytesShort(MAX_DOC_FILE_BYTES)}），建议点击「系统打开」查看。`,
+      };
+    }
+    return { ok: false, error: boundedDoc.error || '读取文档失败' };
   }
+  const buf = boundedDoc.buf;
 
   try {
     let result;
@@ -3018,13 +3256,14 @@ const SAFE_EXTERNAL_OPEN_EXTS = new Set([
   '.docx', '.docm', '.dotx', '.doc', '.xlsx', '.xlsm', '.xltx', '.xls', '.pptx', '.ppsx', '.potx', '.ppt',
   '.odt', '.ods', '.odp', '.rtf', '.epub', '.eml', '.pdf', '.csv', '.tsv', '.jsonl', '.ndjson', '.ipynb',
   '.sqlite', '.sqlite3', '.db', '.srt', '.ass', '.ssa', '.vtt', '.lrc',
-  '.txt', '.md', '.mdx', '.zip', '.tar', '.tgz', '.gz', '.xz', '.bz2', '.zst', '.7z', '.rar',
+  '.txt', '.md', '.mdx', '.markdown', '.zip', '.tar', '.tgz', '.gz', '.xz', '.bz2', '.zst', '.7z', '.rar',
   '.glb', '.stl', '.obj', '.ttf', '.otf', '.woff', '.woff2',
   '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.ico', '.avif',
   '.mp4', '.m4v', '.mov', '.qt', '.mkv', '.webm', '.avi', '.flv', '.f4v', '.wmv', '.asf',
   '.ts', '.mts', '.m2ts', '.mpg', '.mpeg', '.m2v', '.ogv', '.3gp', '.3g2', '.rmvb', '.rm', '.vob', '.mxf', '.divx',
   '.mp3', '.wav', '.ogg', '.flac', '.m4a', '.aac', '.opus', '.wma', '.aiff', '.aif',
   '.psd', '.psb', '.aep', '.aepx', '.prproj', '.ai', '.mogrt', '.prtextstyle', '.sesx', '.indd', '.cube',
+  ...SAFE_EXTERNAL_DATA_EXTS,
 ]);
 
 /**

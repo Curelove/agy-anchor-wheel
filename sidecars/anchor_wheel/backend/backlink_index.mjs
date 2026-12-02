@@ -2,7 +2,82 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { decodeBuffer } from './encoding.mjs';
-import { canonicalKey, isSensitiveFilePath, normalizeFilePath, splitPathAndLineRange } from './security.mjs';
+import {
+  buildBasenameMultiIndex,
+  extractRawMarkdownRefs,
+  resolveMarkdownRef,
+} from './md_ref_resolver.mjs';
+import {
+  canonicalKey,
+  isBlockedUncPath,
+  isSensitiveFilePath,
+  normalizeFilePath,
+  resolveSafeDirPath,
+  resolveSafeReadPath,
+} from './security.mjs';
+
+function readFileBoundedSync(filePath, maxBytes) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const cap = maxBytes + 1;
+    const buf = Buffer.allocUnsafe(Math.min(cap, Math.max(1, st.size + 1)));
+    let offset = 0;
+    while (offset < cap) {
+      const n = fs.readSync(fd, buf, offset, buf.length - offset, null);
+      if (n <= 0) break;
+      offset += n;
+      if (offset > maxBytes) return null;
+      if (offset === buf.length && offset < cap) {
+        // File grew between fstat and read — verify no extra bytes beyond maxBytes
+        const probe = Buffer.allocUnsafe(1);
+        const extra = fs.readSync(fd, probe, 0, 1, null);
+        if (extra > 0) return null;
+        break;
+      }
+    }
+    return buf.subarray(0, offset);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+async function readFileBoundedAsync(filePath, maxBytes) {
+  let fh = null;
+  try {
+    fh = await fsp.open(filePath, 'r');
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const cap = maxBytes + 1;
+    const buf = Buffer.allocUnsafe(Math.min(cap, Math.max(1, st.size + 1)));
+    let offset = 0;
+    while (offset < cap) {
+      const { bytesRead } = await fh.read(buf, offset, buf.length - offset, null);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      if (offset > maxBytes) return null;
+      if (offset === buf.length && offset < cap) {
+        const probe = Buffer.allocUnsafe(1);
+        const { bytesRead: extra } = await fh.read(probe, 0, 1, null);
+        if (extra > 0) return null;
+        break;
+      }
+    }
+    return buf.subarray(0, offset);
+  } catch {
+    return null;
+  } finally {
+    if (fh !== null) {
+      try { await fh.close(); } catch {}
+    }
+  }
+}
 
 const SKIP_DIRS = new Set([
   'node_modules',
@@ -27,24 +102,16 @@ const SKIP_DIRS = new Set([
 const MAX_MD_BYTES = 2 * 1024 * 1024;
 const MAX_SCAN_FILES = 12000;
 const AUTO_RESCAN_COOLDOWN_MS = 60000;
-const KNOWN_FILE_EXT_RE =
-  /\.(?:md|mdx|txt|log|rst|json|jsonc|yaml|yml|toml|ini|js|mjs|cjs|jsx|ts|mts|cts|tsx|py|rb|go|rs|java|kt|c|h|cpp|hpp|cs|php|lua|sh|bash|ps1|bat|cmd|sql|css|scss|less|html|htm|xml|svg|png|jpg|jpeg|webp|gif|avif|bmp|ico|mp4|webm|mov|mkv|avi|mp3|wav|ogg|flac|m4a|aac|srt|ass|ssa|vtt|lrc|pdf|csv|tsv|jsonl|ndjson|ipynb|sqlite|sqlite3|db|docx|docm|dotx|doc|xlsx|xlsm|xltx|xls|pptx|ppsx|potx|ppt|odt|ods|odp|rtf|epub|eml|zip|tar|tgz|gz|xz|bz2|zst|7z|rar|glb|stl|obj|ttf|otf|woff|woff2)$/i;
-
-const MD_LINK_RE = /!?\[([^\]]*)\]\(([^)\r\n]+)\)/g;
-const WIKILINK_RE = /\[\[([^\]|\r\n#]+)(?:#([^\]|\r\n]+))?(?:\|([^\]\r\n]+))?\]\]/g;
-const INLINE_CODE_RE = /`([^`\r\n]{2,320})`/g;
-const BARE_WIN_OR_FILE_RE = /\b(file:\/\/\/[^\s<>"'`\)\]]+|[A-Za-z]:[\\/][^\s<>"'`|?*()\]]+\.[A-Za-z0-9]{1,8}(?:#L\d+(?:-L?\d+)?)?)/g;
-
-function cleanSnippet(lineText) {
-  let s = String(lineText || '')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '[$1]')
-    .replace(/^\s*\|/, '')
-    .replace(/\|\s*$/, '')
-    .replace(/\s*\|\s*/g, ' · ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return s.slice(0, 140);
-}
+const MD_FILE_EXT_RE = /\.(?:md|mdx|markdown)$/i;
+const SKIP_BACKLINK_CATEGORIES = new Set([
+  'wildcard_pattern',
+  'blocked_sensitive',
+  'blocked_unc_or_device',
+  'invalid_path_syntax',
+  'ambiguous_name',
+  'remote_url',
+  'anchor_link',
+]);
 
 function extractMarkdownTitle(text, fallbackPath) {
   const lines = String(text || '').split(/\r?\n/, 25);
@@ -53,28 +120,6 @@ function extractMarkdownTitle(text, fallbackPath) {
     if (m && m[1]) return m[1].replace(/[*_`]/g, '').trim().slice(0, 80);
   }
   return path.basename(fallbackPath || 'Untitled.md');
-}
-
-function isRemoteOrAnchorTarget(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return true;
-  if (s.startsWith('#')) return true;
-  if (/^(?:https?|mailto|tel|data|javascript|blob|customization|sidecar):/i.test(s)) return true;
-  return false;
-}
-
-function looksLikeLocalFileCandidate(token) {
-  const s = String(token || '').trim().replace(/^['"]|['"]$/g, '');
-  if (!s || isRemoteOrAnchorTarget(s)) return false;
-  if (/\s{2,}|&&|\|\|/.test(s)) return false;
-  const { pathPart } = splitPathAndLineRange(s);
-  if (/^file:\/\//i.test(pathPart) || /^[A-Za-z]:[\\/]/.test(pathPart)) {
-    return KNOWN_FILE_EXT_RE.test(pathPart);
-  }
-  if ((pathPart.includes('/') || pathPart.includes('\\')) && KNOWN_FILE_EXT_RE.test(pathPart)) {
-    return true;
-  }
-  return KNOWN_FILE_EXT_RE.test(pathPart) && !pathPart.includes(' ');
 }
 
 const fsp = fs.promises;
@@ -97,165 +142,14 @@ function dedupeRoots(roots = []) {
   return out;
 }
 
-function pathExistsFast(candidatePath, allFilesMap, existsCache) {
-  const key = canonicalKey(candidatePath);
-  if (allFilesMap && allFilesMap.has(key)) return true;
-  if (existsCache && existsCache.has(key)) return existsCache.get(key);
-  const ok = fs.existsSync(candidatePath);
-  if (existsCache) existsCache.set(key, ok);
-  return ok;
-}
-
-async function pathExistsAsync(candidatePath, allFilesMap, existsCache) {
-  const key = canonicalKey(candidatePath);
-  if (allFilesMap && allFilesMap.has(key)) return true;
-  if (existsCache && existsCache.has(key)) return existsCache.get(key);
-  let ok = false;
-  try {
-    await fsp.access(candidatePath);
-    ok = true;
-  } catch {
-    ok = false;
-  }
-  if (existsCache) existsCache.set(key, ok);
-  return ok;
-}
-
-function parseCandidateTargetMeta(rawTarget) {
-  let clean = String(rawTarget || '').trim();
-  if (clean.startsWith('<') && clean.endsWith('>')) clean = clean.slice(1, -1).trim();
-  // Strip optional markdown link title: foo.md "Title"
-  const titleMatch = /^([^\s"]+(?:\\ [^\s"]+)*)\s+["'][^"']*["']$/.exec(clean);
-  if (titleMatch) clean = titleMatch[1];
-
-  const { pathPart, lineStart, lineEnd } = splitPathAndLineRange(clean);
-  const targetPath = normalizeFilePath(pathPart);
-  if (!targetPath) return null;
-  return { targetPath, lineStart, lineEnd };
-}
-
-function resolveBasenameFallback(targetPath, relCandidate, basenameMap, lineStart, lineEnd) {
-  const baseLower = path.basename(targetPath).toLowerCase();
-  if (basenameMap && basenameMap.has(baseLower)) {
-    const hit = basenameMap.get(baseLower);
-    return {
-      resolvedPath: hit,
-      resolvedKey: canonicalKey(hit),
-      exists: true,
-      lineStart,
-      lineEnd,
-    };
-  }
-  if (!path.extname(baseLower) && basenameMap && basenameMap.has(`${baseLower}.md`)) {
-    const hit = basenameMap.get(`${baseLower}.md`);
-    return {
-      resolvedPath: hit,
-      resolvedKey: canonicalKey(hit),
-      exists: true,
-      lineStart,
-      lineEnd,
-    };
-  }
-  return {
-    resolvedPath: relCandidate,
-    resolvedKey: canonicalKey(relCandidate),
-    exists: false,
-    lineStart,
-    lineEnd,
-  };
-}
-
-function resolveCandidateTarget(rawTarget, sourceDir, searchRoots, basenameMap, allFilesMap = null, existsCache = null) {
-  const parsed = parseCandidateTargetMeta(rawTarget);
-  if (!parsed) return null;
-  const { targetPath, lineStart, lineEnd } = parsed;
-
-  // Absolute path
-  if (path.isAbsolute(targetPath)) {
-    const exists = pathExistsFast(targetPath, allFilesMap, existsCache);
-    return {
-      resolvedPath: targetPath,
-      resolvedKey: canonicalKey(targetPath),
-      exists,
-      lineStart,
-      lineEnd,
-    };
-  }
-
-  // Relative to source markdown directory
-  const relCandidate = path.resolve(sourceDir, targetPath);
-  if (pathExistsFast(relCandidate, allFilesMap, existsCache)) {
-    return {
-      resolvedPath: relCandidate,
-      resolvedKey: canonicalKey(relCandidate),
-      exists: true,
-      lineStart,
-      lineEnd,
-    };
-  }
-
-  // Relative to workspace / extra scan roots
-  const trimmedRel = targetPath.replace(/^[\\/]+/, '');
-  for (const root of searchRoots) {
-    if (!root) continue;
-    const rootCand = path.resolve(root, trimmedRel);
-    if (pathExistsFast(rootCand, allFilesMap, existsCache)) {
-      return {
-        resolvedPath: rootCand,
-        resolvedKey: canonicalKey(rootCand),
-        exists: true,
-        lineStart,
-        lineEnd,
-      };
-    }
-  }
-
-  return resolveBasenameFallback(targetPath, relCandidate, basenameMap, lineStart, lineEnd);
-}
-
-async function resolveCandidateTargetAsync(rawTarget, sourceDir, searchRoots, basenameMap, allFilesMap = null, existsCache = null) {
-  const parsed = parseCandidateTargetMeta(rawTarget);
-  if (!parsed) return null;
-  const { targetPath, lineStart, lineEnd } = parsed;
-
-  if (path.isAbsolute(targetPath)) {
-    const exists = await pathExistsAsync(targetPath, allFilesMap, existsCache);
-    return {
-      resolvedPath: targetPath,
-      resolvedKey: canonicalKey(targetPath),
-      exists,
-      lineStart,
-      lineEnd,
-    };
-  }
-
-  const relCandidate = path.resolve(sourceDir, targetPath);
-  if (await pathExistsAsync(relCandidate, allFilesMap, existsCache)) {
-    return {
-      resolvedPath: relCandidate,
-      resolvedKey: canonicalKey(relCandidate),
-      exists: true,
-      lineStart,
-      lineEnd,
-    };
-  }
-
-  const trimmedRel = targetPath.replace(/^[\\/]+/, '');
-  for (const root of searchRoots) {
-    if (!root) continue;
-    const rootCand = path.resolve(root, trimmedRel);
-    if (await pathExistsAsync(rootCand, allFilesMap, existsCache)) {
-      return {
-        resolvedPath: rootCand,
-        resolvedKey: canonicalKey(rootCand),
-        exists: true,
-        lineStart,
-        lineEnd,
-      };
-    }
-  }
-
-  return resolveBasenameFallback(targetPath, relCandidate, basenameMap, lineStart, lineEnd);
+function outlinkSortRank(item) {
+  if (!item) return 9;
+  if (item.openable) return 0;
+  if (item.exists) return 1;
+  if (item.category === 'wildcard_pattern' && Array.isArray(item.matchedFiles) && item.matchedFiles.length > 0) return 2;
+  if (item.category === 'ambiguous_name') return 3;
+  if (item.category === 'missing_file') return 4;
+  return 5;
 }
 
 export class BacklinkIndex {
@@ -467,7 +361,7 @@ export class BacklinkIndex {
           mtimeMs: st.mtimeMs,
           size: st.size,
         });
-        if ((ext === '.md' || ext === '.mdx') && st.size <= MAX_MD_BYTES) {
+        if (MD_FILE_EXT_RE.test(ent.name) && st.size <= MAX_MD_BYTES) {
           outFiles.push({ path: full, key, mtimeMs: st.mtimeMs, size: st.size, isArtifact, convId });
         }
       }
@@ -545,7 +439,7 @@ export class BacklinkIndex {
           mtimeMs: st.mtimeMs,
           size: st.size,
         });
-        if ((ext === '.md' || ext === '.mdx') && st.size <= MAX_MD_BYTES) {
+        if (MD_FILE_EXT_RE.test(ent.name) && st.size <= MAX_MD_BYTES) {
           outFiles.push({ path: full, key, mtimeMs: st.mtimeMs, size: st.size, isArtifact, convId });
         }
       }
@@ -574,9 +468,10 @@ export class BacklinkIndex {
     ]);
 
     for (const root of roots) {
-      if (!root || !fs.existsSync(root)) continue;
+      const safeRoot = root ? resolveSafeDirPath(root) : { ok: false };
+      if (!safeRoot.ok) continue;
       const batch = [];
-      this.#walkDir(root, {
+      this.#walkDir(safeRoot.dirPath, {
         isArtifact: false,
         maxDepth: 8,
         outFiles: batch,
@@ -587,14 +482,15 @@ export class BacklinkIndex {
       batch.forEach(pushUnique);
     }
 
-    if (this.scanArtifacts && this.brainDir && fs.existsSync(this.brainDir)) {
+    const safeBrain = this.scanArtifacts && this.brainDir ? resolveSafeDirPath(this.brainDir) : { ok: false };
+    if (safeBrain.ok) {
       let convDirs = [];
       try {
-        convDirs = fs.readdirSync(this.brainDir, { withFileTypes: true });
+        convDirs = fs.readdirSync(safeBrain.dirPath, { withFileTypes: true });
       } catch {}
       for (const d of convDirs) {
         if (!d.isDirectory() || SKIP_DIRS.has(d.name)) continue;
-        const convPath = path.join(this.brainDir, d.name);
+        const convPath = path.join(safeBrain.dirPath, d.name);
         const batch = [];
         this.#walkDir(convPath, {
           isArtifact: true,
@@ -626,14 +522,10 @@ export class BacklinkIndex {
 
     for (const root of roots) {
       if (this.disposed) return mdFiles;
-      if (!root) continue;
-      try {
-        await fsp.access(root);
-      } catch {
-        continue;
-      }
+      const safeRoot = root ? resolveSafeDirPath(root) : { ok: false };
+      if (!safeRoot.ok) continue;
       const batch = [];
-      await this.#walkDirAsync(root, {
+      await this.#walkDirAsync(safeRoot.dirPath, {
         isArtifact: false,
         maxDepth: 8,
         outFiles: batch,
@@ -645,15 +537,16 @@ export class BacklinkIndex {
       batch.forEach(pushUnique);
     }
 
-    if (!this.disposed && scanArtifacts && brainDir) {
+    const safeBrain = !this.disposed && scanArtifacts && brainDir ? resolveSafeDirPath(brainDir) : { ok: false };
+    if (safeBrain.ok) {
       let convDirs = [];
       try {
-        convDirs = await fsp.readdir(brainDir, { withFileTypes: true });
+        convDirs = await fsp.readdir(safeBrain.dirPath, { withFileTypes: true });
       } catch {}
       for (const d of convDirs) {
         if (this.disposed) return mdFiles;
         if (!d.isDirectory() || SKIP_DIRS.has(d.name)) continue;
-        const convPath = path.join(brainDir, d.name);
+        const convPath = path.join(safeBrain.dirPath, d.name);
         const batch = [];
         await this.#walkDirAsync(convPath, {
           isArtifact: true,
@@ -673,92 +566,12 @@ export class BacklinkIndex {
     return mdFiles;
   }
 
-  #extractRawRefs(text) {
-    const refs = [];
-    const lines = String(text || '').split(/\r?\n/);
-    let inFence = false;
-    let fenceChar = '';
-
-    for (let idx = 0; idx < lines.length; idx++) {
-      const lineText = lines[idx];
-      const lineNum = idx + 1;
-      const trimmed = lineText.trim();
-
-      const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
-      if (fenceMatch) {
-        const marker = fenceMatch[1][0];
-        if (!inFence) {
-          inFence = true;
-          fenceChar = marker;
-        } else if (marker === fenceChar) {
-          inFence = false;
-          fenceChar = '';
-        }
-        continue;
-      }
-      if (inFence) continue;
-      if (lineText.length > 4096) continue;
-
-      const snippet = cleanSnippet(lineText);
-      const seenOnLine = new Set();
-
-      // 1. Standard Markdown links: [label](target)
-      MD_LINK_RE.lastIndex = 0;
-      let m;
-      while ((m = MD_LINK_RE.exec(lineText)) !== null) {
-        const label = String(m[1] || '').trim();
-        const rawTarget = String(m[2] || '').trim();
-        if (isRemoteOrAnchorTarget(rawTarget)) continue;
-        const dedup = `${rawTarget}|${lineNum}`;
-        if (!seenOnLine.has(dedup)) {
-          seenOnLine.add(dedup);
-          refs.push({ kind: 'markdown', label, rawTarget, line: lineNum, snippet });
-        }
-      }
-
-      // 2. Obsidian [[wikilink#heading|alias]]
-      WIKILINK_RE.lastIndex = 0;
-      while ((m = WIKILINK_RE.exec(lineText)) !== null) {
-        const target = String(m[1] || '').trim();
-        const alias = String(m[3] || target).trim();
-        if (!target) continue;
-        const dedup = `wiki:${target}|${lineNum}`;
-        if (!seenOnLine.has(dedup)) {
-          seenOnLine.add(dedup);
-          refs.push({ kind: 'wikilink', label: alias, rawTarget: target, line: lineNum, snippet });
-        }
-      }
-
-      // Mask standard Markdown link spans before scanning inline code & bare paths
-      // so backticked labels like [`file.md`](../file.md) don't emit duplicate dead entries.
-      const strippedLine = lineText.replace(MD_LINK_RE, ' ');
-
-      // 3. Inline code path references `path/to/file.ext`
-      INLINE_CODE_RE.lastIndex = 0;
-      while ((m = INLINE_CODE_RE.exec(strippedLine)) !== null) {
-        const tok = String(m[1] || '').trim();
-        if (!looksLikeLocalFileCandidate(tok)) continue;
-        const dedup = `${tok}|${lineNum}`;
-        if (!seenOnLine.has(dedup)) {
-          seenOnLine.add(dedup);
-          refs.push({ kind: 'inline_path', label: path.basename(tok), rawTarget: tok, line: lineNum, snippet });
-        }
-      }
-
-      // 4. Bare file:/// or Windows C:\... paths outside markdown links
-      BARE_WIN_OR_FILE_RE.lastIndex = 0;
-      while ((m = BARE_WIN_OR_FILE_RE.exec(strippedLine)) !== null) {
-        const tok = String(m[1] || '').trim().replace(/[.,;:!?。，；：！？）】》]+$/, '');
-        if (!looksLikeLocalFileCandidate(tok)) continue;
-        const dedup = `${tok}|${lineNum}`;
-        if (!seenOnLine.has(dedup)) {
-          seenOnLine.add(dedup);
-          refs.push({ kind: 'bare_path', label: path.basename(tok), rawTarget: tok, line: lineNum, snippet });
-        }
-      }
-    }
-
-    return refs;
+  #extractRawRefs(text, { sourceDir = '' } = {}) {
+    return extractRawMarkdownRefs(text, {
+      sourceDir,
+      allowExistingDir: true,
+      allowWildcard: true,
+    });
   }
 
   #buildBasenameMap(allFilesMap = this.allFiles) {
@@ -774,47 +587,46 @@ export class BacklinkIndex {
     mdPath,
     rawRefs,
     basenameMap,
-    existsCache = null,
-    dirCache = null,
+    resolveMemo = null,
+    basenameMultiMap = null,
     { searchRoots = null, allFilesMap = this.allFiles } = {}
   ) {
     const sourceDir = path.dirname(mdPath);
     const effectiveRoots = searchRoots || dedupeRoots([...this.workspaceRoots, ...this.extraScanDirs]);
+    const effectiveMulti = basenameMultiMap || buildBasenameMultiIndex(allFilesMap);
     const outlinks = [];
     const dedupOut = new Set();
 
     for (const ref of rawRefs) {
-      const resolved = resolveCandidateTarget(ref.rawTarget, sourceDir, effectiveRoots, basenameMap, allFilesMap, existsCache);
-      if (!resolved) continue;
-      const outKey = `${resolved.resolvedKey}|${ref.line}`;
+      const memoKey = `${sourceDir}|${ref.kind}|${ref.rawTarget}`;
+      let baseResolved = resolveMemo?.get(memoKey);
+      if (!baseResolved) {
+        baseResolved = resolveMarkdownRef({
+          rawTarget: ref.rawTarget,
+          kind: ref.kind,
+          label: ref.label,
+          line: ref.line,
+          snippet: ref.snippet,
+          sourcePath: mdPath,
+          sourceDir,
+          searchRoots: effectiveRoots,
+          allFilesMap,
+          basenameMultiMap: effectiveMulti,
+          basenameMap,
+        });
+        if (resolveMemo) resolveMemo.set(memoKey, baseResolved);
+      }
+      if (!baseResolved) continue;
+      const outKey = `${baseResolved.resolvedKey || baseResolved.rawTarget}|${ref.line}`;
       if (dedupOut.has(outKey)) continue;
       dedupOut.add(outKey);
 
-      let isDirectory = /[\\/]$/.test(ref.rawTarget || '');
-      if (!isDirectory && resolved.exists && !allFilesMap.has(resolved.resolvedKey)) {
-        if (dirCache && dirCache.has(resolved.resolvedKey)) {
-          isDirectory = dirCache.get(resolved.resolvedKey);
-        } else {
-          try {
-            isDirectory = fs.statSync(resolved.resolvedPath).isDirectory();
-          } catch {
-            isDirectory = false;
-          }
-          if (dirCache) dirCache.set(resolved.resolvedKey, isDirectory);
-        }
-      }
-
       outlinks.push({
+        ...baseResolved,
         kind: ref.kind,
-        label: ref.label || path.basename(resolved.resolvedPath),
-        rawTarget: ref.rawTarget,
-        resolvedPath: resolved.resolvedPath,
-        resolvedKey: resolved.resolvedKey,
-        exists: resolved.exists,
-        isDirectory,
+        label: ref.label || baseResolved.label || path.basename(baseResolved.resolvedPath || ref.rawTarget),
         line: ref.line,
-        lineStart: resolved.lineStart || ref.line,
-        lineEnd: resolved.lineEnd || null,
+        lineStart: baseResolved.explicitLineStart || ref.line,
         snippet: ref.snippet,
       });
     }
@@ -825,55 +637,46 @@ export class BacklinkIndex {
     mdPath,
     rawRefs,
     basenameMap,
-    existsCache,
-    dirCache,
+    resolveMemo,
+    basenameMultiMap,
     { searchRoots, allFilesMap, maybeYield }
   ) {
     const sourceDir = path.dirname(mdPath);
+    const effectiveMulti = basenameMultiMap || buildBasenameMultiIndex(allFilesMap);
     const outlinks = [];
     const dedupOut = new Set();
 
     for (const ref of rawRefs) {
       if (this.disposed) return outlinks;
-      const resolved = await resolveCandidateTargetAsync(
-        ref.rawTarget,
-        sourceDir,
-        searchRoots,
-        basenameMap,
-        allFilesMap,
-        existsCache
-      );
-      if (!resolved) continue;
-      const outKey = `${resolved.resolvedKey}|${ref.line}`;
+      const memoKey = `${sourceDir}|${ref.kind}|${ref.rawTarget}`;
+      let baseResolved = resolveMemo?.get(memoKey);
+      if (!baseResolved) {
+        baseResolved = resolveMarkdownRef({
+          rawTarget: ref.rawTarget,
+          kind: ref.kind,
+          label: ref.label,
+          line: ref.line,
+          snippet: ref.snippet,
+          sourcePath: mdPath,
+          sourceDir,
+          searchRoots,
+          allFilesMap,
+          basenameMultiMap: effectiveMulti,
+          basenameMap,
+        });
+        if (resolveMemo) resolveMemo.set(memoKey, baseResolved);
+      }
+      if (!baseResolved) continue;
+      const outKey = `${baseResolved.resolvedKey || baseResolved.rawTarget}|${ref.line}`;
       if (dedupOut.has(outKey)) continue;
       dedupOut.add(outKey);
 
-      let isDirectory = /[\\/]$/.test(ref.rawTarget || '');
-      if (!isDirectory && resolved.exists && !allFilesMap.has(resolved.resolvedKey)) {
-        if (dirCache && dirCache.has(resolved.resolvedKey)) {
-          isDirectory = dirCache.get(resolved.resolvedKey);
-        } else {
-          try {
-            const st = await fsp.stat(resolved.resolvedPath);
-            isDirectory = st.isDirectory();
-          } catch {
-            isDirectory = false;
-          }
-          if (dirCache) dirCache.set(resolved.resolvedKey, isDirectory);
-        }
-      }
-
       outlinks.push({
+        ...baseResolved,
         kind: ref.kind,
-        label: ref.label || path.basename(resolved.resolvedPath),
-        rawTarget: ref.rawTarget,
-        resolvedPath: resolved.resolvedPath,
-        resolvedKey: resolved.resolvedKey,
-        exists: resolved.exists,
-        isDirectory,
+        label: ref.label || baseResolved.label || path.basename(baseResolved.resolvedPath || ref.rawTarget),
         line: ref.line,
-        lineStart: resolved.lineStart || ref.line,
-        lineEnd: resolved.lineEnd || null,
+        lineStart: baseResolved.explicitLineStart || ref.line,
         snippet: ref.snippet,
       });
       await maybeYield();
@@ -899,9 +702,9 @@ export class BacklinkIndex {
       }
 
       const basenameMap = this.#buildBasenameMap(nextAllFiles);
+      const basenameMultiMap = buildBasenameMultiIndex(nextAllFiles);
       const searchRoots = dedupeRoots([...this.workspaceRoots, ...this.extraScanDirs]);
-      const existsCache = new Map();
-      const dirCache = new Map();
+      const resolveMemo = new Map();
 
       for (const f of mdFiles) {
         const cached = nextFileCache.get(f.key);
@@ -918,16 +721,12 @@ export class BacklinkIndex {
           });
           continue;
         }
-        let rawBuf;
-        try {
-          rawBuf = fs.readFileSync(f.path);
-        } catch {
-          continue;
-        }
+        const rawBuf = readFileBoundedSync(f.path, MAX_MD_BYTES);
+        if (!rawBuf) continue;
         const decoded = decodeBuffer(rawBuf);
         if (decoded.isBinary) continue;
         const title = extractMarkdownTitle(decoded.text, f.path);
-        const rawRefs = this.#extractRawRefs(decoded.text);
+        const rawRefs = this.#extractRawRefs(decoded.text, { sourceDir: path.dirname(f.path) });
         nextFileCache.set(f.key, {
           mtimeMs: f.mtimeMs,
           size: f.size,
@@ -944,11 +743,12 @@ export class BacklinkIndex {
       const nextBacklinks = new Map();
 
       for (const entry of nextFileCache.values()) {
-        const outlinks = this.#resolveOutlinksForRefs(entry.path, entry.rawRefs, basenameMap, existsCache, dirCache, {
+        const outlinks = this.#resolveOutlinksForRefs(entry.path, entry.rawRefs, basenameMap, resolveMemo, basenameMultiMap, {
           searchRoots,
           allFilesMap: nextAllFiles,
         });
         for (const outItem of outlinks) {
+          if (!outItem.resolvedKey || SKIP_BACKLINK_CATEGORIES.has(outItem.category)) continue;
           if (!nextBacklinks.has(outItem.resolvedKey)) {
             nextBacklinks.set(outItem.resolvedKey, []);
           }
@@ -1054,8 +854,8 @@ export class BacklinkIndex {
         }
 
         const basenameMap = this.#buildBasenameMap(nextAllFiles);
-        const existsCache = new Map();
-        const dirCache = new Map();
+        const basenameMultiMap = buildBasenameMultiIndex(nextAllFiles);
+        const resolveMemo = new Map();
 
         for (const f of mdFiles) {
           if (isStaleRun()) return this.getStats();
@@ -1074,17 +874,13 @@ export class BacklinkIndex {
             await maybeYield();
             continue;
           }
-          let rawBuf;
-          try {
-            rawBuf = await fsp.readFile(f.path);
-          } catch {
-            continue;
-          }
+          const rawBuf = await readFileBoundedAsync(f.path, MAX_MD_BYTES);
+          if (!rawBuf) continue;
           if (isStaleRun()) return this.getStats();
           const decoded = decodeBuffer(rawBuf);
           if (!decoded.isBinary) {
             const title = extractMarkdownTitle(decoded.text, f.path);
-            const rawRefs = this.#extractRawRefs(decoded.text);
+            const rawRefs = this.#extractRawRefs(decoded.text, { sourceDir: path.dirname(f.path) });
             nextFileCache.set(f.key, {
               mtimeMs: f.mtimeMs,
               size: f.size,
@@ -1108,11 +904,12 @@ export class BacklinkIndex {
             entry.path,
             entry.rawRefs,
             basenameMap,
-            existsCache,
-            dirCache,
+            resolveMemo,
+            basenameMultiMap,
             { searchRoots, allFilesMap: nextAllFiles, maybeYield }
           );
           for (const outItem of outlinks) {
+            if (!outItem.resolvedKey || SKIP_BACKLINK_CATEGORIES.has(outItem.category)) continue;
             if (!nextBacklinks.has(outItem.resolvedKey)) {
               nextBacklinks.set(outItem.resolvedKey, []);
             }
@@ -1175,6 +972,27 @@ export class BacklinkIndex {
     };
   }
 
+  getSearchRoots(extraRoots = []) {
+    return dedupeRoots([...this.workspaceRoots, ...this.extraScanDirs, ...(Array.isArray(extraRoots) ? extraRoots : [])]);
+  }
+
+  resolveReference(sourcePath, rawTarget, { kind = 'inline_path', label = '', workspaceRoots = [] } = {}) {
+    const normSource = normalizeFilePath(sourcePath || '');
+    const sourceDir = normSource ? path.dirname(normSource) : '';
+    const searchRoots = this.getSearchRoots(workspaceRoots);
+    const basenameMultiMap = buildBasenameMultiIndex(this.allFiles);
+    return resolveMarkdownRef({
+      rawTarget,
+      kind,
+      label,
+      sourcePath: normSource,
+      sourceDir,
+      searchRoots,
+      allFilesMap: this.allFiles,
+      basenameMultiMap,
+    });
+  }
+
   getLinksForFile(rawFilePath) {
     const norm = normalizeFilePath(rawFilePath);
     const key = canonicalKey(norm);
@@ -1182,28 +1000,35 @@ export class BacklinkIndex {
     let outlinks = this.outlinksBySource.get(key);
     const meta = this.fileCache.get(key);
     let title = meta?.title || path.basename(norm || '');
-    const exists = norm ? fs.existsSync(norm) : false;
+    const exists = norm && !isBlockedUncPath(norm) && !isSensitiveFilePath(norm) ? fs.existsSync(norm) : false;
 
     // On-demand outlink parsing for Markdown files opened outside workspace/brain roots
     if (!outlinks) {
       outlinks = [];
-      if (exists && /\.(?:md|mdx)$/i.test(norm) && !isSensitiveFilePath(norm)) {
-        try {
-          const st = fs.statSync(norm);
-          if (st.isFile() && st.size <= MAX_MD_BYTES) {
-            const decoded = decodeBuffer(fs.readFileSync(norm));
+      if (norm && MD_FILE_EXT_RE.test(norm) && !isBlockedUncPath(norm) && !isSensitiveFilePath(norm)) {
+        const safe = resolveSafeReadPath(norm);
+        if (safe.ok && safe.stat.size <= MAX_MD_BYTES) {
+          const rawBuf = readFileBoundedSync(safe.filePath, MAX_MD_BYTES);
+          if (rawBuf) {
+            const decoded = decodeBuffer(rawBuf);
             if (!decoded.isBinary) {
-              title = extractMarkdownTitle(decoded.text, norm);
-              const rawRefs = this.#extractRawRefs(decoded.text);
-              outlinks = this.#resolveOutlinksForRefs(norm, rawRefs, this.#buildBasenameMap());
+              title = extractMarkdownTitle(decoded.text, safe.filePath);
+              const rawRefs = this.#extractRawRefs(decoded.text, { sourceDir: path.dirname(safe.filePath) });
+              outlinks = this.#resolveOutlinksForRefs(
+                safe.filePath,
+                rawRefs,
+                this.#buildBasenameMap(),
+                new Map(),
+                buildBasenameMultiIndex(this.allFiles)
+              );
             }
           }
-        } catch {}
+        }
       }
     }
 
     const sortedOutlinks = [...outlinks].sort(
-      (a, b) => Number(Boolean(b.exists)) - Number(Boolean(a.exists)) || (a.line || 0) - (b.line || 0)
+      (a, b) => outlinkSortRank(a) - outlinkSortRank(b) || (a.line || 0) - (b.line || 0)
     );
 
     return {
@@ -1221,7 +1046,7 @@ export class BacklinkIndex {
     const q = String(query || '').trim().toLowerCase();
     const items = [];
     for (const f of this.allFiles.values()) {
-      const isMd = f.ext === '.md' || f.ext === '.mdx';
+      const isMd = MD_FILE_EXT_RE.test(f.name);
       if (filter === 'md' && !isMd) continue;
       if (filter === 'artifact' && !f.isArtifact) continue;
       const meta = this.fileCache.get(f.key);

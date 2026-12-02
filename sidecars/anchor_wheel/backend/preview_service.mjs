@@ -705,8 +705,9 @@ export class PreviewService {
     }
 
     // 3.5 Rich Office / E-Book / Table / Archive / PDF quick snippet preview
+    // (Skip optionalMarkdown so .md/.mdx/.markdown retain fast bounded 8KB text hover previews)
     const richDocMeta = getSupportedDocumentMeta(filePath);
-    if (richDocMeta) {
+    if (richDocMeta && !richDocMeta.optionalMarkdown) {
       const parsed = renderDocument(filePath, { snippetOnly: true });
       if (parsed && parsed.ok) {
         const lines = Array.isArray(parsed.snippetLines) ? parsed.snippetLines.slice(0, 14) : [];
@@ -772,7 +773,7 @@ export class PreviewService {
       path: filePath,
       title: path.basename(filePath),
       ext: ext.slice(1),
-      isMarkdown: ext === '.md' || ext === '.mdx',
+      isMarkdown: ext === '.md' || ext === '.mdx' || ext === '.markdown',
       encoding: decoded.encoding,
       sizeBytes: stat.size,
       lines,

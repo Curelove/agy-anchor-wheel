@@ -2297,18 +2297,48 @@
     let spriteRequested = false;
 
     // Scrub coalescing, delayed seek/buffer feedback & stalled-stream self-healing state
-    const stallWatchdogMs = Math.max(350, Number(opts.stallWatchdogMs) || 2400);
+    const MEDIA_QUALITY_TIERS = Object.freeze({
+      fast: Object.freeze({
+        id: 'fast',
+        label: '极速流畅',
+        shortLabel: '极速',
+        desc: '2MB 轻量分片、按需悬停抽帧；4K/高码率自动 720p 速览',
+      }),
+      balanced: Object.freeze({
+        id: 'balanced',
+        label: '均衡标准',
+        shortLabel: '均衡',
+        desc: '4MB 智能分片、兼容视频原画直出；转码默认 1080p',
+      }),
+      high: Object.freeze({
+        id: 'high',
+        label: '原画高保真',
+        shortLabel: '原画',
+        desc: '8MB 积极预缓冲、高清预览条；转码最高保留 4K',
+      }),
+    });
+    const normalizeQuality = (q) => {
+      const s = String(q || '').trim().toLowerCase();
+      return s === 'fast' || s === 'balanced' || s === 'high' ? s : 'balanced';
+    };
+    let activeQuality = normalizeQuality(curData.quality || opts.mediaPreviewQuality || 'balanced');
+    let qualityPopEl = null;
+    let qualitySwitching = false;
+    let pendingQualityResume = null;
+    const stallWatchdogMs = Math.max(350, Number(opts.stallWatchdogMs) || 6000);
     const bufferPillDelayMs = Math.max(40, Number(opts.bufferPillDelayMs) || 280);
     let scrubPreviewSec = null;
     let scrubbingActive = false;
     let dragSeekTimer = null;
     let pendingDragSeekSec = null;
     let lastSeekTargetSec = null;
+    let recoveryAnchorSec = null;
     let seekWatchdogTimer = null;
     let bufferPillDelayTimer = null;
     let playStallCheckTimer = null;
     let lastPlayProgressSec = 0;
     let lastPlayProgressAt = 0;
+    let lastPlayBufferedEnd = -1;
     let hadLoadedOnce = false;
     let streamReloadSeq = 0;
     let autoRecoveryAttempts = 0;
@@ -4100,7 +4130,7 @@
       try {
         let res = null;
         if (typeof opts.onFetchWaveform === 'function') {
-          res = await opts.onFetchWaveform(curData.path);
+          res = await opts.onFetchWaveform(curData.path, { quality: activeQuality });
           if (disposed) return;
         }
         if (res && res.ok) {
@@ -4141,9 +4171,10 @@
       if (disposed || !isVideo || spriteRequested || spriteData) return;
       if (typeof opts.onFetchVideoSprite !== 'function') return;
       spriteRequested = true;
+      const reqQuality = activeQuality;
       try {
-        const res = await opts.onFetchVideoSprite(curData.path);
-        if (!disposed && res && res.ok && res.spriteDataUrl) {
+        const res = await opts.onFetchVideoSprite(curData.path, { quality: reqQuality });
+        if (!disposed && reqQuality === activeQuality && res && res.ok && res.spriteDataUrl) {
           spriteData = res;
         }
       } catch {}
@@ -4602,12 +4633,226 @@
       if (isFullscreen) wakeFullscreenControls();
     }
 
+    function closeQualityPopover() {
+      if (qualityPopEl) {
+        try { qualityPopEl.remove(); } catch {}
+        qualityPopEl = null;
+      }
+      const btn = hostEl.querySelector('[data-aw-media-act="quality"]');
+      if (btn) btn.setAttribute('data-active', '0');
+    }
+
+    function syncQualityButtonUi() {
+      const qMeta = MEDIA_QUALITY_TIERS[activeQuality] || MEDIA_QUALITY_TIERS.balanced;
+      for (const btn of hostEl.querySelectorAll('[data-aw-media-act="quality"]')) {
+        btn.setAttribute('data-quality', qMeta.id);
+        btn.title = `当前预览画质：${qMeta.label}（点击切换极速 / 均衡 / 原画）`;
+        const lbl = btn.querySelector('.aw-quality-txt');
+        if (lbl) lbl.textContent = qMeta.shortLabel;
+      }
+      const metaStrip = hostEl.querySelector('.aw-video-meta-strip');
+      if (metaStrip && curData) {
+        const chips = buildSpecChips(curData);
+        metaStrip.innerHTML = `${chips.map((c) => `<span>${esc(c)}</span>`).join('<span class="aw-video-meta-dot">·</span>')}${
+          curData.strategyReason ? `<span class="aw-video-meta-dot">·</span><span>${esc(curData.strategyReason)}</span>` : ''
+        }`;
+      }
+    }
+
+    async function switchMediaQuality(nextQuality) {
+      const targetQ = normalizeQuality(nextQuality);
+      if (disposed || qualitySwitching || targetQ === activeQuality) {
+        closeQualityPopover();
+        return false;
+      }
+      const fetcher =
+        typeof opts.onSwitchMediaQuality === 'function'
+          ? (p, q) => opts.onSwitchMediaQuality(p, q)
+          : typeof opts.onPollVideoReady === 'function'
+          ? (p, q) => opts.onPollVideoReady(p, { quality: q })
+          : null;
+      if (!fetcher || !curData?.path) {
+        closeQualityPopover();
+        return false;
+      }
+
+      closeQualityPopover();
+      qualitySwitching = true;
+      const resumeSec = getEffectiveTime();
+      const wasPlaying = Boolean(mediaEl && !mediaEl.paused && !mediaEl.ended);
+      const qMeta = MEDIA_QUALITY_TIERS[targetQ];
+      showBufferPill(`正在切换至${qMeta.label}…`, { spinner: true, showRetry: false });
+
+      try {
+        const res = await fetcher(curData.path, targetQ);
+        if (disposed) return false;
+        if (!res || !res.ok) {
+          hideBufferPill();
+          opts.onNotify?.(`画质切换失败：${res?.error || '未知错误'}`);
+          return false;
+        }
+        activeQuality = targetQ;
+        curData = { ...curData, ...res, quality: targetQ };
+        spriteData = null;
+        spriteRequested = false;
+        syncQualityButtonUi();
+
+        if (res.ready === false) {
+          pendingQualityResume = { sec: resumeSec, play: wasPlaying };
+          clearPoll();
+          renderPreparingView(curData);
+          pollTimer = setTimeout(() => void pollOnce(), 500);
+          return true;
+        }
+
+        const freshSrc = curData.streamUrl || curData.relStreamUrl || '';
+        if (mediaEl && freshSrc) {
+          clearAllMediaWatchdogs();
+          autoRecoveryAttempts = 0;
+          manualReloadNeeded = false;
+          recoveryAnchorSec = resumeSec;
+          lastSeekTargetSec = resumeSec;
+          const myToken = ++streamRecoverToken;
+          mediaEl.preload = curData.preloadMode || (targetQ === 'fast' ? 'metadata' : 'auto');
+          const bustedUrl = appendStreamCacheBuster(freshSrc, ++streamReloadSeq);
+          try { mediaEl.pause(); } catch {}
+          mediaEl.src = bustedUrl;
+          mediaEl.load();
+          mediaEl.playbackRate = playbackRate;
+          mediaEl.loop = loopEnabled;
+          gainEngine.setGain(gainEngine.getGain(), mediaEl);
+
+          await new Promise((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(tm);
+              try {
+                mediaEl?.removeEventListener?.('loadedmetadata', finish);
+                mediaEl?.removeEventListener?.('canplay', finish);
+                mediaEl?.removeEventListener?.('error', finish);
+              } catch {}
+              resolve();
+            };
+            const tm = setTimeout(finish, Math.max(5000, stallWatchdogMs));
+            if (mediaEl.readyState >= 1) {
+              finish();
+              return;
+            }
+            mediaEl.addEventListener('loadedmetadata', finish, { once: true });
+            mediaEl.addEventListener('canplay', finish, { once: true });
+            mediaEl.addEventListener('error', finish, { once: true });
+          });
+
+          if (!disposed && myToken === streamRecoverToken && mediaEl && mediaEl.readyState >= 1) {
+            const dur = getTotalDuration();
+            const clamped = dur > 0 ? Math.max(0, Math.min(dur, resumeSec)) : Math.max(0, resumeSec);
+            try { mediaEl.currentTime = clamped; } catch {}
+            syncTimeUi();
+            syncScrubUi();
+            waveDeck?.redraw?.();
+            if (wasPlaying) {
+              try {
+                const p = mediaEl.play();
+                if (p && typeof p.catch === 'function') p.catch(() => {});
+              } catch {}
+            }
+            syncPlayBtnUi();
+          }
+          hideBufferPill();
+          if (isVideo && !curData.lazyEnrich && targetQ !== 'fast') {
+            const spTimer = setTimeout(() => {
+              if (!disposed && activeQuality === targetQ) void fetchSpriteAsync();
+            }, 900);
+            if (typeof spTimer?.unref === 'function') spTimer.unref();
+          }
+        } else {
+          hideBufferPill();
+        }
+        opts.onNotify?.(`已切换为「${qMeta.label}」预览`);
+        return true;
+      } catch (err) {
+        if (!disposed) {
+          hideBufferPill();
+          opts.onNotify?.(`画质切换失败：${err?.message || err}`);
+        }
+        return false;
+      } finally {
+        qualitySwitching = false;
+      }
+    }
+
+    function openQualityPopover(anchorBtn) {
+      if (!anchorBtn) return;
+      if (qualityPopEl) {
+        closeQualityPopover();
+        return;
+      }
+      closeAllMediaPopovers();
+      const portal = getPopoverPortalHost();
+      if (!portal) return;
+      const pop = mark(doc.createElement('div'));
+      pop.className = 'aw-media-quality-pop';
+      applyCurrentThemeAttr(pop);
+      const tiers = [MEDIA_QUALITY_TIERS.fast, MEDIA_QUALITY_TIERS.balanced, MEDIA_QUALITY_TIERS.high];
+      const canSaveDefault = typeof opts.onSaveDefaultMediaQuality === 'function';
+      pop.innerHTML = `
+        <div class="aw-media-quality-pop-head">预览画质与流控档位</div>
+        ${tiers
+          .map(
+            (t) => `
+          <button type="button" class="aw-media-quality-opt" data-aw-q-tier="${t.id}" data-active="${activeQuality === t.id ? '1' : '0'}">
+            <span class="aw-media-quality-opt-top"><span>${esc(t.label)}</span><span>${activeQuality === t.id ? '✓' : ''}</span></span>
+            <span class="aw-media-quality-opt-desc">${esc(t.desc)}</span>
+          </button>`
+          )
+          .join('')}
+        ${
+          canSaveDefault
+            ? `<div class="aw-media-quality-pop-foot">
+                <button type="button" class="aw-ghost-btn aw-media-quality-default-btn" data-aw-q-save-default="1">将「${esc(MEDIA_QUALITY_TIERS[activeQuality]?.label || '当前档位')}」设为全局默认</button>
+              </div>`
+            : ''
+        }
+      `;
+      pop.addEventListener('click', (e) => e.stopPropagation());
+      pop.addEventListener('mousedown', (e) => e.stopPropagation());
+      for (const optBtn of pop.querySelectorAll('[data-aw-q-tier]')) {
+        optBtn.addEventListener('click', () => {
+          const nextQ = optBtn.getAttribute('data-aw-q-tier');
+          void switchMediaQuality(nextQ);
+        });
+      }
+      pop.querySelector('[data-aw-q-save-default="1"]')?.addEventListener('click', () => {
+        const curQ = activeQuality;
+        closeQualityPopover();
+        opts.onSaveDefaultMediaQuality?.(curQ);
+      });
+      portal.appendChild(pop);
+      qualityPopEl = pop;
+      anchorBtn.setAttribute('data-active', '1');
+
+      const aRect = anchorBtn.getBoundingClientRect();
+      const pRect = pop.getBoundingClientRect();
+      const vw = win.innerWidth || 1200;
+      const vh = win.innerHeight || 800;
+      let left = aRect.right - pRect.width;
+      if (left < 10) left = Math.max(10, aRect.left);
+      if (left + pRect.width > vw - 10) left = Math.max(10, vw - pRect.width - 10);
+      let top = aRect.top - pRect.height - 8;
+      if (top < 10) top = Math.min(vh - pRect.height - 10, aRect.bottom + 8);
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    }
+
     function closeAllMediaPopovers({
       immediate = false,
       includeAttachedScrub = false,
       includeDetachedScrub = false,
       resetScrubMode = false,
     } = {}) {
+      closeQualityPopover();
       closeVolumePopover({ immediate });
       closeToolsPopover({ immediate });
       closeSendMenuPopover({ immediate });
@@ -5400,10 +5645,27 @@
       }, delayMs);
     }
 
+    function getBufferedEndAround(sec) {
+      if (!mediaEl || !mediaEl.buffered || !mediaEl.buffered.length) return -1;
+      let best = -1;
+      for (let i = 0; i < mediaEl.buffered.length; i++) {
+        const s = mediaEl.buffered.start(i);
+        const e = mediaEl.buffered.end(i);
+        if (sec >= s - 0.5 && sec <= e + 0.5) {
+          if (e > best) best = e;
+        }
+      }
+      if (best < 0 && mediaEl.buffered.length > 0) {
+        best = mediaEl.buffered.end(mediaEl.buffered.length - 1);
+      }
+      return best;
+    }
+
     function startPlayStallWatchdog() {
       if (!hasRecoverableHttpStream() || playStallCheckTimer) return;
       lastPlayProgressSec = getEffectiveTime();
       lastPlayProgressAt = Date.now();
+      lastPlayBufferedEnd = getBufferedEndAround(lastPlayProgressSec);
       playStallCheckTimer = setInterval(() => {
         if (disposed || !mediaEl) {
           stopPlayStallWatchdog();
@@ -5413,7 +5675,7 @@
           stopPlayStallWatchdog();
           return;
         }
-        if (scrubbingActive || recoveryInFlight) {
+        if (scrubbingActive || recoveryInFlight || qualitySwitching) {
           lastPlayProgressAt = Date.now();
           return;
         }
@@ -5421,16 +5683,28 @@
         if (Math.abs(cur - lastPlayProgressSec) >= 0.015) {
           lastPlayProgressSec = cur;
           lastPlayProgressAt = Date.now();
+          lastPlayBufferedEnd = getBufferedEndAround(cur);
+          recoveryAnchorSec = null;
           if (autoRecoveryAttempts > 0) autoRecoveryAttempts = 0;
           if (manualReloadNeeded) manualReloadNeeded = false;
           hideBufferPill();
+          return;
+        }
+        // Buffer-progress awareness: never abort a healthy buffering stream while bytes are actively arriving!
+        const curBufEnd = getBufferedEndAround(cur);
+        if (mediaEl.networkState === 2 && curBufEnd > lastPlayBufferedEnd + 0.08) {
+          lastPlayBufferedEnd = curBufEnd;
+          lastPlayProgressAt = Date.now();
+          if (mediaEl.readyState < 3) {
+            showBufferPill(isAudio ? '正在缓冲音频…' : '正在缓冲画面…', { spinner: true, showRetry: false });
+          }
           return;
         }
         const stalledFor = Date.now() - lastPlayProgressAt;
         if (stalledFor >= bufferPillDelayMs && (mediaEl.seeking || mediaEl.readyState < 3)) {
           showBufferPill(isAudio ? '正在缓冲音频…' : '正在缓冲画面…', { spinner: true, showRetry: false });
         }
-        const hardLimit = mediaEl.seeking || mediaEl.readyState < 3 || mediaEl.networkState === 2 ? stallWatchdogMs : stallWatchdogMs + 1200;
+        const hardLimit = mediaEl.seeking || mediaEl.readyState < 3 || mediaEl.networkState === 2 ? stallWatchdogMs : stallWatchdogMs + 1500;
         if (stalledFor >= hardLimit) {
           lastPlayProgressAt = Date.now();
           void recoverStalledMediaStream('play_stall', { forcePlay: true });
@@ -5447,6 +5721,9 @@
       }
       if (autoRecoveryAttempts >= 2) {
         manualReloadNeeded = true;
+        stopPlayStallWatchdog();
+        try { mediaEl.pause(); } catch {}
+        syncPlayBtnUi();
         showBufferPill('媒体流暂时卡住，未能刷新画面', { spinner: false, showRetry: true });
         return false;
       }
@@ -5457,8 +5734,17 @@
       totalRecoveryCount += 1;
       const myToken = ++streamRecoverToken;
       clearSeekWatchdog();
+      stopPlayStallWatchdog();
+      // Preserve pre-stall timestamp across retries so mediaEl.load() resetting currentTime=0 never loses position!
+      if (recoveryAnchorSec === null || !Number.isFinite(recoveryAnchorSec)) {
+        const snap =
+          lastSeekTargetSec !== null && Number.isFinite(lastSeekTargetSec) ? lastSeekTargetSec : getEffectiveTime();
+        recoveryAnchorSec = snap;
+      }
       const targetSec =
-        lastSeekTargetSec !== null && Number.isFinite(lastSeekTargetSec) ? lastSeekTargetSec : getEffectiveTime();
+        lastSeekTargetSec !== null && Number.isFinite(lastSeekTargetSec)
+          ? lastSeekTargetSec
+          : recoveryAnchorSec;
       const wantPlay = Boolean(forcePlay || (!mediaEl.paused && !mediaEl.ended));
       showBufferPill('正在重新连接媒体流…', { spinner: true, showRetry: false });
 
@@ -5466,8 +5752,8 @@
       if (typeof opts.onPollVideoReady === 'function' && curData?.path) {
         try {
           const fresh = await Promise.race([
-            opts.onPollVideoReady(curData.path),
-            new Promise((resolve) => setTimeout(() => resolve(null), 2500)),
+            opts.onPollVideoReady(curData.path, { quality: activeQuality }),
+            new Promise((resolve) => setTimeout(() => resolve(null), 5000)),
           ]);
           if (disposed || myToken !== streamRecoverToken || !mediaEl) {
             recoveryInFlight = false;
@@ -5489,6 +5775,7 @@
 
       const bustedUrl = appendStreamCacheBuster(freshSrc, ++streamReloadSeq);
       try { mediaEl.pause(); } catch {}
+      syncPlayBtnUi();
       mediaEl.src = bustedUrl;
       mediaEl.load();
       mediaEl.playbackRate = playbackRate;
@@ -5510,7 +5797,7 @@
         };
         const onMeta = () => finish();
         const onErr = () => finish();
-        const metaTimer = setTimeout(finish, Math.max(2500, stallWatchdogMs + 1000));
+        const metaTimer = setTimeout(finish, Math.max(5000, stallWatchdogMs + 2000));
         if (mediaEl.readyState >= 1) {
           finish();
           return;
@@ -5524,18 +5811,24 @@
       if (disposed || myToken !== streamRecoverToken || !mediaEl) return false;
 
       if (mediaEl.readyState < 1) {
+        try { mediaEl.pause(); } catch {}
+        syncPlayBtnUi();
         if (autoRecoveryAttempts >= 2) {
           manualReloadNeeded = true;
           showBufferPill('媒体流暂时无法连接', { spinner: false, showRetry: true });
         } else {
-          armSeekWatchdog(targetSec);
+          armSeekWatchdog(targetSec, Math.max(stallWatchdogMs, 4000));
         }
         return false;
       }
 
       const dur = getTotalDuration();
       const latestTarget =
-        lastSeekTargetSec !== null && Number.isFinite(lastSeekTargetSec) ? lastSeekTargetSec : targetSec;
+        lastSeekTargetSec !== null && Number.isFinite(lastSeekTargetSec)
+          ? lastSeekTargetSec
+          : recoveryAnchorSec !== null && Number.isFinite(recoveryAnchorSec)
+          ? recoveryAnchorSec
+          : targetSec;
       const clamped = dur > 0 ? Math.max(0, Math.min(dur, latestTarget)) : Math.max(0, latestTarget);
       try {
         mediaEl.currentTime = clamped;
@@ -5547,14 +5840,14 @@
         syncAnnotControlsUi();
         drawAnnotOverlay();
       }
-      armSeekWatchdog(clamped, Math.max(stallWatchdogMs + 900, 1800));
+      armSeekWatchdog(clamped, Math.max(stallWatchdogMs + 1500, 4500));
       if (wantPlay) {
         try {
           const p = mediaEl.play();
           if (p && typeof p.catch === 'function') p.catch(() => {});
         } catch {}
-        startPlayStallWatchdog();
       }
+      syncPlayBtnUi();
       return true;
     }
 
@@ -5563,6 +5856,7 @@
       const dur = getTotalDuration();
       const clamped = dur > 0 ? Math.max(0, Math.min(dur, targetSec)) : Math.max(0, targetSec);
       lastSeekTargetSec = clamped;
+      recoveryAnchorSec = clamped;
       if (isVideo && !scrubbingActive) {
         ensureTimeInScrubView(clamped, { mode: 'center' });
       }
@@ -8004,6 +8298,9 @@
 
     function showSpriteHoverPreview(hoverTimeSec, clientX, anchorRect) {
       if (!isVideo) return;
+      if (!spriteData && !spriteRequested && (curData?.lazyEnrich || activeQuality === 'fast')) {
+        void fetchSpriteAsync();
+      }
       const pop = hostEl.querySelector('.aw-media-sprite-pop');
       const stage = hostEl.querySelector('.aw-media-stage');
       if (!pop || !stage) return;
@@ -8147,7 +8444,9 @@
       manualReloadNeeded = false;
       recoveryInFlight = false;
       lastSeekTargetSec = null;
+      recoveryAnchorSec = null;
       streamRecoverToken += 1;
+      activeQuality = normalizeQuality(d.quality || activeQuality);
       gainEngine.resetElement();
       closeAllMediaPopovers({ immediate: true, includeAttachedScrub: true, includeDetachedScrub: true });
       try { annotResizeObs?.disconnect?.(); } catch {}
@@ -8156,7 +8455,12 @@
       waveDeck = null;
 
       const baseSrc = d.streamUrl || d.relStreamUrl || '';
-      const preloadMode = isLiveStream() ? 'metadata' : 'auto';
+      const preloadMode = isLiveStream() ? 'metadata' : d.preloadMode || (activeQuality === 'fast' ? 'metadata' : 'auto');
+      const curQMeta = MEDIA_QUALITY_TIERS[activeQuality] || MEDIA_QUALITY_TIERS.balanced;
+      const canSwitchQuality = Boolean(typeof opts.onSwitchMediaQuality === 'function' || typeof opts.onPollVideoReady === 'function');
+      const qualityBtnHtml = canSwitchQuality
+        ? `<button type="button" class="aw-media-quality-btn" data-aw-media-act="quality" data-quality="${curQMeta.id}" data-active="0" title="当前预览画质：${esc(curQMeta.label)}（点击切换极速 / 均衡 / 原画）"><span class="aw-quality-txt">${esc(curQMeta.shortLabel)}</span></button>`
+        : '';
       const chips = buildSpecChips(d);
       const hasStereo = Boolean(
         (waveform?.peaksR && waveform.peaksR.length) || Number(d?.audioMeta?.channels || 0) >= 2
@@ -8189,6 +8493,7 @@
               <div class="aw-media-tr-right">
                 <button type="button" class="aw-media-ctrl-btn" data-aw-media-act="vol" data-active="0" title="音量与 200% 无损增益">${MEDIA_ICONS.volume}</button>
                 <button type="button" class="aw-media-ctrl-btn" data-aw-doc-act="vspeed" data-active="${playbackRate !== 1 ? '1' : '0'}" title="切换播放倍速"><span class="aw-vspeed-txt">${formatRateLabel(playbackRate)}</span></button>
+                ${qualityBtnHtml}
                 <button type="button" class="aw-media-ctrl-btn" data-aw-doc-act="vloop" data-active="${loopEnabled ? '1' : '0'}" title="循环播放（有 A-B 选区时循环选区）">${MEDIA_ICONS.loop}</button>
                 <button type="button" class="aw-media-ctrl-btn" data-aw-media-act="marker" data-active="0" title="在当前时间点或 A-B 选区新建一条待发批注">${MEDIA_ICONS.marker}<span class="aw-media-btn-lbl">记入批注</span></button>
                 <div class="aw-media-send-split">
@@ -8363,6 +8668,7 @@
                   <button type="button" class="aw-media-zoom-reset-btn" data-aw-vid-zoom-reset="1" hidden title="点击、双击画面或按 0 恢复 1:1 原大小">${MEDIA_ICONS.zoomReset}<span>1:1 复原</span></button>
                   <button type="button" class="aw-media-ctrl-btn" data-aw-media-act="vol" data-active="0" title="音量与 200% 无损增益">${MEDIA_ICONS.volume}</button>
                   <button type="button" class="aw-media-ctrl-btn" data-aw-doc-act="vspeed" data-active="${playbackRate !== 1 ? '1' : '0'}" title="切换播放倍速"><span class="aw-vspeed-txt">${formatRateLabel(playbackRate)}</span></button>
+                  ${qualityBtnHtml}
                   <button type="button" class="aw-media-ctrl-btn" data-aw-doc-act="vloop" data-active="${loopEnabled ? '1' : '0'}" title="循环播放（有 A-B 选区时循环选区）">${MEDIA_ICONS.loop}</button>
                   <button type="button" class="aw-media-ctrl-btn" data-aw-vid-act="annotate-toggle" data-active="0" title="开启画面圈选与批注本">${MEDIA_ICONS.annotate}<span class="aw-media-btn-lbl">圈选批注</span></button>
                   <button type="button" class="aw-media-ctrl-btn" data-aw-vid-act="tools-menu" data-active="0" title="画面工具（同步波形 / 棋盘格 / 1:1 复原 / 复制与保存帧）">${MEDIA_ICONS.tools}<span class="aw-media-btn-lbl">工具</span>${MEDIA_ICONS.chevronDown}</button>
@@ -8501,8 +8807,10 @@
           autoRecoveryAttempts = 0;
           manualReloadNeeded = false;
           lastSeekTargetSec = null;
+          recoveryAnchorSec = null;
           lastPlayProgressSec = getEffectiveTime();
           lastPlayProgressAt = Date.now();
+          lastPlayBufferedEnd = getBufferedEndAround(lastPlayProgressSec);
           onMediaSeekOrTime();
         });
         const onMediaWaitingOrStalled = () => {
@@ -8541,6 +8849,19 @@
         mediaEl.addEventListener('loadedmetadata', () => {
           if (disposed || !mediaEl) return;
           hadLoadedOnce = true;
+          if (pendingQualityResume) {
+            const resumeJob = pendingQualityResume;
+            pendingQualityResume = null;
+            const dur = getTotalDuration();
+            const clamped = dur > 0 ? Math.max(0, Math.min(dur, resumeJob.sec)) : Math.max(0, resumeJob.sec);
+            try { mediaEl.currentTime = clamped; } catch {}
+            if (resumeJob.play) {
+              try {
+                const p = mediaEl.play();
+                if (p && typeof p.catch === 'function') p.catch(() => {});
+              } catch {}
+            }
+          }
           syncTimeUi();
           syncScrubZoomUi();
           syncScrubUi();
@@ -8568,7 +8889,7 @@
             recoveryInFlight = true;
             void (async () => {
               try {
-                const fresh = await opts.onPollVideoReady(curData.path);
+                const fresh = await opts.onPollVideoReady(curData.path, { quality: activeQuality });
                 if (disposed || !mediaEl) return;
                 const freshUrl = String(fresh?.streamUrl || fresh?.relStreamUrl || '');
                 if (fresh?.ok && fresh.ready !== false && freshUrl && freshUrl !== curSrcBefore) {
@@ -9697,7 +10018,12 @@
       syncAllAnnotationViews();
       syncFsToolbarUi();
 
-      // Background async enrichments (let <video> grab moov/first GOP before heavy ffmpeg sprite extraction)
+      hostEl.querySelector('[data-aw-media-act="quality"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openQualityPopover(e.currentTarget);
+      });
+
+      // Background async enrichments (let <video> finish initial buffering before background sprite extraction)
       const canClientAudioWave =
         isAudio &&
         !waveform &&
@@ -9711,22 +10037,26 @@
         const startVideoEnrich = () => {
           if (disposed || enrichStarted) return;
           enrichStarted = true;
+          const deferMs = activeQuality === 'high' ? 800 : 1200;
           const deferTimer = setTimeout(() => {
             if (disposed) return;
-            void fetchSpriteAsync();
+            // In 'fast' tier, sprite extraction is strictly lazy on first scrub-bar hover
+            if (!curData?.lazyEnrich && activeQuality !== 'fast') {
+              void fetchSpriteAsync();
+            }
             if (videoWaveOpen && hasAudioTrack && !waveform) {
               void fetchWaveformAsync();
             }
-          }, 220);
+          }, deferMs);
           if (typeof deferTimer?.unref === 'function') deferTimer.unref();
         };
-        if (!mediaEl || mediaEl.readyState >= 2) {
+        if (!mediaEl || mediaEl.readyState >= 3) {
           startVideoEnrich();
         } else {
-          const enrichFallback = setTimeout(startVideoEnrich, 1200);
+          const enrichFallback = setTimeout(startVideoEnrich, 2600);
           if (typeof enrichFallback?.unref === 'function') enrichFallback.unref();
           mediaEl.addEventListener(
-            'loadeddata',
+            'canplay',
             () => {
               clearTimeout(enrichFallback);
               startVideoEnrich();
@@ -9783,7 +10113,7 @@
     async function pollOnce() {
       if (disposed || typeof opts.onPollVideoReady !== 'function') return;
       try {
-        const next = await opts.onPollVideoReady(curData.path);
+        const next = await opts.onPollVideoReady(curData.path, { quality: activeQuality });
         if (disposed) return;
         if (!next || !next.ok) {
           renderFallbackCard(next?.error || '媒体准备失败');
@@ -9806,6 +10136,9 @@
 
     // Close popovers on outside click
     const onDocClick = (e) => {
+      if (qualityPopEl && !qualityPopEl.contains(e.target) && !e.target?.closest?.('[data-aw-media-act="quality"]')) {
+        closeQualityPopover();
+      }
       if (volPopOpen && !(volPopEl && volPopEl.contains(e.target)) && !e.target?.closest?.('[data-aw-media-act="vol"]')) {
         closeVolumePopover();
       }
@@ -10227,11 +10560,15 @@
         renderAnnotationNotebook();
       },
       sendPendingAnnotationsToAi,
+      getQuality: () => activeQuality,
+      switchQuality: (q) => switchMediaQuality(q),
       reloadStream: (optsArg = {}) => recoverStalledMediaStream('api_reload', { resetAttempts: true, ...optsArg }),
       getAnnotationsSnapshot: () => JSON.parse(JSON.stringify(annotations)),
       getDebugState: () => ({
         format: curData.format,
         ready: curData.ready,
+        quality: activeQuality,
+        recoveryAnchorSec,
         zoom: waveDeck?.getZoom?.() || 1,
         videoWaveOpen,
         videoBackdrop,

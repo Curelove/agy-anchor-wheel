@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   canonicalKey,
+  isBlockedUncPath,
   isSensitiveFilePath,
   normalizeFilePath,
   resolveSafeDirPath,
@@ -48,9 +49,9 @@ export function listDirectoryDirectFiles(rawDirPath, { maxFiles = MAX_DIR_FILES,
     };
   }
 
-  let dirents;
+  let dirHandle;
   try {
-    dirents = fs.readdirSync(safe.dirPath, { withFileTypes: true });
+    dirHandle = fs.opendirSync(safe.dirPath);
   } catch (err) {
     return {
       ok: false,
@@ -66,40 +67,54 @@ export function listDirectoryDirectFiles(rawDirPath, { maxFiles = MAX_DIR_FILES,
     };
   }
 
+  const MAX_DIR_SCAN_ENTRIES = 5000;
   const validFiles = [];
   let skippedSubdirCount = 0;
+  let scannedEntries = 0;
+  let hitScanBudget = false;
 
-  for (const ent of dirents) {
-    if (isIgnoredDirEntryName(ent.name)) continue;
-    const full = path.join(safe.dirPath, ent.name);
-    if (ent.isDirectory()) {
-      skippedSubdirCount++;
-      continue;
-    }
-    if (ent.isSymbolicLink()) {
-      try {
-        const st = fs.statSync(full);
-        if (st.isDirectory()) {
-          skippedSubdirCount++;
-          continue;
-        }
-        if (!st.isFile()) continue;
-        if (!resolveSafeReadPath(full).ok) continue;
-      } catch {
+  try {
+    let ent;
+    while ((ent = dirHandle.readSync()) !== null) {
+      if (scannedEntries >= MAX_DIR_SCAN_ENTRIES) {
+        hitScanBudget = true;
+        break;
+      }
+      scannedEntries++;
+      if (isIgnoredDirEntryName(ent.name)) continue;
+      const full = path.join(safe.dirPath, ent.name);
+      if (isBlockedUncPath(full) || isSensitiveFilePath(full)) continue;
+      if (ent.isDirectory()) {
+        skippedSubdirCount++;
         continue;
       }
-    } else if (!ent.isFile()) {
-      continue;
+      if (ent.isSymbolicLink()) {
+        try {
+          const rp = fs.realpathSync(full);
+          if (isBlockedUncPath(rp) || isSensitiveFilePath(rp)) continue;
+          const st = fs.statSync(rp);
+          if (st.isDirectory()) {
+            skippedSubdirCount++;
+            continue;
+          }
+          if (!st.isFile()) continue;
+        } catch {
+          continue;
+        }
+      } else if (!ent.isFile()) {
+        continue;
+      }
+      validFiles.push({ path: full, name: ent.name });
     }
-    if (isSensitiveFilePath(full)) continue;
-    validFiles.push({ path: full, name: ent.name });
+  } finally {
+    try { dirHandle.closeSync(); } catch {}
   }
 
   validFiles.sort((a, b) => NATURAL_COLLATOR.compare(a.name, b.name));
 
   const safeLimit = Math.max(1, Math.min(500, Math.round(Number(maxFiles) || MAX_DIR_FILES)));
   const totalFiles = validFiles.length;
-  const truncated = totalFiles > safeLimit;
+  const truncated = hitScanBudget || totalFiles > safeLimit;
   const sliced = validFiles.slice(0, safeLimit);
 
   if (includeStats) {
@@ -376,6 +391,9 @@ export function buildNavContext({
       const links = backlinkIndex.getLinksForFile(cleanNode);
       for (const o of links?.outlinks || []) {
         if (!o?.exists || !o.resolvedPath) continue;
+        if (o.category === 'blocked_sensitive' || o.category === 'blocked_unc_or_device' || o.category === 'permission_denied') {
+          continue;
+        }
         upsertItem({
           path: o.resolvedPath,
           title: o.label || readTitleQuick(o.resolvedPath),
@@ -440,7 +458,7 @@ export function buildNavContext({
   });
 
   let currentTitle = normActive ? readTitleQuick(normActive) : '';
-  if (normActive && !activeIsDir && backlinkIndex && /\.(?:md|mdx)$/i.test(normActive)) {
+  if (normActive && !activeIsDir && backlinkIndex && /\.(?:md|mdx|markdown)$/i.test(normActive)) {
     const linksInfo = backlinkIndex.getLinksForFile(normActive);
     if (linksInfo?.title) currentTitle = linksInfo.title;
   }

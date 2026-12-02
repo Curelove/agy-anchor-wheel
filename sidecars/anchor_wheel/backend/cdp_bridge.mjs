@@ -390,6 +390,8 @@ export class CdpBridge {
 
   start(pollIntervalMs = 3000) {
     if (this.running) return;
+    this._stopped = false;
+    this._lifecycleEpoch = (this._lifecycleEpoch || 0) + 1;
     this.running = true;
     void this.tick();
     this.timer = setInterval(() => {
@@ -399,6 +401,8 @@ export class CdpBridge {
   }
 
   async stop() {
+    this._stopped = true;
+    this._lifecycleEpoch = (this._lifecycleEpoch || 0) + 1;
     this.running = false;
     if (this.timer) {
       clearInterval(this.timer);
@@ -726,8 +730,30 @@ export class CdpBridge {
       case 'getEditHistory':
         if (!this.editService) return { ok: false, error: 'Edit service unavailable' };
         return this.editService.getEditHistory({ path: req.path || '', limit: req.limit || 20 });
-      case 'renderDocument':
-        return renderDocument(req.path || '', { snippetOnly: Boolean(req.snippetOnly) });
+      case 'renderDocument': {
+        const targetPath = req.path || '';
+        const wsRoots = Array.isArray(req.workspaceRoots) ? req.workspaceRoots : [];
+        if (/\.(?:md|mdx|markdown)$/i.test(targetPath)) {
+          if (wsRoots.length) this.backlinkIndex.updateConfig({ workspaceRoots: wsRoots });
+          await this.backlinkIndex.ensureFreshAsync({ maxWaitMs: 120 });
+        }
+        return renderDocument(targetPath, {
+          snippetOnly: Boolean(req.snippetOnly),
+          backlinkIndex: this.backlinkIndex,
+          workspaceRoots: wsRoots,
+        });
+      }
+      case 'resolveMdRef': {
+        const wsRoots = Array.isArray(req.workspaceRoots) ? req.workspaceRoots : [];
+        if (wsRoots.length) this.backlinkIndex.updateConfig({ workspaceRoots: wsRoots });
+        this.backlinkIndex.scheduleBackgroundRescan({ force: false });
+        const ref = this.backlinkIndex.resolveReference(req.sourcePath || '', req.rawTarget || '', {
+          kind: req.kind || 'inline_path',
+          label: req.label || '',
+          workspaceRoots: wsRoots,
+        });
+        return { ok: true, ref };
+      }
       case 'renderSlidesHiRes':
         return renderSlidesWithLocalEngine(req.path || '', {
           dataDir: this.stateStore?.dataDir,
@@ -736,13 +762,15 @@ export class CdpBridge {
       case 'probeVideo':
       case 'probeMedia': {
         if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
-        return this.videoService.inspectMediaCompatibility(req.path || '');
+        const quality = req.quality || this.stateStore.getSettings().mediaPreviewQuality || 'balanced';
+        return this.videoService.inspectMediaCompatibility(req.path || '', { quality });
       }
       case 'prepareVideo':
       case 'prepareMedia': {
         if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
         const targetPath = req.path || '';
         const isAud = isAudioFilePath(targetPath);
+        const quality = req.quality || this.stateStore.getSettings().mediaPreviewQuality || 'balanced';
         const cachedPoster =
           !isAud && this.previewService?.getCachedVideoPosterDataUrl
             ? this.previewService.getCachedVideoPosterDataUrl(targetPath)
@@ -750,6 +778,7 @@ export class CdpBridge {
         const res = await this.videoService.prepareMedia(targetPath, {
           mediaBaseUrl: this.getMediaBaseUrl?.() || '',
           posterDataUrl: String(cachedPoster || ''),
+          quality,
         });
         if (!isAud && res?.ok && !res.posterDataUrl && this.previewService) {
           const hasAlpha = Boolean(res.hasAlpha || res.videoMeta?.hasAlpha);
@@ -780,12 +809,18 @@ export class CdpBridge {
       }
       case 'getMediaWaveform': {
         if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
-        return this.videoService.getWaveform(req.path || '', { buckets: Number(req.buckets) || 960 });
+        const quality = req.quality || this.stateStore.getSettings().mediaPreviewQuality || 'balanced';
+        return this.videoService.getWaveform(req.path || '', {
+          buckets: Number(req.buckets) || 0,
+          quality,
+        });
       }
       case 'getVideoSprite': {
         if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
+        const quality = req.quality || this.stateStore.getSettings().mediaPreviewQuality || 'balanced';
         return this.videoService.getVideoSprite(req.path || '', {
           mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+          quality,
         });
       }
       case 'captureVideoFrame': {
@@ -798,9 +833,11 @@ export class CdpBridge {
           tag: typeof req.tag === 'string' ? req.tag : '',
         });
       }
-      case 'readMediaBlob':
+      case 'readMediaBlob': {
         if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
-        return this.videoService.readMediaBlob(req.path || '', { mode: req.mode || '' });
+        const quality = req.quality || this.stateStore.getSettings().mediaPreviewQuality || 'balanced';
+        return this.videoService.readMediaBlob(req.path || '', { mode: req.mode || '', quality });
+      }
       case 'loadMediaAnnotations':
         if (!this.annotationStore) return { ok: false, error: 'Annotation store unavailable' };
         return this.annotationStore.loadForFile(req.path || '', { mediaKind: req.mediaKind || '' });
@@ -981,8 +1018,13 @@ export class CdpBridge {
     return true;
   }
 
-  async _attachTarget(target) {
+  async _attachTarget(target, expectedEpoch = null) {
+    if (this._stopped || (expectedEpoch !== null && expectedEpoch !== (this._lifecycleEpoch || 0))) return false;
     const session = await MiniCdpSession.connect(target.webSocketDebuggerUrl);
+    if (this._stopped || (expectedEpoch !== null && expectedEpoch !== (this._lifecycleEpoch || 0))) {
+      try { session.close(); } catch {}
+      return false;
+    }
     const entry = {
       id: target.id,
       session,
@@ -1132,6 +1174,11 @@ export class CdpBridge {
       }
 
       const ok = await this._authorizeEntry(entry, target.url);
+      if (this._stopped || (expectedEpoch !== null && expectedEpoch !== (this._lifecycleEpoch || 0))) {
+        this._revokeEntry(entry, { removeBinding: true });
+        try { session.close(); } catch {}
+        return false;
+      }
       if (!ok) {
         const cooldownMs =
           entry.lastAuthReason === 'missing_workbench_landmark'
@@ -1169,7 +1216,8 @@ export class CdpBridge {
   }
 
   async tick() {
-    if (this.tickInFlight) return;
+    if (this.tickInFlight || this._stopped) return;
+    const myEpoch = this._lifecycleEpoch || 0;
     this.tickInFlight = true;
     try {
       const port = readDevToolsPort(this.portFilePath);
@@ -1194,6 +1242,7 @@ export class CdpBridge {
         this.lastError = `Port ${port} unreachable`;
         return;
       }
+      if (this._stopped || myEpoch !== (this._lifecycleEpoch || 0)) return;
 
       const eligible = (Array.isArray(pages) ? pages.slice(0, MAX_DISCOVERED_TARGETS) : []).filter((t) =>
         isEligibleAntigravityTarget(t, port)
@@ -1209,6 +1258,7 @@ export class CdpBridge {
 
       const now = Date.now();
       for (const target of eligible) {
+        if (this._stopped || myEpoch !== (this._lifecycleEpoch || 0)) return;
         if (this.sessions.has(target.id)) continue;
         const rej = this.rejectedTargets.get(target.id);
         const cooldownMs = Number(rej?.cooldownMs || REJECTED_TARGET_COOLDOWN_MS);
@@ -1216,7 +1266,7 @@ export class CdpBridge {
           continue;
         }
         try {
-          const attached = await this._attachTarget(target);
+          const attached = await this._attachTarget(target, myEpoch);
           if (attached) this.lastError = '';
         } catch (err) {
           this.lastError = String(err?.message || err);

@@ -266,9 +266,21 @@ body {
 }
 
 .aw-md-file-link[data-dead="1"],
-.aw-md-file-chip[data-dead="1"] {
-  color: var(--aw-danger);
-  text-decoration-style: wavy;
+.aw-md-file-chip[data-dead="1"],
+.aw-md-ref-unopenable {
+  color: var(--aw-fg-muted);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px dashed color-mix(in srgb, var(--aw-fg-muted) 56%, transparent);
+  border-radius: 2px;
+  padding: 0 3px;
+  text-decoration: none;
+}
+
+.aw-md-ref-unopenable:hover {
+  color: var(--aw-fg);
+  border-bottom-color: var(--aw-accent);
+  background: color-mix(in srgb, var(--aw-fg-muted) 10%, transparent);
 }
 
 .aw-md-codewrap {

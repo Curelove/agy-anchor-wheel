@@ -947,7 +947,10 @@
     if (wantDir) {
       doc = await apiPost('/api/dir/list', { path: rawPath });
     } else if (isMediaStudioFile) {
-      const prepared = await apiPost('/api/media/prepare', { path: rawPath });
+      const prepared = await apiPost('/api/media/prepare', {
+        path: rawPath,
+        quality: state.settings?.mediaPreviewQuality || 'balanced',
+      });
       if (prepared?.ok) {
         doc = { ...prepared, isRichDoc: true, isBinary: true };
       } else {
@@ -1047,7 +1050,7 @@
     if (
       !resolvedIsDir &&
       state.settings?.autoAnchorSummaryMd &&
-      /\.(md|mdx)$/i.test(resolvedPath) &&
+      /\.(md|mdx|markdown)$/i.test(resolvedPath) &&
       (state.currentLinks.outlinks?.length || 0) >= 3 &&
       !findGroupByChildOrAnchor(resolvedPath)
     ) {
@@ -1107,10 +1110,48 @@
           void apiPost('/api/settings', { settings: { richDocPaperMode: Boolean(nextPaper) } });
         },
         onRequestHiRes: (p) => apiPost('/api/doc/render-hires', { path: p || doc.path }),
-        onPollVideoReady: isMediaFormat ? (p) => apiPost('/api/media/prepare', { path: p || doc.path }) : null,
-        onReadMediaBlob: isMediaFormat ? (p, mode) => apiPost('/api/media/blob', { path: p || doc.path, mode: mode || '' }) : null,
-        onFetchWaveform: isMediaFormat ? (p) => apiPost('/api/media/waveform', { path: p || doc.path }) : null,
-        onFetchVideoSprite: doc.format === 'video' ? (p) => apiPost('/api/media/sprite', { path: p || doc.path }) : null,
+        mediaPreviewQuality: state.settings?.mediaPreviewQuality || 'balanced',
+        onSwitchMediaQuality: isMediaFormat
+          ? (p, q) => apiPost('/api/media/prepare', { path: p || doc.path, quality: q })
+          : null,
+        onSaveDefaultMediaQuality: isMediaFormat
+          ? (q) => {
+              state.settings = { ...(state.settings || {}), mediaPreviewQuality: q };
+              void apiPost('/api/settings', { settings: { mediaPreviewQuality: q } });
+              const lbl = q === 'fast' ? '极速流畅' : q === 'high' ? '原画高保真' : '均衡标准';
+              showToast(`已将「${lbl}」设为全局默认音视频预览画质`);
+            }
+          : null,
+        onPollVideoReady: isMediaFormat
+          ? (p, qOpts) =>
+              apiPost('/api/media/prepare', {
+                path: p || doc.path,
+                quality: qOpts?.quality || state.settings?.mediaPreviewQuality || 'balanced',
+              })
+          : null,
+        onReadMediaBlob: isMediaFormat
+          ? (p, mode) =>
+              apiPost('/api/media/blob', {
+                path: p || doc.path,
+                mode: mode || '',
+                quality: state.settings?.mediaPreviewQuality || 'balanced',
+              })
+          : null,
+        onFetchWaveform: isMediaFormat
+          ? (p, qOpts) =>
+              apiPost('/api/media/waveform', {
+                path: p || doc.path,
+                quality: qOpts?.quality || state.settings?.mediaPreviewQuality || 'balanced',
+              })
+          : null,
+        onFetchVideoSprite:
+          doc.format === 'video'
+            ? (p, qOpts) =>
+                apiPost('/api/media/sprite', {
+                  path: p || doc.path,
+                  quality: qOpts?.quality || state.settings?.mediaPreviewQuality || 'balanced',
+                })
+            : null,
         onCaptureVideoFrame: doc.format === 'video' ? (payload) => apiPost('/api/media/capture-frame', payload) : null,
         onLoadAnnotations: isMediaFormat
           ? (p, kind) => apiPost('/api/media/annotations/load', { path: p || doc.path, mediaKind: kind || doc.format })
@@ -1357,16 +1398,101 @@
       return;
     }
 
-    const isMd = /\.(md|mdx)$/i.test(doc.path);
+    const isMd = /\.(md|mdx|markdown)$/i.test(doc.path);
     if (isMd) {
+      const refMap = {};
+      for (const o of state.currentLinks?.outlinks || []) {
+        const k = String(o?.rawTarget || '').trim();
+        if (k && (!refMap[k] || (o.openable && !refMap[k].openable))) refMap[k] = o;
+      }
+      const hasRefMap = Object.keys(refMap).length > 0;
       const deadSet = new Set(
         (state.currentLinks?.outlinks || []).filter((o) => !o.exists).map((o) => o.rawTarget)
       );
-      els.reader.innerHTML = `<article class="aw-md-doc">${window.AnchorWheelMarkdown.renderMarkdown(doc.text, { deadSet })}</article>`;
+      els.reader.innerHTML = `<article class="aw-md-doc">${window.AnchorWheelMarkdown.renderMarkdown(doc.text, {
+        deadSet,
+        refMap: hasRefMap ? refMap : null,
+      })}</article>`;
+
+      const openResolvedLocalRef = (refInfo, { background = false, replaceCurrent = false } = {}) => {
+        const target = refInfo?.resolvedPath || '';
+        if (!target) return;
+        const lineStart = refInfo.lineStart || null;
+        const isDirectory = Boolean(refInfo.isDirectory);
+        if (replaceCurrent) {
+          void openFile(target, { lineStart, isDirectory });
+          return;
+        }
+        const rel = findGroupByChildOrAnchor(state.activeTabPath);
+        if (background) {
+          const grpId = rel ? rel.group.id : getActiveGroup()?.id;
+          if (grpId) {
+            void adoptAndOpen(target, grpId, { openInForeground: false, isDirectory });
+          } else {
+            const targetKey = normKey(target);
+            if (!state.tabs.some((t) => normKey(t.path) === targetKey)) {
+              state.tabs.push({ path: target, title: baseName(target), isDirectory });
+            }
+            renderTabsBar();
+            showToast(`已后台新建标签：${baseName(target)}`);
+          }
+          return;
+        }
+        if (rel) {
+          void adoptAndOpen(target, rel.group.id, { openInForeground: true, lineStart, isDirectory });
+        } else {
+          void openFile(target, { inNewTab: true, lineStart, isDirectory });
+        }
+      };
+
+      const activateMdRef = async (linkEl, { background = false, replaceCurrent = false } = {}) => {
+        const rawRef = linkEl.getAttribute('data-aw-ref-key') || linkEl.getAttribute('data-aw-link') || '';
+        const kind = linkEl.getAttribute('data-aw-ref-kind') || 'inline_path';
+        if (!rawRef) return;
+        let info = refMap[rawRef] || null;
+        try {
+          const live = await apiPost('/api/md/resolve-ref', {
+            sourcePath: state.activeTabPath,
+            rawTarget: rawRef,
+            kind,
+            workspaceRoots: state.workspaceRoots || [],
+          });
+          if (live?.ok && live.ref) {
+            info = live.ref;
+            refMap[rawRef] = info;
+          }
+        } catch {}
+        if (info && info.openable && info.resolvedPath) {
+          openResolvedLocalRef(info, { background, replaceCurrent });
+          return;
+        }
+        if (info && !info.openable && window.AnchorWheelDocViewer?.openRefDiagnosticPopover) {
+          window.AnchorWheelDocViewer.openRefDiagnosticPopover(document, linkEl, info, {
+            onOpenLocalRef: (ri, ao) => openResolvedLocalRef(ri, { background: Boolean(ao?.background) }),
+            onOpenExternal: async (p) => {
+              const r = await apiPost('/api/file/open-external', { path: p });
+              if (r?.ok) showToast('已调用系统默认应用打开');
+              else showToast(`外部打开失败：${r?.error || '未知错误'}`);
+            },
+            onRevealPath: (p, rOpts) => void revealInSystemExplorerUi(p, rOpts || {}),
+            onSearchFileName: (name) =>
+              fileFinder?.open?.({ query: name, category: 'all', theme: state.settings?.theme || 'auto' }),
+            onNotify: (msg) => showToast(msg),
+            themeHost: document.documentElement,
+          });
+          return;
+        }
+        const resolved = resolveRelativeTarget(rawRef, state.activeTabPath);
+        if (!resolved.target) return;
+        openResolvedLocalRef(
+          { resolvedPath: resolved.target, lineStart: resolved.lineStart, isDirectory: false },
+          { background, replaceCurrent }
+        );
+      };
 
       // Bind non-overwriting link click, middle-click background queue, and dragstart
-      for (const linkEl of els.reader.querySelectorAll('[data-aw-link]')) {
-        const rawRef = linkEl.getAttribute('data-aw-link');
+      for (const linkEl of els.reader.querySelectorAll('[data-aw-link], [data-aw-ref-key]')) {
+        const rawRef = linkEl.getAttribute('data-aw-ref-key') || linkEl.getAttribute('data-aw-link');
         linkEl.addEventListener('dragstart', (ev) => {
           state.dragPayload = rawRef;
           ev.dataTransfer?.setData('text/aw-link', rawRef);
@@ -1374,41 +1500,16 @@
         });
         linkEl.addEventListener('click', (ev) => {
           ev.preventDefault();
-          const resolved = resolveRelativeTarget(rawRef, state.activeTabPath);
-          if (!resolved.target) return;
-          if (ev.altKey) {
-            // Alt+Click intentionally replaces in current view without adopting
-            void openFile(resolved.target, { lineStart: resolved.lineStart });
-            return;
-          }
-          const rel = findGroupByChildOrAnchor(state.activeTabPath);
-          if (rel) {
-            void adoptAndOpen(resolved.target, rel.group.id, {
-              openInForeground: true,
-              lineStart: resolved.lineStart,
-            });
-          } else {
-            void openFile(resolved.target, { inNewTab: true, lineStart: resolved.lineStart });
-          }
+          void activateMdRef(linkEl, {
+            background: Boolean(ev.ctrlKey || ev.metaKey),
+            replaceCurrent: Boolean(ev.altKey),
+          });
         });
         linkEl.addEventListener('auxclick', (ev) => {
           if (ev.button !== 1) return;
           ev.preventDefault();
           ev.stopPropagation();
-          const resolved = resolveRelativeTarget(rawRef, state.activeTabPath);
-          if (!resolved.target) return;
-          const rel = findGroupByChildOrAnchor(state.activeTabPath);
-          const grpId = rel ? rel.group.id : getActiveGroup()?.id;
-          if (grpId) {
-            void adoptAndOpen(resolved.target, grpId, { openInForeground: false });
-          } else {
-            const targetKey = normKey(resolved.target);
-            if (!state.tabs.some((t) => normKey(t.path) === targetKey)) {
-              state.tabs.push({ path: resolved.target, title: baseName(resolved.target) });
-            }
-            renderTabsBar();
-            showToast(`已后台新建标签：${baseName(resolved.target)}`);
-          }
+          void activateMdRef(linkEl, { background: true });
         });
       }
 
@@ -1623,23 +1724,103 @@
           ? out.filter(
               (o) =>
                 String(o.label || '').toLowerCase().includes(q) ||
-                String(o.resolvedPath || '').toLowerCase().includes(q)
+                String(o.resolvedPath || '').toLowerCase().includes(q) ||
+                String(o.rawTarget || '').toLowerCase().includes(q) ||
+                String(o.badge || '').toLowerCase().includes(q)
             )
           : out;
         bodyEl.innerHTML = filtered.length
           ? filtered
-              .map(
-                (o) => `
-              <button type="button" class="aw-link-row" data-jump-path="${window.AnchorWheelMarkdown.esc(o.resolvedPath)}" data-jump-line="${o.lineStart || ''}" data-jump-dir="${o.isDirectory ? '1' : '0'}" ${o.exists ? '' : 'disabled'}>
+              .map((o, idx) => {
+                const isOpenable = o.openable !== undefined ? Boolean(o.openable) : Boolean(o.exists);
+                const badgeText = isOpenable
+                  ? `${o.badge && o.badge !== '文档' && o.badge !== '文本/代码' ? `${o.badge} · ` : ''}L${o.line}`
+                  : o.badge || '文件不存在';
+                const subText = isOpenable
+                  ? o.resolvedPath || o.rawTarget
+                  : o.reasonTitle || o.resolvedPath || o.rawTarget;
+                return `
+              <button type="button" class="aw-link-row" data-out-idx="${idx}" data-aw-openable="${isOpenable ? '1' : '0'}" title="${window.AnchorWheelMarkdown.esc(o.reasonDetail || o.resolvedPath || o.rawTarget || '')}">
                 <div class="aw-link-row-top">
-                  <span class="aw-link-row-title">${window.AnchorWheelMarkdown.esc(o.label || baseName(o.resolvedPath))}</span>
-                  <span class="aw-link-row-badge" data-dead="${o.exists ? '0' : '1'}">${o.exists ? `L${o.line}` : '路径不存在'}</span>
+                  <span class="aw-link-row-title">${window.AnchorWheelMarkdown.esc(o.label || baseName(o.resolvedPath || o.rawTarget))}</span>
+                  <span class="aw-link-row-badge" data-dead="${isOpenable ? '0' : '1'}">${window.AnchorWheelMarkdown.esc(badgeText)}</span>
                 </div>
-                <div class="aw-link-row-snippet">${window.AnchorWheelMarkdown.esc(o.resolvedPath)}</div>
-              </button>`
-              )
+                <div class="aw-link-row-snippet">${window.AnchorWheelMarkdown.esc(subText)}</div>
+              </button>`;
+              })
               .join('')
           : `<div class="aw-link-row-snippet">${out.length ? '无匹配的链接记录。' : '当前文档内暂无本地文件链接。'}</div>`;
+
+        for (const outBtn of bodyEl.querySelectorAll('[data-out-idx]')) {
+          const idx = Number(outBtn.getAttribute('data-out-idx'));
+          const o = filtered[idx];
+          if (!o) continue;
+          outBtn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            const isOpenable = o.openable !== undefined ? Boolean(o.openable) : Boolean(o.exists);
+            if (isOpenable && o.resolvedPath) {
+              closePopover();
+              const rel = findGroupByChildOrAnchor(state.activeTabPath);
+              if (rel) {
+                void adoptAndOpen(o.resolvedPath, rel.group.id, {
+                  openInForeground: true,
+                  lineStart: o.lineStart || null,
+                  isDirectory: Boolean(o.isDirectory),
+                });
+              } else {
+                void openFile(o.resolvedPath, {
+                  inNewTab: true,
+                  lineStart: o.lineStart || null,
+                  isDirectory: Boolean(o.isDirectory),
+                });
+              }
+              return;
+            }
+            let liveInfo = o;
+            try {
+              const live = await apiPost('/api/md/resolve-ref', {
+                sourcePath: state.activeTabPath,
+                rawTarget: o.rawTarget || o.resolvedPath || '',
+                kind: o.kind || 'inline_path',
+                workspaceRoots: state.workspaceRoots || [],
+              });
+              if (live?.ok && live.ref) liveInfo = live.ref;
+            } catch {}
+            if (liveInfo.openable && liveInfo.resolvedPath) {
+              closePopover();
+              void openFile(liveInfo.resolvedPath, {
+                inNewTab: true,
+                lineStart: liveInfo.lineStart || null,
+                isDirectory: Boolean(liveInfo.isDirectory),
+              });
+              return;
+            }
+            if (window.AnchorWheelDocViewer?.openRefDiagnosticPopover) {
+              window.AnchorWheelDocViewer.openRefDiagnosticPopover(document, outBtn, liveInfo, {
+                onOpenLocalRef: (ri) => {
+                  closePopover();
+                  void openFile(ri.resolvedPath, {
+                    inNewTab: true,
+                    lineStart: ri.lineStart || null,
+                    isDirectory: Boolean(ri.isDirectory),
+                  });
+                },
+                onOpenExternal: async (p) => {
+                  const r = await apiPost('/api/file/open-external', { path: p });
+                  if (r?.ok) showToast('已调用系统默认应用打开');
+                  else showToast(`外部打开失败：${r?.error || '未知错误'}`);
+                },
+                onRevealPath: (p, rOpts) => void revealInSystemExplorerUi(p, rOpts || {}),
+                onSearchFileName: (name) => {
+                  closePopover();
+                  fileFinder?.open?.({ query: name, category: 'all', theme: state.settings?.theme || 'auto' });
+                },
+                onNotify: (msg) => showToast(msg),
+                themeHost: document.documentElement,
+              });
+            }
+          });
+        }
       }
 
       for (const rowBtn of bodyEl.querySelectorAll('[data-jump-path]')) {

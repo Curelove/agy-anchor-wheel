@@ -152,6 +152,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   richDocPaperMode: false,
   mediaPreviewEnabled: true,
   mediaPreviewStrategy: 'auto_yield', // 'auto_yield' | 'always_plugin' | 'manual_only'
+  mediaPreviewQuality: 'balanced', // 'fast' | 'balanced' | 'high'
   categoryRules: DEFAULT_CATEGORY_RULES,
   scanWorkspace: true,
   scanArtifacts: true,
@@ -186,6 +187,7 @@ const VALID_THEMES = new Set(['auto', 'obsidian', 'warm', 'crystal', 'alabaster'
 const VALID_PANEL_SCOPES = new Set(['controls_only', 'full_panel']);
 const VALID_SECTORS = new Set([4, 6, 8]);
 const VALID_DOC_STRATEGIES = new Set(['auto_yield', 'always_plugin', 'manual_only']);
+const VALID_MEDIA_QUALITIES = new Set(['fast', 'balanced', 'high']);
 const VALID_FS_CONTROL_MODES = new Set(['side_strip', 'bottom_bar']);
 const VALID_FS_STRIP_SIDES = new Set(['bottom', 'top', 'left', 'right']);
 const VALID_MEDIA_SEEK_UNITS = new Set(['frames', 'seconds']);
@@ -586,6 +588,7 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   if (typeof src.richDocPaperMode === 'boolean') next.richDocPaperMode = src.richDocPaperMode;
   if (typeof src.mediaPreviewEnabled === 'boolean') next.mediaPreviewEnabled = src.mediaPreviewEnabled;
   if (VALID_DOC_STRATEGIES.has(src.mediaPreviewStrategy)) next.mediaPreviewStrategy = src.mediaPreviewStrategy;
+  if (VALID_MEDIA_QUALITIES.has(src.mediaPreviewQuality)) next.mediaPreviewQuality = src.mediaPreviewQuality;
   if (Array.isArray(src.categoryRules)) {
     next.categoryRules = sanitizeCategoryRules(src.categoryRules, next.categoryRules);
   }
@@ -974,8 +977,9 @@ export class StateStore {
         clearTimeout(this._saveTimer);
         this._saveTimer = null;
       }
-      this._sessionsDirty = false;
+      this._sessionsDirty = true;
       atomicWriteJson(this.sessionsFile, this.sessions);
+      this._sessionsDirty = false;
       return;
     }
     this._sessionsDirty = true;
@@ -983,10 +987,12 @@ export class StateStore {
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null;
       if (!this._sessionsDirty) return;
-      this._sessionsDirty = false;
       try {
         atomicWriteJson(this.sessionsFile, this.sessions);
-      } catch {}
+        this._sessionsDirty = false;
+      } catch {
+        // Keep _sessionsDirty = true so subsequent flush/save retries persistence
+      }
     }, SESSION_DEBOUNCE_MS);
     this._saveTimer.unref?.();
   }
@@ -997,10 +1003,12 @@ export class StateStore {
       this._saveTimer = null;
     }
     if (this._sessionsDirty) {
-      this._sessionsDirty = false;
       try {
         atomicWriteJson(this.sessionsFile, this.sessions);
-      } catch {}
+        this._sessionsDirty = false;
+      } catch {
+        // Preserve dirty flag on failure
+      }
     }
   }
 

@@ -195,6 +195,79 @@ const FAILED_JOB_TTL_MS = 45 * 1000;
 const DIRECT_AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.opus', '.flac', '.m4a', '.aac']);
 const UNSAFE_DIRECT_AUDIO_CODECS = new Set(['alac', 'wmav1', 'wmav2', 'wmapro', 'wmalossless', 'adpcm_ms', 'adpcm_ima_wav', 'dts', 'ac3', 'eac3', 'truehd']);
 const LARGE_AUDIO_COMPANION_TAKEOVER_BYTES = 8 * 1024 * 1024;
+const FAST_DIRECT_MAX_LONG_EDGE = 1920;
+const FAST_DIRECT_MAX_BITRATE = 16_000_000;
+const MAX_EXPLICIT_RANGE_BYTES = 16 * 1024 * 1024;
+
+export const MEDIA_QUALITY_PROFILES = Object.freeze({
+  fast: Object.freeze({
+    id: 'fast',
+    label: '极速流畅',
+    shortLabel: '极速',
+    description: '2MB 轻量分片、按需悬停抽帧；4K/超高码率视频自动转 720p 速览',
+    preloadMode: 'metadata',
+    lazyEnrich: true,
+    chunkBytes: 2 * 1024 * 1024,
+    maxLongEdge: 1280,
+    crf: '27',
+    liveCrf: '29',
+    preset: 'ultrafast',
+    videoAudioBitrate: '96k',
+    audioBitrate: '96k',
+    spriteTileW: 120,
+    spriteMaxCount: 16,
+    spriteJpegQ: '7',
+    waveformBuckets: 480,
+  }),
+  balanced: Object.freeze({
+    id: 'balanced',
+    label: '均衡标准',
+    shortLabel: '均衡',
+    description: '4MB 智能分片、兼容视频原画直出；转码默认 1080p 清晰均衡',
+    preloadMode: 'auto',
+    lazyEnrich: false,
+    chunkBytes: 4 * 1024 * 1024,
+    maxLongEdge: 1440,
+    crf: '23',
+    liveCrf: '25',
+    preset: 'veryfast',
+    videoAudioBitrate: '128k',
+    audioBitrate: '192k',
+    spriteTileW: 160,
+    spriteMaxCount: 36,
+    spriteJpegQ: '6',
+    waveformBuckets: DEFAULT_WAVEFORM_BUCKETS,
+  }),
+  high: Object.freeze({
+    id: 'high',
+    label: '原画高保真',
+    shortLabel: '原画',
+    description: '8MB 积极预缓冲、高清预览条；转码最高保留 4K 画质与 320k 音质',
+    preloadMode: 'auto',
+    lazyEnrich: false,
+    chunkBytes: 8 * 1024 * 1024,
+    maxLongEdge: 3840,
+    crf: '17',
+    liveCrf: '20',
+    preset: 'fast',
+    videoAudioBitrate: '256k',
+    audioBitrate: '320k',
+    spriteTileW: 220,
+    spriteMaxCount: 36,
+    spriteJpegQ: '3',
+    waveformBuckets: 1440,
+  }),
+});
+
+export function normalizeMediaQuality(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'fast' || s === 'balanced' || s === 'high') return s;
+  return 'balanced';
+}
+
+export function getMediaQualityProfile(raw) {
+  return MEDIA_QUALITY_PROFILES[normalizeMediaQuality(raw)];
+}
 
 export function isVideoFilePath(filePath) {
   if (!filePath) return false;
@@ -232,6 +305,22 @@ function findBinaryRecursive(rootDir, exeName, maxDepth = 3, curDepth = 0) {
   return '';
 }
 
+function findExeInAbsolutePathEnv(exeName) {
+  const pathVar = String(process.env.PATH || process.env.Path || '');
+  if (!pathVar) return '';
+  const dirs = pathVar.split(path.delimiter);
+  for (const rawDir of dirs) {
+    const dir = rawDir.trim().replace(/^"|"$/g, '');
+    // Reject empty or relative PATH entries (never trust CWD on Windows)
+    if (!dir || !path.isAbsolute(dir)) continue;
+    const cand = path.join(dir, exeName);
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+    } catch {}
+  }
+  return '';
+}
+
 const cachedBinariesByDir = new Map();
 
 export function detectMediaBinaries({ dataDir = '', force = false } = {}) {
@@ -242,20 +331,23 @@ export function detectMediaBinaries({ dataDir = '', force = false } = {}) {
   const isWin = process.platform === 'win32';
   const exeFfmpeg = isWin ? 'ffmpeg.exe' : 'ffmpeg';
   const exeFfprobe = isWin ? 'ffprobe.exe' : 'ffprobe';
-  const cmd = isWin ? 'where' : 'which';
 
   let ffmpegBin = '';
   let ffprobeBin = '';
   let source = 'missing';
 
-  try {
-    const out = execFileSync(cmd, ['ffmpeg'], { encoding: 'utf8', timeout: 2200, windowsHide: true });
-    ffmpegBin =
-      String(out || '')
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .find((s) => s && fs.existsSync(s)) || '';
-  } catch {}
+  // On Windows, scan absolute PATH directories directly instead of `where` (which implicitly searches CWD first)
+  ffmpegBin = findExeInAbsolutePathEnv(exeFfmpeg);
+  if (!ffmpegBin && !isWin) {
+    try {
+      const out = execFileSync('which', ['ffmpeg'], { encoding: 'utf8', timeout: 2200, windowsHide: true });
+      ffmpegBin =
+        String(out || '')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .find((s) => s && path.isAbsolute(s) && fs.existsSync(s)) || '';
+    } catch {}
+  }
 
   if (!ffmpegBin) {
     const searchRoots = isWin
@@ -291,13 +383,16 @@ export function detectMediaBinaries({ dataDir = '', force = false } = {}) {
     const sibling = path.join(path.dirname(ffmpegBin), exeFfprobe);
     if (fs.existsSync(sibling)) ffprobeBin = sibling;
     if (!ffprobeBin) {
+      ffprobeBin = findExeInAbsolutePathEnv(exeFfprobe);
+    }
+    if (!ffprobeBin && !isWin) {
       try {
-        const out = execFileSync(cmd, ['ffprobe'], { encoding: 'utf8', timeout: 2000, windowsHide: true });
+        const out = execFileSync('which', ['ffprobe'], { encoding: 'utf8', timeout: 2000, windowsHide: true });
         ffprobeBin =
           String(out || '')
             .split(/\r?\n/)
             .map((s) => s.trim())
-            .find((s) => s && fs.existsSync(s)) || '';
+            .find((s) => s && path.isAbsolute(s) && fs.existsSync(s)) || '';
       } catch {}
     }
   } else if (dataDir) {
@@ -370,19 +465,25 @@ function inferBitsFromAudioCodec(codec = '', sampleFmt = '') {
   return 0;
 }
 
-export function decideAudioStrategy({ ext, sizeBytes, probe, hasFfmpeg }) {
+export function decideAudioStrategy({ ext, sizeBytes, probe, hasFfmpeg, quality = 'balanced' }) {
   const lowExt = String(ext || '').toLowerCase();
   const aCodec = String(probe?.audioCodec || '').toLowerCase();
   const duration = Number(probe?.duration || 0);
+  const qProf = getMediaQualityProfile(quality);
   const unsafeCodec = Boolean(aCodec && UNSAFE_DIRECT_AUDIO_CODECS.has(aCodec));
 
   if (DIRECT_AUDIO_EXTS.has(lowExt) && !unsafeCodec) {
-    return { strategy: 'direct', reason: `原生 ${lowExt.slice(1).toUpperCase()} 206 流式直播` };
+    return {
+      strategy: 'direct',
+      quality: qProf.id,
+      reason: `原生 ${lowExt.slice(1).toUpperCase()} 206 流式直出（${qProf.label}）`,
+    };
   }
 
   if (!hasFfmpeg) {
     return {
       strategy: 'native_fallback',
+      quality: qProf.id,
       reason: '未检测到本机 ffmpeg，已尝试以兼容 MIME 直接播放',
     };
   }
@@ -395,13 +496,15 @@ export function decideAudioStrategy({ ext, sizeBytes, probe, hasFfmpeg }) {
     const note = aCodec ? aCodec.toUpperCase() : lowExt.slice(1).toUpperCase();
     return {
       strategy: 'transcode_audio_cached',
-      reason: `转码为兼容高音质 AAC（原编码 ${note}）`,
+      quality: qProf.id,
+      reason: `转码为兼容 AAC ${qProf.audioBitrate}（${qProf.label} · 原编码 ${note}）`,
     };
   }
 
   return {
     strategy: 'transcode_audio_live',
-    reason: `长音频实时转码流（${aCodec ? aCodec.toUpperCase() : lowExt.slice(1).toUpperCase()}）`,
+    quality: qProf.id,
+    reason: `长音频实时转码流 ${qProf.audioBitrate}（${aCodec ? aCodec.toUpperCase() : lowExt.slice(1).toUpperCase()}）`,
   };
 }
 
@@ -421,12 +524,16 @@ function parseFrameRate(raw) {
   return Number.isFinite(num) && num > 0 && num <= 240 ? Math.round(num * 100) / 100 : 0;
 }
 
-export function decideVideoStrategy({ ext, sizeBytes, probe, hasFfmpeg }) {
+export function decideVideoStrategy({ ext, sizeBytes, probe, hasFfmpeg, quality = 'balanced' }) {
   const lowExt = String(ext || '').toLowerCase();
   const vCodec = String(probe?.videoCodec || '').toLowerCase();
   const aCodec = String(probe?.audioCodec || '').toLowerCase();
   const pixFmt = String(probe?.pixFmt || '').toLowerCase();
   const duration = Number(probe?.duration || 0);
+  const width = Number(probe?.width || 0);
+  const height = Number(probe?.height || 0);
+  const bitrate = Number(probe?.bitrate || 0);
+  const qProf = getMediaQualityProfile(quality);
 
   const safePix = SAFE_8BIT_PIX_FMTS.has(pixFmt);
   const safeMp4Video = SAFE_MP4_VIDEO_CODECS.has(vCodec) && safePix;
@@ -434,79 +541,107 @@ export function decideVideoStrategy({ ext, sizeBytes, probe, hasFfmpeg }) {
   const safeMp4Audio = SAFE_MP4_AUDIO_CODECS.has(aCodec);
   const safeWebmAudio = SAFE_WEBM_AUDIO_CODECS.has(aCodec);
 
-  if (probe) {
+  const shortEnoughToCache =
+    (duration > 0 && duration <= MAX_CACHED_TRANSCODE_DURATION_SEC) ||
+    (!duration && sizeBytes <= MAX_CACHED_TRANSCODE_UNKNOWN_DUR_BYTES);
+
+  // In 'fast' tier, automatically create a lightweight 720p cached proxy ONLY for ultra-heavy (>1080p or >16Mbps) videos
+  const ultraHeavyInFastMode =
+    qProf.id === 'fast' &&
+    hasFfmpeg &&
+    shortEnoughToCache &&
+    (Math.max(width, height) > FAST_DIRECT_MAX_LONG_EDGE || bitrate > FAST_DIRECT_MAX_BITRATE);
+
+  if (probe && !ultraHeavyInFastMode) {
     if (MP4_DIRECT_EXTS.has(lowExt) && safeMp4Video && safeMp4Audio) {
-      return { strategy: 'direct', copyAudio: true, reason: '原生 MP4 兼容流' };
+      return { strategy: 'direct', copyAudio: true, quality: qProf.id, reason: `原生 MP4 兼容流（${qProf.label}）` };
     }
     if (lowExt === '.webm' && safeWebmVideo && safeWebmAudio) {
-      return { strategy: 'direct', copyAudio: true, reason: '原生 WebM 兼容流' };
+      return { strategy: 'direct', copyAudio: true, quality: qProf.id, reason: `原生 WebM 兼容流（${qProf.label}）` };
     }
     if (lowExt === '.ogv' && (vCodec === 'theora' || vCodec === 'vp8') && safeWebmAudio) {
-      return { strategy: 'direct', copyAudio: true, reason: '原生 Ogg 兼容流' };
+      return { strategy: 'direct', copyAudio: true, quality: qProf.id, reason: `原生 Ogg 兼容流（${qProf.label}）` };
     }
-  } else if (!hasFfmpeg && (MP4_DIRECT_EXTS.has(lowExt) || lowExt === '.webm' || lowExt === '.ogv')) {
-    return { strategy: 'direct', copyAudio: true, reason: '直接流式播放' };
+  } else if (!probe && !hasFfmpeg && (MP4_DIRECT_EXTS.has(lowExt) || lowExt === '.webm' || lowExt === '.ogv')) {
+    return { strategy: 'direct', copyAudio: true, quality: qProf.id, reason: '直接流式播放' };
   }
 
   if (!hasFfmpeg) {
     return {
       strategy: 'native_fallback',
       copyAudio: false,
+      quality: qProf.id,
       reason: '未检测到本机 ffmpeg，已尝试以兼容 MIME 直接播放',
     };
   }
 
   // Fast lossless video remux (H.264/AV1/VP9 8-bit inside .mov/.mkv/.ts/.flv/.mp4 with non-standard audio)
-  if (probe && safeMp4Video && REMUX_CANDIDATE_EXTS.has(lowExt) && sizeBytes <= MAX_REMUX_BYTES) {
+  if (probe && !ultraHeavyInFastMode && safeMp4Video && REMUX_CANDIDATE_EXTS.has(lowExt) && sizeBytes <= MAX_REMUX_BYTES) {
     const canCopyAudio = aCodec === '' || aCodec === 'aac' || aCodec === 'mp3';
     return {
       strategy: 'remux',
       copyAudio: canCopyAudio,
+      quality: qProf.id,
       reason: canCopyAudio
         ? `无损极速封装 ${lowExt.slice(1).toUpperCase()} → MP4`
         : `视频直通 + 音频转 AAC（${aCodec.toUpperCase()}）`,
     };
   }
 
-  // Incompatible codec (ProRes, HEVC/H.265, 10-bit, Alpha MOV, AVI/DivX/Xvid, WMV, MPEG-2, RMVB, VOB, etc.)
-  const shortEnoughToCache =
-    (duration > 0 && duration <= MAX_CACHED_TRANSCODE_DURATION_SEC) ||
-    (!duration && sizeBytes <= MAX_CACHED_TRANSCODE_UNKNOWN_DUR_BYTES);
-
   if (shortEnoughToCache) {
     const codecNote = vCodec ? `${vCodec.toUpperCase()}${pixFmt && !safePix ? `/${pixFmt}` : ''}` : lowExt.slice(1).toUpperCase();
     return {
       strategy: 'transcode_cached',
       copyAudio: false,
-      reason: `转码为侧边栏兼容 MP4（原编码 ${codecNote}）`,
+      quality: qProf.id,
+      reason: ultraHeavyInFastMode
+        ? `极速 720p 代理流（原片 ${width}×${height}）`
+        : `转码为侧边栏兼容 MP4（${qProf.label} · 原编码 ${codecNote}）`,
     };
   }
 
   return {
     strategy: 'transcode_live',
     copyAudio: false,
-    reason: `长视频实时转码流（${vCodec ? vCodec.toUpperCase() : lowExt.slice(1).toUpperCase()}）`,
+    quality: qProf.id,
+    reason: `长视频实时转码流（${qProf.label} · ${vCodec ? vCodec.toUpperCase() : lowExt.slice(1).toUpperCase()}）`,
   };
 }
 
-export function parseHttpRangeHeader(rangeHeader, totalSize) {
+export function parseHttpRangeHeader(rangeHeader, totalSize, { maxOpenEndBytes = 0, maxExplicitBytes = 0 } = {}) {
   if (!rangeHeader || !Number.isFinite(totalSize) || totalSize <= 0) return null;
   const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
   if (!m) return { invalid: true };
   let start;
   let end;
+  let isOpenEnd = false;
+  let isSuffixRange = false;
   if (m[1] === '' && m[2] === '') return { invalid: true };
   if (m[1] === '') {
-    const suffixLen = Number(m[2]);
-    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return { invalid: true };
+    const rawSuffixLen = Number(m[2]);
+    if (!Number.isFinite(rawSuffixLen) || rawSuffixLen <= 0) return { invalid: true };
+    isSuffixRange = true;
+    // Cap suffix length from the tail so `bytes=-N` ALWAYS includes the true end of the file (critical for tail moov)
+    const suffixLen = maxExplicitBytes > 0 ? Math.min(rawSuffixLen, maxExplicitBytes) : rawSuffixLen;
     start = Math.max(0, totalSize - suffixLen);
     end = totalSize - 1;
   } else {
     start = Number(m[1]);
-    end = m[2] === '' ? totalSize - 1 : Math.min(totalSize - 1, Number(m[2]));
+    if (m[2] === '') {
+      isOpenEnd = true;
+      end = totalSize - 1;
+    } else {
+      end = Math.min(totalSize - 1, Number(m[2]));
+    }
   }
   if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
     return { invalid: true };
+  }
+  // Cap open-ended `bytes=start-` chunks so large videos never hold a 180MB stalled TCP socket open
+  if (isOpenEnd && maxOpenEndBytes > 0 && end - start + 1 > maxOpenEndBytes) {
+    end = Math.min(totalSize - 1, start + maxOpenEndBytes - 1);
+  } else if (!isOpenEnd && !isSuffixRange && maxExplicitBytes > 0 && end - start + 1 > maxExplicitBytes) {
+    end = Math.min(totalSize - 1, start + maxExplicitBytes - 1);
   }
   return { start, end, chunkSize: end - start + 1 };
 }
@@ -517,9 +652,6 @@ function timingSafeTokenEquals(a, b) {
   if (sa.length !== sb.length || sa.length === 0) return false;
   return crypto.timingSafeEqual(sa, sb);
 }
-
-const SCALE_VF =
-  'scale=w=if(gt(iw\\,ih)\\,min(1440\\,iw)\\,-2):h=if(gt(iw\\,ih)\\,-2\\,min(1440\\,ih)),scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p';
 
 export function buildAlphaCheckerFilter(scaleExpr, { cellSize = 16 } = {}) {
   const cs = Math.max(6, Math.min(32, Number(cellSize) || 16));
@@ -612,13 +744,16 @@ export function parseFfmpegStderrProbe(stderrText) {
   };
 }
 
-const ALPHA_CHECKER_FC = buildAlphaCheckerFilter(
-  'scale=w=if(gt(iw\\,ih)\\,min(1440\\,iw)\\,-2):h=if(gt(iw\\,ih)\\,-2\\,min(1440\\,ih))',
-  { cellSize: 16 }
-);
+function buildScaleExprForMaxEdge(maxEdge = 1440) {
+  const edge = Math.max(640, Math.min(4096, Number(maxEdge) || 1440));
+  return `scale=w=if(gt(iw\\,ih)\\,min(${edge}\\,iw)\\,-2):h=if(gt(iw\\,ih)\\,-2\\,min(${edge}\\,ih))`;
+}
 
-function buildTranscodeArgs(filePath, outTarget, { hasAlpha = false, live = false, startSec = 0 } = {}) {
+function buildTranscodeArgs(filePath, outTarget, { hasAlpha = false, live = false, startSec = 0, quality = 'balanced' } = {}) {
   const safeStart = Number.isFinite(startSec) && startSec > 0 ? startSec : 0;
+  const qProf = getMediaQualityProfile(quality);
+  const scaleExpr = buildScaleExprForMaxEdge(qProf.maxLongEdge);
+  const scaleVf = `${scaleExpr},scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`;
   const inputArgs = [
     '-hide_banner',
     '-loglevel',
@@ -630,15 +765,15 @@ function buildTranscodeArgs(filePath, outTarget, { hasAlpha = false, live = fals
     filePath,
   ];
   const filterArgs = hasAlpha
-    ? ['-filter_complex', ALPHA_CHECKER_FC, '-map', '[vout]', '-map', '0:a:0?']
-    : ['-map', '0:v:0', '-map', '0:a:0?', '-vf', SCALE_VF];
+    ? ['-filter_complex', buildAlphaCheckerFilter(scaleExpr, { cellSize: 16 }), '-map', '[vout]', '-map', '0:a:0?']
+    : ['-map', '0:v:0', '-map', '0:a:0?', '-vf', scaleVf];
   const encodeArgs = [
     '-c:v',
     'libx264',
     '-preset',
-    live ? 'ultrafast' : 'veryfast',
+    live ? 'ultrafast' : qProf.preset,
     '-crf',
-    live ? '25' : '23',
+    live ? qProf.liveCrf : qProf.crf,
     '-pix_fmt',
     'yuv420p',
     '-threads',
@@ -646,7 +781,7 @@ function buildTranscodeArgs(filePath, outTarget, { hasAlpha = false, live = fals
     '-c:a',
     'aac',
     '-b:a',
-    '128k',
+    qProf.videoAudioBitrate,
     '-ac',
     '2',
     '-movflags',
@@ -714,12 +849,15 @@ function readJpegDimensions(buf) {
   return { width: 0, height: 0 };
 }
 
-function buildAudioTranscodeArgs(filePath, outTarget, { live = false, startSec = 0 } = {}) {
+function buildAudioTranscodeArgs(filePath, outTarget, { live = false, startSec = 0, quality = 'balanced' } = {}) {
   const safeStart = Number.isFinite(startSec) && startSec > 0 ? startSec : 0;
+  const qProf = getMediaQualityProfile(quality);
   return [
     '-hide_banner',
     '-loglevel',
     'error',
+    '-protocol_whitelist',
+    'file,pipe',
     ...(live && safeStart > 0 ? ['-ss', String(safeStart)] : []),
     '-i',
     filePath,
@@ -727,7 +865,7 @@ function buildAudioTranscodeArgs(filePath, outTarget, { live = false, startSec =
     '-c:a',
     'aac',
     '-b:a',
-    '192k',
+    qProf.audioBitrate,
     '-movflags',
     live ? 'frag_keyframe+empty_moov+default_base_moof' : '+faststart',
     '-f',
@@ -1094,28 +1232,35 @@ export class VideoService {
     return job;
   }
 
-  #getCachedMp4Path(hash, strategy, hasAlpha = false) {
-    const suffix = strategy === 'remux' ? 'remux' : hasAlpha ? 'trans_a2' : 'trans';
+  #getCachedMp4Path(hash, strategy, hasAlpha = false, quality = 'balanced') {
+    const q = normalizeMediaQuality(quality);
+    const qTag = strategy === 'remux' || q === 'balanced' ? '' : `_${q}`;
+    const suffix = strategy === 'remux' ? 'remux' : hasAlpha ? `trans_a2${qTag}` : `trans${qTag}`;
     return path.join(this.cacheDir, `${hash}_${suffix}.mp4`);
   }
 
-  #getCachedAudioPath(hash) {
-    return path.join(this.cacheDir, `${hash}_aud.m4a`);
+  #getCachedAudioPath(hash, quality = 'balanced') {
+    const q = normalizeMediaQuality(quality);
+    const qTag = q === 'balanced' ? '' : `_${q}`;
+    return path.join(this.cacheDir, `${hash}_aud${qTag}.m4a`);
   }
 
-  #getWaveformCachePath(hash) {
-    return path.join(this.waveformCacheDir, `${hash}_wave.json`);
+  #getWaveformCachePath(hash, buckets = DEFAULT_WAVEFORM_BUCKETS) {
+    const bTag = Number(buckets) === DEFAULT_WAVEFORM_BUCKETS ? '' : `_b${Number(buckets) || DEFAULT_WAVEFORM_BUCKETS}`;
+    return path.join(this.waveformCacheDir, `${hash}_wave${bTag}.json`);
   }
 
-  #getSpriteCachePaths(hash) {
+  #getSpriteCachePaths(hash, quality = 'balanced') {
+    const q = normalizeMediaQuality(quality);
+    const qTag = q === 'balanced' ? '' : `_${q}`;
     return {
-      imgPath: path.join(this.waveformCacheDir, `${hash}_sprite.jpg`),
-      metaPath: path.join(this.waveformCacheDir, `${hash}_sprite.json`),
+      imgPath: path.join(this.waveformCacheDir, `${hash}_sprite${qTag}.jpg`),
+      metaPath: path.join(this.waveformCacheDir, `${hash}_sprite${qTag}.json`),
     };
   }
 
-  #readCachedWaveform(hash) {
-    const p = this.#getWaveformCachePath(hash);
+  #readCachedWaveform(hash, buckets = DEFAULT_WAVEFORM_BUCKETS) {
+    const p = this.#getWaveformCachePath(hash, buckets);
     try {
       if (!fs.existsSync(p)) return null;
       const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -1124,9 +1269,9 @@ export class VideoService {
     return null;
   }
 
-  #writeCachedWaveform(hash, payload) {
+  #writeCachedWaveform(hash, payload, buckets = DEFAULT_WAVEFORM_BUCKETS) {
     this.#ensureWaveformCacheDir();
-    const outPath = this.#getWaveformCachePath(hash);
+    const outPath = this.#getWaveformCachePath(hash, buckets);
     const tmpPath = path.join(this.waveformCacheDir, `${hash}_${process.pid}_${crypto.randomBytes(3).toString('hex')}.tmp.json`);
     try {
       fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
@@ -1142,13 +1287,14 @@ export class VideoService {
     }
   }
 
-  #startAudioPrepareJob(filePath, hash) {
+  #startAudioPrepareJob(filePath, hash, { quality = 'balanced' } = {}) {
     this.#ensureCacheDir();
-    const outPath = this.#getCachedAudioPath(hash);
+    const q = normalizeMediaQuality(quality);
+    const outPath = this.#getCachedAudioPath(hash, q);
     if (fs.existsSync(outPath) && fs.statSync(outPath).size > 256) {
       return { ready: true, filePath: outPath };
     }
-    const failKey = `${hash}:transcode_audio_cached`;
+    const failKey = `${hash}:transcode_audio_cached:${q}`;
     const failedRec = this.failedJobs.get(failKey);
     if (failedRec && Date.now() - failedRec.at < FAILED_JOB_TTL_MS) {
       return { ready: false, failed: true, error: failedRec.error };
@@ -1157,10 +1303,10 @@ export class VideoService {
       return { ready: false, preparing: true };
     }
 
-    const tmpPath = path.join(this.cacheDir, `${hash}_aud_${process.pid}_${crypto.randomBytes(3).toString('hex')}.tmp.m4a`);
+    const tmpPath = path.join(this.cacheDir, `${hash}_aud_${q}_${process.pid}_${crypto.randomBytes(3).toString('hex')}.tmp.m4a`);
     const job = (async () => {
       try {
-        await this.#runCommand(this.ffmpegBin, buildAudioTranscodeArgs(filePath, tmpPath, { live: false }), 90000);
+        await this.#runCommand(this.ffmpegBin, buildAudioTranscodeArgs(filePath, tmpPath, { live: false, quality: q }), 90000);
         if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size <= 256) {
           throw new Error('音频转码产物为空');
         }
@@ -1179,14 +1325,37 @@ export class VideoService {
     return { ready: false, preparing: true };
   }
 
-  #startPrepareJob(filePath, hash, decision, { hasAlpha = false } = {}) {
-    this.#ensureCacheDir();
-    const outPath = this.#getCachedMp4Path(hash, decision.strategy, hasAlpha);
-    if (fs.existsSync(outPath) && fs.statSync(outPath).size > 256) {
-      return { ready: true, filePath: outPath };
+  #resolveReadyCachedMp4Path(hash, strategy, hasAlpha = false, quality = 'balanced') {
+    const q = normalizeMediaQuality(quality);
+    const primary = this.#getCachedMp4Path(hash, strategy, hasAlpha, q);
+    if (fs.existsSync(primary) && fs.statSync(primary).size > 256) return primary;
+    if (hasAlpha) {
+      const noAlpha = this.#getCachedMp4Path(hash, strategy, false, q);
+      if (fs.existsSync(noAlpha) && fs.statSync(noAlpha).size > 256) return noAlpha;
     }
+    // If stream-copy remux previously fell back to tier-isolated transcode, resolve only that tier's transcode cache
+    if (strategy === 'remux') {
+      const tierTrans = this.#getCachedMp4Path(hash, 'transcode_cached', hasAlpha, q);
+      if (fs.existsSync(tierTrans) && fs.statSync(tierTrans).size > 256) return tierTrans;
+      if (hasAlpha) {
+        const tierTransNoAlpha = this.#getCachedMp4Path(hash, 'transcode_cached', false, q);
+        if (fs.existsSync(tierTransNoAlpha) && fs.statSync(tierTransNoAlpha).size > 256) return tierTransNoAlpha;
+      }
+    }
+    return '';
+  }
 
-    const failKey = `${hash}:${decision.strategy}:${hasAlpha ? 'a' : 'o'}`;
+  #startPrepareJob(filePath, hash, decision, { hasAlpha = false, quality = 'balanced' } = {}) {
+    this.#ensureCacheDir();
+    const q = normalizeMediaQuality(quality);
+    const existingReady = this.#resolveReadyCachedMp4Path(hash, decision.strategy, hasAlpha, q);
+    if (existingReady) {
+      return { ready: true, filePath: existingReady };
+    }
+    const remuxOutPath = this.#getCachedMp4Path(hash, 'remux', hasAlpha, q);
+    const transOutPath = this.#getCachedMp4Path(hash, 'transcode_cached', hasAlpha, q);
+
+    const failKey = `${hash}:${decision.strategy}:${hasAlpha ? 'a' : 'o'}:${q}`;
     const failedRec = this.failedJobs.get(failKey);
     if (failedRec && Date.now() - failedRec.at < FAILED_JOB_TTL_MS) {
       return { ready: false, failed: true, error: failedRec.error };
@@ -1196,21 +1365,22 @@ export class VideoService {
       return { ready: false, preparing: true };
     }
 
-    const tmpPath = path.join(this.cacheDir, `${hash}_${decision.strategy}_${process.pid}_${crypto.randomBytes(3).toString('hex')}.tmp.mp4`);
+    const tmpPath = path.join(this.cacheDir, `${hash}_${decision.strategy}_${q}_${process.pid}_${crypto.randomBytes(3).toString('hex')}.tmp.mp4`);
     const runTranscodeWithAlphaFallback = async () => {
       if (hasAlpha) {
         try {
-          await this.#runCommand(this.ffmpegBin, buildTranscodeArgs(filePath, tmpPath, { hasAlpha: true, live: false }), 90000);
+          await this.#runCommand(this.ffmpegBin, buildTranscodeArgs(filePath, tmpPath, { hasAlpha: true, live: false, quality: q }), 90000);
           return;
         } catch {
           try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
         }
       }
-      await this.#runCommand(this.ffmpegBin, buildTranscodeArgs(filePath, tmpPath, { hasAlpha: false, live: false }), 90000);
+      await this.#runCommand(this.ffmpegBin, buildTranscodeArgs(filePath, tmpPath, { hasAlpha: false, live: false, quality: q }), 90000);
     };
 
     const job = (async () => {
       try {
+        let finalOutPath = decision.strategy === 'remux' ? remuxOutPath : transOutPath;
         if (decision.strategy === 'remux') {
           const args = [
             '-hide_banner',
@@ -1237,7 +1407,8 @@ export class VideoService {
           try {
             await this.#runCommand(this.ffmpegBin, args, 25000);
           } catch {
-            // If stream-copy remux fails due to exotic codec tags inside .mov/.mkv, fall back to H.264 transcode
+            // Stream-copy remux failed: fall back to quality-isolated H.264 transcode (never pollute shared remux path!)
+            finalOutPath = transOutPath;
             await runTranscodeWithAlphaFallback();
           }
         } else {
@@ -1247,7 +1418,7 @@ export class VideoService {
         if (!fs.existsSync(tmpPath) || fs.statSync(tmpPath).size <= 256) {
           throw new Error('转码产物为空');
         }
-        atomicMoveFileSync(tmpPath, outPath);
+        atomicMoveFileSync(tmpPath, finalOutPath);
         this.failedJobs.delete(failKey);
         this.#pruneDiskCacheIfNeeded();
       } catch (err) {
@@ -1262,14 +1433,15 @@ export class VideoService {
     return { ready: false, preparing: true };
   }
 
-  async inspectMediaCompatibility(rawPath) {
+  async inspectMediaCompatibility(rawPath, { quality = 'balanced' } = {}) {
     const probed = await this.probeMedia(rawPath);
     if (!probed.ok) return probed;
     const { path: filePath, ext, isAudio, sizeBytes, probe, statsLabel } = probed;
     const hasFfmpeg = Boolean(this.ffmpegBin);
+    const qProf = getMediaQualityProfile(quality);
 
     if (isAudio) {
-      const decision = decideAudioStrategy({ ext, sizeBytes, probe, hasFfmpeg });
+      const decision = decideAudioStrategy({ ext, sizeBytes, probe, hasFfmpeg, quality: qProf.id });
       const aCodec = String(probe?.audioCodec || '').toLowerCase();
       const needsTranscode =
         decision.strategy === 'transcode_audio_cached' ||
@@ -1284,6 +1456,7 @@ export class VideoService {
         sizeBytes,
         largeAudio: sizeBytes > LARGE_AUDIO_COMPANION_TAKEOVER_BYTES,
         ffmpegAvailable: hasFfmpeg,
+        quality: qProf.id,
         strategy: decision.strategy,
         strategyReason: decision.reason,
         needsTranscode,
@@ -1298,7 +1471,7 @@ export class VideoService {
       };
     }
 
-    const decision = decideVideoStrategy({ ext, sizeBytes, probe, hasFfmpeg });
+    const decision = decideVideoStrategy({ ext, sizeBytes, probe, hasFfmpeg, quality: qProf.id });
     const vCodec = String(probe?.videoCodec || '').toLowerCase();
     const pixFmt = String(probe?.pixFmt || '').toLowerCase();
     const knownIncompatibleCodec = Boolean(
@@ -1318,6 +1491,7 @@ export class VideoService {
       isVideo: true,
       sizeBytes,
       ffmpegAvailable: hasFfmpeg,
+      quality: qProf.id,
       strategy: decision.strategy,
       strategyReason: decision.reason,
       needsTranscode,
@@ -1329,35 +1503,38 @@ export class VideoService {
     };
   }
 
-  async inspectVideoCompatibility(rawPath) {
-    return this.inspectMediaCompatibility(rawPath);
+  async inspectVideoCompatibility(rawPath, opts = {}) {
+    return this.inspectMediaCompatibility(rawPath, opts);
   }
 
-  async getWaveform(rawPath, { buckets = DEFAULT_WAVEFORM_BUCKETS } = {}) {
+  async getWaveform(rawPath, { buckets = 0, quality = 'balanced' } = {}) {
     const safe = resolveSafeReadPath(rawPath);
     if (!safe.ok) return { ok: false, error: safe.error };
     const { filePath, key, stat } = safe;
     const ext = path.extname(filePath).toLowerCase();
+    const qProf = getMediaQualityProfile(quality);
+    const effBuckets = Math.max(120, Math.min(2048, Number(buckets) || qProf.waveformBuckets || DEFAULT_WAVEFORM_BUCKETS));
     const hash = this.#makeCacheHash(key, stat);
+    const inflightKey = `${hash}:b${effBuckets}`;
 
-    const cached = this.#readCachedWaveform(hash);
+    const cached = this.#readCachedWaveform(hash, effBuckets);
     if (cached) {
       return { ...cached, fromCache: true };
     }
 
-    if (this.inflightWaveforms.has(hash)) {
-      return this.inflightWaveforms.get(hash);
+    if (this.inflightWaveforms.has(inflightKey)) {
+      return this.inflightWaveforms.get(inflightKey);
     }
 
-    // Wrap with Promise.resolve().then(...) so inflightWaveforms.set(hash, job) ALWAYS executes
+    // Wrap with Promise.resolve().then(...) so inflightWaveforms.set(inflightKey, job) ALWAYS executes
     // before finally() even on the synchronous pure-Node WAV fast path!
     const job = Promise.resolve()
       .then(async () => {
         // 1. Pure-Node ultra-fast WAV extractor
         if (ext === '.wav') {
-          const wav = extractWavWaveformFast(filePath, { buckets });
+          const wav = extractWavWaveformFast(filePath, { buckets: effBuckets });
           if (wav.ok) {
-            this.#writeCachedWaveform(hash, wav);
+            this.#writeCachedWaveform(hash, wav, effBuckets);
             return wav;
           }
           if (!wav.unsupportedCodec && !this.ffmpegBin) {
@@ -1384,7 +1561,7 @@ export class VideoService {
             clipRatio: 0,
             silenceRanges: [],
           };
-          this.#writeCachedWaveform(hash, silentPayload);
+          this.#writeCachedWaveform(hash, silentPayload, effBuckets);
           return silentPayload;
         }
 
@@ -1397,7 +1574,7 @@ export class VideoService {
         }
 
         const streamed = await extractFfmpegWaveformStream(this.ffmpegBin, filePath, {
-          buckets,
+          buckets: effBuckets,
           durationHint: probe?.duration || 0,
           channelsHint: probe?.channels || 2,
           activeProcs: this.activeProcs,
@@ -1411,22 +1588,22 @@ export class VideoService {
             bitsPerSample: probe?.bitsPerSample || 0,
             audioCodec: probe?.audioCodec || '',
           };
-          this.#writeCachedWaveform(hash, enriched);
+          this.#writeCachedWaveform(hash, enriched, effBuckets);
           return enriched;
         }
         return streamed;
       })
       .finally(() => {
-        if (this.inflightWaveforms.get(hash) === job) {
-          this.inflightWaveforms.delete(hash);
+        if (this.inflightWaveforms.get(inflightKey) === job) {
+          this.inflightWaveforms.delete(inflightKey);
         }
       });
 
-    this.inflightWaveforms.set(hash, job);
+    this.inflightWaveforms.set(inflightKey, job);
     return job;
   }
 
-  async getVideoSprite(rawPath, { mediaBaseUrl = '' } = {}) {
+  async getVideoSprite(rawPath, { mediaBaseUrl = '', quality = 'balanced' } = {}) {
     const probed = await this.probeMedia(rawPath);
     if (!probed.ok) return probed;
     const { path: filePath, key, sizeBytes, mtimeMs, probe } = probed;
@@ -1438,39 +1615,42 @@ export class VideoService {
       return { ok: false, unavailable: true, error: '无法确定视频时长' };
     }
 
+    const qProf = getMediaQualityProfile(quality);
     const hash = this.#makeCacheHash(key, { mtimeMs, size: sizeBytes });
-    const { imgPath, metaPath } = this.#getSpriteCachePaths(hash);
+    const inflightKey = `${hash}:${qProf.id}`;
+    const { imgPath, metaPath } = this.#getSpriteCachePaths(hash, qProf.id);
     if (fs.existsSync(imgPath) && fs.existsSync(metaPath)) {
       try {
         const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
         const imgBuf = fs.readFileSync(imgPath);
         if (meta && imgBuf.length > 200) {
           const spriteDataUrl = `data:image/jpeg;base64,${imgBuf.toString('base64')}`;
-          return { ok: true, ...meta, spriteDataUrl, fromCache: true };
+          return { ok: true, ...meta, quality: qProf.id, spriteDataUrl, fromCache: true };
         }
       } catch {}
     }
 
-    if (this.inflightSprites.has(hash)) {
-      return this.inflightSprites.get(hash);
+    if (this.inflightSprites.has(inflightKey)) {
+      return this.inflightSprites.get(inflightKey);
     }
 
     const job = (async () => {
       this.#ensureWaveformCacheDir();
-      const count = Math.max(16, Math.min(36, duration <= 25 ? 16 : duration <= 120 ? 24 : 36));
-      const cols = 6;
+      const baseCount = duration <= 25 ? 16 : duration <= 120 ? 24 : 36;
+      const count = Math.max(12, Math.min(qProf.spriteMaxCount, baseCount));
+      const cols = count <= 16 ? 4 : 6;
       const rows = Math.ceil(count / cols);
-      const tileW = 160;
+      const tileW = qProf.spriteTileW;
       const aspect = probe?.width && probe?.height ? probe.height / probe.width : 9 / 16;
-      const tileH = Math.max(64, Math.min(180, Math.round((tileW * aspect) / 2) * 2));
+      const tileH = Math.max(64, Math.min(200, Math.round((tileW * aspect) / 2) * 2));
       const fpsRate = Math.max(0.01, count / duration);
       const intervalSec = duration / count;
       const hasAlpha = Boolean(probe?.hasAlpha);
-      const tmpImg = path.join(this.waveformCacheDir, `${hash}_spr_${process.pid}_${crypto.randomBytes(3).toString('hex')}.tmp.jpg`);
+      const tmpImg = path.join(this.waveformCacheDir, `${hash}_spr_${qProf.id}_${process.pid}_${crypto.randomBytes(3).toString('hex')}.tmp.jpg`);
 
       try {
         const scalePad = `fps=${fpsRate.toFixed(4)},scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2:color=0x14151a`;
-        const runSprite = async (useAlpha) => {
+        const runSprite = async (useAlpha, { keyframeOnly = true } = {}) => {
           const filterArgs = useAlpha
             ? [
                 '-filter_complex',
@@ -1479,37 +1659,51 @@ export class VideoService {
                 '[tout]',
               ]
             : ['-map', '0:v:0', '-vf', `${scalePad},format=yuv420p,tile=${cols}x${rows}`];
+          // `-skip_frame nokey` decodes only I-frames (30x+ faster on 1080p/4K videos, avoiding CPU/IO storms)
+          const decodePreArgs = keyframeOnly ? ['-skip_frame', 'nokey'] : [];
           await this.#runCommand(
             this.ffmpegBin,
             [
               '-hide_banner',
               '-loglevel',
               'error',
+              '-protocol_whitelist',
+              'file,pipe',
               '-threads',
               '2',
+              ...decodePreArgs,
               '-i',
               filePath,
               ...filterArgs,
               '-frames:v',
               '1',
               '-q:v',
-              '6',
+              qProf.spriteJpegQ,
               '-y',
               tmpImg,
             ],
-            24000
+            keyframeOnly ? 14000 : 20000
           );
+        };
+
+        const runWithFallback = async (useAlpha) => {
+          try {
+            await runSprite(useAlpha, { keyframeOnly: true });
+            if (fs.existsSync(tmpImg) && fs.statSync(tmpImg).size > 200) return;
+          } catch {}
+          try { if (fs.existsSync(tmpImg)) fs.unlinkSync(tmpImg); } catch {}
+          await runSprite(useAlpha, { keyframeOnly: false });
         };
 
         if (hasAlpha) {
           try {
-            await runSprite(true);
+            await runWithFallback(true);
           } catch {
             try { if (fs.existsSync(tmpImg)) fs.unlinkSync(tmpImg); } catch {}
-            await runSprite(false);
+            await runWithFallback(false);
           }
         } else {
-          await runSprite(false);
+          await runWithFallback(false);
         }
 
         if (!fs.existsSync(tmpImg) || fs.statSync(tmpImg).size <= 200) {
@@ -1530,6 +1724,7 @@ export class VideoService {
           count,
           intervalSec: Math.round(intervalSec * 1000) / 1000,
           duration,
+          quality: qProf.id,
         };
         try {
           fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
@@ -1538,7 +1733,7 @@ export class VideoService {
 
         const imgBuf = fs.readFileSync(imgPath);
         const spriteDataUrl = `data:image/jpeg;base64,${imgBuf.toString('base64')}`;
-        const qs = new URLSearchParams({ token: this.mediaToken, path: filePath, mode: 'sprite', hash });
+        const qs = new URLSearchParams({ token: this.mediaToken, path: filePath, mode: 'sprite', hash, quality: qProf.id });
         const relUrl = `/api/media/stream?${qs.toString()}`;
         const spriteUrl = mediaBaseUrl ? `${mediaBaseUrl.replace(/\/+$/, '')}${relUrl}` : relUrl;
         return { ok: true, ...meta, spriteDataUrl, spriteUrl };
@@ -1546,11 +1741,11 @@ export class VideoService {
         try { if (fs.existsSync(tmpImg)) fs.unlinkSync(tmpImg); } catch {}
         return { ok: false, unavailable: true, error: String(err?.message || err) };
       } finally {
-        this.inflightSprites.delete(hash);
+        this.inflightSprites.delete(inflightKey);
       }
     })();
 
-    this.inflightSprites.set(hash, job);
+    this.inflightSprites.set(inflightKey, job);
     return job;
   }
 
@@ -1575,7 +1770,7 @@ export class VideoService {
       fileName = `${base}_${timeTag}_${cleanTag}_${rand}.${ext}`;
     }
     const outPath = path.join(this.frameCapturesDir, fileName);
-    const tmpPath = path.join(this.frameCapturesDir, `${fileName}.${process.pid}.tmp.${ext}`);
+    const tmpPath = path.join(this.frameCapturesDir, `${fileName}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp.${ext}`);
 
     try {
       let wrote = false;
@@ -1587,6 +1782,8 @@ export class VideoService {
               '-hide_banner',
               '-loglevel',
               'error',
+              '-protocol_whitelist',
+              'file,pipe',
               '-ss',
               safeTime.toFixed(3),
               '-i',
@@ -1658,16 +1855,17 @@ export class VideoService {
     }
   }
 
-  async prepareMedia(rawPath, { mediaBaseUrl = '', posterDataUrl = '' } = {}) {
+  async prepareMedia(rawPath, { mediaBaseUrl = '', posterDataUrl = '', quality = 'balanced' } = {}) {
     const probed = await this.probeMedia(rawPath);
     if (!probed.ok) return probed;
 
     const { path: filePath, key, ext, isAudio, sizeBytes, mtimeMs, probe, statsLabel } = probed;
     const hash = this.#makeCacheHash(key, { mtimeMs, size: sizeBytes });
     const hasFfmpeg = Boolean(this.ffmpegBin);
+    const qProf = getMediaQualityProfile(quality);
 
     if (isAudio) {
-      const decision = decideAudioStrategy({ ext, sizeBytes, probe, hasFfmpeg });
+      const decision = decideAudioStrategy({ ext, sizeBytes, probe, hasFfmpeg, quality: qProf.id });
       let ready = true;
       let preparing = false;
       let failedError = '';
@@ -1675,7 +1873,7 @@ export class VideoService {
       const streamMode = decision.strategy === 'native_fallback' ? 'direct' : decision.strategy;
 
       if (decision.strategy === 'transcode_audio_cached') {
-        const st = this.#startAudioPrepareJob(filePath, hash);
+        const st = this.#startAudioPrepareJob(filePath, hash, { quality: qProf.id });
         if (st.ready) {
           playablePath = st.filePath;
           ready = true;
@@ -1689,11 +1887,11 @@ export class VideoService {
       }
 
       // Fast synchronous WAV waveform or cache hit so playback + waveform both open instantly
-      let waveform = this.#readCachedWaveform(hash);
+      let waveform = this.#readCachedWaveform(hash, qProf.waveformBuckets);
       if (!waveform && ext === '.wav') {
-        const wav = extractWavWaveformFast(filePath, { buckets: DEFAULT_WAVEFORM_BUCKETS });
+        const wav = extractWavWaveformFast(filePath, { buckets: qProf.waveformBuckets });
         if (wav.ok) {
-          this.#writeCachedWaveform(hash, wav);
+          this.#writeCachedWaveform(hash, wav, qProf.waveformBuckets);
           waveform = wav;
         }
       }
@@ -1703,6 +1901,7 @@ export class VideoService {
         path: filePath,
         mode: streamMode,
         hash,
+        quality: qProf.id,
       });
       const relStreamUrl = `/api/media/stream?${qs.toString()}`;
       const fullStreamUrl = mediaBaseUrl ? `${mediaBaseUrl.replace(/\/+$/, '')}${relStreamUrl}` : relStreamUrl;
@@ -1745,6 +1944,12 @@ export class VideoService {
         autoRender: true,
         supportsPaperMode: false,
         ffmpegAvailable: hasFfmpeg,
+        quality: qProf.id,
+        qualityLabel: qProf.label,
+        qualityShortLabel: qProf.shortLabel,
+        preloadMode: qProf.preloadMode,
+        lazyEnrich: qProf.lazyEnrich,
+        chunkBytes: qProf.chunkBytes,
         strategy: decision.strategy,
         strategyReason: decision.reason,
         ready,
@@ -1781,7 +1986,7 @@ export class VideoService {
     }
 
     const hasAlpha = Boolean(probe?.hasAlpha);
-    const decision = decideVideoStrategy({ ext, sizeBytes, probe, hasFfmpeg });
+    const decision = decideVideoStrategy({ ext, sizeBytes, probe, hasFfmpeg, quality: qProf.id });
 
     let ready = true;
     let preparing = false;
@@ -1790,7 +1995,7 @@ export class VideoService {
     const streamMode = decision.strategy === 'native_fallback' ? 'direct' : decision.strategy;
 
     if (decision.strategy === 'remux' || decision.strategy === 'transcode_cached') {
-      const st = this.#startPrepareJob(filePath, hash, decision, { hasAlpha });
+      const st = this.#startPrepareJob(filePath, hash, decision, { hasAlpha, quality: qProf.id });
       if (st.ready) {
         playablePath = st.filePath;
         ready = true;
@@ -1808,6 +2013,7 @@ export class VideoService {
       path: filePath,
       mode: streamMode,
       hash,
+      quality: qProf.id,
       ...(hasAlpha ? { alpha: '1' } : {}),
     });
     const relStreamUrl = `/api/media/stream?${qs.toString()}`;
@@ -1824,7 +2030,7 @@ export class VideoService {
       playableSize > 0 &&
       playableSize <= MAX_INLINE_BLOB_BYTES;
 
-    const cachedWave = this.#readCachedWaveform(hash);
+    const cachedWave = this.#readCachedWaveform(hash, qProf.waveformBuckets);
 
     const warnings = [];
     if (decision.strategy === 'native_fallback') {
@@ -1848,6 +2054,12 @@ export class VideoService {
       autoRender: true,
       supportsPaperMode: false,
       ffmpegAvailable: hasFfmpeg,
+      quality: qProf.id,
+      qualityLabel: qProf.label,
+      qualityShortLabel: qProf.shortLabel,
+      preloadMode: qProf.preloadMode,
+      lazyEnrich: qProf.lazyEnrich,
+      chunkBytes: qProf.chunkBytes,
       strategy: decision.strategy,
       strategyReason: decision.reason,
       ready,
@@ -1888,28 +2100,29 @@ export class VideoService {
     return this.prepareMedia(rawPath, opts);
   }
 
-  async readMediaBlob(rawPath, { mode = '' } = {}) {
+  async readMediaBlob(rawPath, { mode = '', quality = 'balanced' } = {}) {
     const probed = await this.probeMedia(rawPath);
     if (!probed.ok) return probed;
     const { path: filePath, key, ext, isAudio, sizeBytes, mtimeMs, probe } = probed;
     const hash = this.#makeCacheHash(key, { mtimeMs, size: sizeBytes });
+    const q = normalizeMediaQuality(quality);
     const decision = isAudio
-      ? decideAudioStrategy({ ext, sizeBytes, probe, hasFfmpeg: Boolean(this.ffmpegBin) })
-      : decideVideoStrategy({ ext, sizeBytes, probe, hasFfmpeg: Boolean(this.ffmpegBin) });
+      ? decideAudioStrategy({ ext, sizeBytes, probe, hasFfmpeg: Boolean(this.ffmpegBin), quality: q })
+      : decideVideoStrategy({ ext, sizeBytes, probe, hasFfmpeg: Boolean(this.ffmpegBin), quality: q });
     const effectiveMode = mode || decision.strategy;
 
     let targetFile = filePath;
     let mime = getMediaMimeForExt(ext);
     if (effectiveMode === 'remux' || effectiveMode === 'transcode_cached') {
-      const cached = this.#getCachedMp4Path(hash, effectiveMode, Boolean(probe?.hasAlpha));
-      if (fs.existsSync(cached) && fs.statSync(cached).size > 256) {
+      const cached = this.#resolveReadyCachedMp4Path(hash, effectiveMode, Boolean(probe?.hasAlpha), q);
+      if (cached) {
         targetFile = cached;
         mime = 'video/mp4';
       } else {
         return { ok: false, preparing: true, error: '视频仍在准备中' };
       }
     } else if (effectiveMode === 'transcode_audio_cached') {
-      const cached = this.#getCachedAudioPath(hash);
+      const cached = this.#getCachedAudioPath(hash, q);
       if (fs.existsSync(cached) && fs.statSync(cached).size > 256) {
         targetFile = cached;
         mime = 'audio/mp4';
@@ -1931,7 +2144,7 @@ export class VideoService {
     };
   }
 
-  #sendFileRange(req, res, filePath, contentType, extraHeaders = null) {
+  #sendFileRange(req, res, filePath, contentType, extraHeaders = null, { openEndChunkBytes = 0 } = {}) {
     let st;
     try {
       st = fs.statSync(filePath);
@@ -1977,7 +2190,10 @@ export class VideoService {
     };
 
     if (rangeHeader && ifRangeMatches) {
-      const parsed = parseHttpRangeHeader(rangeHeader, totalSize);
+      const parsed = parseHttpRangeHeader(rangeHeader, totalSize, {
+        maxOpenEndBytes: openEndChunkBytes,
+        maxExplicitBytes: openEndChunkBytes > 0 ? MAX_EXPLICIT_RANGE_BYTES : 0,
+      });
       if (!parsed || parsed.invalid) {
         res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${totalSize}` });
         res.end();
@@ -2007,15 +2223,15 @@ export class VideoService {
     pipeStream(fs.createReadStream(filePath, { highWaterMark: 256 * 1024 }));
   }
 
-  #streamLiveTranscode(req, res, filePath, startSec = 0, { hasAlpha = false, audioOnly = false } = {}) {
+  #streamLiveTranscode(req, res, filePath, startSec = 0, { hasAlpha = false, audioOnly = false, quality = 'balanced' } = {}) {
     if (!this.ffmpegBin) {
       res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('ffmpeg unavailable');
       return;
     }
     const args = audioOnly
-      ? buildAudioTranscodeArgs(filePath, 'pipe:1', { live: true, startSec })
-      : buildTranscodeArgs(filePath, 'pipe:1', { hasAlpha, live: true, startSec });
+      ? buildAudioTranscodeArgs(filePath, 'pipe:1', { live: true, startSec, quality })
+      : buildTranscodeArgs(filePath, 'pipe:1', { hasAlpha, live: true, startSec, quality });
 
     const corsHeaders = buildMediaStreamCorsHeaders(req, res);
     res.writeHead(200, {
@@ -2034,12 +2250,27 @@ export class VideoService {
     this.activeProcs.add(child);
 
     let cleaned = false;
+    let killEscalateTimer = null;
+    const clearEscalate = () => {
+      if (killEscalateTimer) {
+        clearTimeout(killEscalateTimer);
+        killEscalateTimer = null;
+      }
+    };
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      this.activeProcs.delete(child);
       try {
-        if (!child.killed) child.kill();
+        if (child.exitCode === null && !child.killed) {
+          child.kill();
+          killEscalateTimer = setTimeout(() => {
+            killEscalateTimer = null;
+            try {
+              if (child.exitCode === null) child.kill('SIGKILL');
+            } catch {}
+          }, 2000);
+          killEscalateTimer.unref?.();
+        }
       } catch {}
     };
 
@@ -2055,8 +2286,14 @@ export class VideoService {
       });
       child.stdout.pipe(res);
     }
-    child.on('exit', cleanup);
+    child.on('close', () => {
+      clearEscalate();
+      this.activeProcs.delete(child);
+      cleanup();
+    });
     child.on('error', () => {
+      clearEscalate();
+      this.activeProcs.delete(child);
       cleanup();
       try { res.end(); } catch {}
     });
@@ -2115,10 +2352,12 @@ export class VideoService {
     const mode = rawMode === 'native_fallback' ? 'direct' : rawMode;
 
     const hasAlpha = url.searchParams.get('alpha') === '1';
+    const quality = normalizeMediaQuality(url.searchParams.get('quality'));
+    const qProf = getMediaQualityProfile(quality);
     const hash = this.#makeCacheHash(safe.key, safe.stat);
 
     if (mode === 'sprite') {
-      const { imgPath } = this.#getSpriteCachePaths(hash);
+      const { imgPath } = this.#getSpriteCachePaths(hash, quality);
       if (fs.existsSync(imgPath)) {
         this.#sendFileRange(req, res, imgPath, 'image/jpeg', corsHeaders);
         return;
@@ -2130,20 +2369,20 @@ export class VideoService {
 
     if (mode === 'transcode_live') {
       const startSec = Number(url.searchParams.get('start') || 0);
-      this.#streamLiveTranscode(req, res, safe.filePath, startSec, { hasAlpha, audioOnly: false });
+      this.#streamLiveTranscode(req, res, safe.filePath, startSec, { hasAlpha, audioOnly: false, quality });
       return;
     }
 
     if (mode === 'transcode_audio_live') {
       const startSec = Number(url.searchParams.get('start') || 0);
-      this.#streamLiveTranscode(req, res, safe.filePath, startSec, { audioOnly: true });
+      this.#streamLiveTranscode(req, res, safe.filePath, startSec, { audioOnly: true, quality });
       return;
     }
 
     if (mode === 'transcode_audio_cached') {
-      const cached = this.#getCachedAudioPath(hash);
+      const cached = this.#getCachedAudioPath(hash, quality);
       if (fs.existsSync(cached) && fs.statSync(cached).size > 256) {
-        this.#sendFileRange(req, res, cached, 'audio/mp4', corsHeaders);
+        this.#sendFileRange(req, res, cached, 'audio/mp4', corsHeaders, { openEndChunkBytes: qProf.chunkBytes });
         return;
       }
       res.writeHead(409, { 'Content-Type': 'text/plain; charset=utf-8', ...corsHeaders });
@@ -2152,16 +2391,9 @@ export class VideoService {
     }
 
     if (mode === 'remux' || mode === 'transcode_cached') {
-      const cached = this.#getCachedMp4Path(hash, mode, hasAlpha);
-      const fallbackCached = hasAlpha ? this.#getCachedMp4Path(hash, mode, false) : '';
-      const resolvedCached =
-        fs.existsSync(cached) && fs.statSync(cached).size > 256
-          ? cached
-          : fallbackCached && fs.existsSync(fallbackCached) && fs.statSync(fallbackCached).size > 256
-          ? fallbackCached
-          : '';
+      const resolvedCached = this.#resolveReadyCachedMp4Path(hash, mode, hasAlpha, quality);
       if (resolvedCached) {
-        this.#sendFileRange(req, res, resolvedCached, 'video/mp4', corsHeaders);
+        this.#sendFileRange(req, res, resolvedCached, 'video/mp4', corsHeaders, { openEndChunkBytes: qProf.chunkBytes });
         return;
       }
       res.writeHead(409, { 'Content-Type': 'text/plain; charset=utf-8', ...corsHeaders });
@@ -2169,7 +2401,7 @@ export class VideoService {
       return;
     }
 
-    this.#sendFileRange(req, res, safe.filePath, getMediaMimeForExt(ext), corsHeaders);
+    this.#sendFileRange(req, res, safe.filePath, getMediaMimeForExt(ext), corsHeaders, { openEndChunkBytes: qProf.chunkBytes });
   }
 
   handleRawFileHttp(req, res, url) {

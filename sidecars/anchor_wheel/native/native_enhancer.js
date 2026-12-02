@@ -2589,20 +2589,113 @@
           : `<div class="aw-link-row-snippet">${dirFiles.length ? '无匹配的直属文件。' : '当前文件夹暂无直属文件。'}</div>`;
       } else {
         const filtered = q
-          ? out.filter((o) => String(o.label || '').toLowerCase().includes(q) || String(o.resolvedPath || '').toLowerCase().includes(q))
+          ? out.filter(
+              (o) =>
+                String(o.label || '').toLowerCase().includes(q) ||
+                String(o.resolvedPath || '').toLowerCase().includes(q) ||
+                String(o.rawTarget || '').toLowerCase().includes(q) ||
+                String(o.badge || '').toLowerCase().includes(q)
+            )
           : out;
         bodyEl.innerHTML = filtered.length
           ? filtered
-              .map((o) => {
+              .map((o, idx) => {
                 const isDir = Boolean(o.isDirectory || /[\\/]$/.test(o.rawTarget || ''));
+                const isOpenable = o.openable !== undefined ? Boolean(o.openable) : Boolean(o.exists);
+                const badgeText = isOpenable
+                  ? `${o.badge && o.badge !== '文档' && o.badge !== '文本/代码' ? `${o.badge} · ` : ''}L${o.line}`
+                  : o.badge || '文件不存在';
+                const subText = isOpenable
+                  ? o.resolvedPath || o.rawTarget
+                  : o.reasonTitle || o.resolvedPath || o.rawTarget;
                 return `
-              <button type="button" class="aw-link-row" data-aw-jump="${esc(o.resolvedPath)}" data-aw-line="${o.lineStart || ''}" data-aw-dir="${isDir ? '1' : '0'}" ${o.exists ? '' : 'disabled'}>
-                <div class="aw-link-row-top"><span class="aw-link-row-title">${esc(o.label || baseName(o.resolvedPath))}</span><span class="aw-link-row-badge" data-dead="${o.exists ? '0' : '1'}">${o.exists ? `L${o.line}` : '路径不存在'}</span></div>
-                <div class="aw-link-row-snippet">${esc(o.resolvedPath)}</div>
+              <button type="button" class="aw-link-row" data-aw-out-idx="${idx}" data-aw-openable="${isOpenable ? '1' : '0'}" data-aw-dir="${isDir ? '1' : '0'}" title="${esc(o.reasonDetail || o.resolvedPath || o.rawTarget || '')}">
+                <div class="aw-link-row-top"><span class="aw-link-row-title">${esc(o.label || baseName(o.resolvedPath || o.rawTarget))}</span><span class="aw-link-row-badge" data-dead="${isOpenable ? '0' : '1'}">${esc(badgeText)}</span></div>
+                <div class="aw-link-row-snippet">${esc(subText)}</div>
               </button>`;
               })
               .join('')
           : `<div class="aw-link-row-snippet">${out.length ? '无匹配的链接记录。' : '当前文档暂无本地链接。'}</div>`;
+
+        for (const outBtn of bodyEl.querySelectorAll('[data-aw-out-idx]')) {
+          const idx = Number(outBtn.getAttribute('data-aw-out-idx'));
+          const o = filtered[idx];
+          if (!o) continue;
+          outBtn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            const isOpenable = o.openable !== undefined ? Boolean(o.openable) : Boolean(o.exists);
+            if (isOpenable && o.resolvedPath) {
+              closePopover();
+              await handleLinkActivation(
+                {
+                  path: o.resolvedPath,
+                  title: o.label || baseName(o.resolvedPath),
+                  lineStart: o.lineStart || null,
+                  isDirectory: Boolean(o.isDirectory || /[\\/]$/.test(o.rawTarget || '')),
+                },
+                { background: Boolean(ev.ctrlKey || ev.metaKey) }
+              );
+              return;
+            }
+            // Show exact diagnostic reason & actionable remedies for unopenable entries
+            let liveInfo = o;
+            try {
+              const live = await callRpc(
+                'resolveMdRef',
+                {
+                  sourcePath: activeFilePath,
+                  rawTarget: o.rawTarget || o.resolvedPath || '',
+                  kind: o.kind || 'inline_path',
+                  workspaceRoots: discoverWorkspaceRoots(discoverHostBridge().reduxStore),
+                },
+                5000
+              );
+              if (live?.ok && live.ref) liveInfo = live.ref;
+            } catch {}
+            if (liveInfo.openable && liveInfo.resolvedPath) {
+              closePopover();
+              await handleLinkActivation(
+                {
+                  path: liveInfo.resolvedPath,
+                  title: liveInfo.label || baseName(liveInfo.resolvedPath),
+                  lineStart: liveInfo.lineStart || null,
+                  isDirectory: Boolean(liveInfo.isDirectory),
+                },
+                { background: Boolean(ev.ctrlKey || ev.metaKey) }
+              );
+              return;
+            }
+            if (W.AnchorWheelDocViewer?.openRefDiagnosticPopover) {
+              W.AnchorWheelDocViewer.openRefDiagnosticPopover(D, outBtn, liveInfo, {
+                onOpenLocalRef: (refInfo, actOpts) => {
+                  closePopover();
+                  void handleLinkActivation(
+                    {
+                      path: refInfo.resolvedPath,
+                      title: refInfo.label || baseName(refInfo.resolvedPath),
+                      lineStart: refInfo.lineStart || null,
+                      isDirectory: Boolean(refInfo.isDirectory),
+                    },
+                    { background: Boolean(actOpts?.background) }
+                  );
+                },
+                onOpenExternal: async (p) => {
+                  const extRes = await callRpc('openExternal', { path: p });
+                  if (extRes?.ok) showToast('已调用系统默认应用打开');
+                  else showToast(`外部打开失败：${extRes?.error || '未知错误'}`);
+                },
+                onRevealPath: (p, rOpts) => void revealPathInExplorer(p, rOpts || {}),
+                onSearchFileName: (name) => {
+                  closePopover();
+                  openFileFinderModal({ query: name, category: 'all' });
+                },
+                onNotify: (msg) => showToast(msg),
+                themeHost: pop,
+                portalRoot: getPortalRoot(),
+              });
+            }
+          });
+        }
       }
 
       for (const jBtn of bodyEl.querySelectorAll('[data-aw-jump]')) {
@@ -2672,9 +2765,16 @@
     overlay.id = OVERLAY_ID;
     overlay.className = 'aw-encoding-overlay';
     applyThemeAttr(overlay, { isPanelHost: true });
-    const isMd = /\.(md|mdx)$/i.test(activeFilePath);
+    const isMd = /\.(md|mdx|markdown)$/i.test(activeFilePath);
+    const encRefMap = {};
+    if (isMd && Array.isArray(activeFileLinks?.outlinks)) {
+      for (const o of activeFileLinks.outlinks) {
+        const k = String(o?.rawTarget || '').trim();
+        if (k && (!encRefMap[k] || (o.openable && !encRefMap[k].openable))) encRefMap[k] = o;
+      }
+    }
     const bodyHtml = isMd
-      ? `<article class="aw-md-doc">${W.AnchorWheelMarkdown.renderMarkdown(res.text)}</article>`
+      ? `<article class="aw-md-doc">${W.AnchorWheelMarkdown.renderMarkdown(res.text, { refMap: Object.keys(encRefMap).length ? encRefMap : null })}</article>`
       : W.AnchorWheelMarkdown.renderCodeLines(res.text);
 
     overlay.innerHTML = `
@@ -2716,7 +2816,7 @@
       if (copyBtn) {
         ev.preventDefault();
         ev.stopPropagation();
-        const codeText = copyBtn.closest('.aw-code-block')?.querySelector('pre code, pre')?.textContent || '';
+        const codeText = copyBtn.closest('.aw-md-codewrap, .aw-code-block')?.querySelector('pre code, pre')?.textContent || '';
         if (codeText) {
           void (async () => {
             try {
@@ -2732,28 +2832,79 @@
         }
         return;
       }
-      const linkEl = ev.target?.closest?.('[data-aw-link]');
+      const linkEl = ev.target?.closest?.('[data-aw-link], [data-aw-ref-key]');
       if (linkEl) {
         ev.preventDefault();
         ev.stopPropagation();
-        const rawHref = linkEl.getAttribute('data-aw-link') || '';
+        const rawHref = linkEl.getAttribute('data-aw-ref-key') || linkEl.getAttribute('data-aw-link') || '';
+        const kind = linkEl.getAttribute('data-aw-ref-kind') || 'inline_path';
         if (!rawHref) return;
         if (/^https?:\/\//i.test(rawHref)) {
           void callRpc('openExternal', { path: rawHref });
           return;
         }
-        const resolved = resolvePathRelativeToActive(rawHref);
-        if (resolved?.path) {
-          void handleLinkActivation(
+        void (async () => {
+          const live = await callRpc(
+            'resolveMdRef',
             {
-              path: resolved.path,
-              title: baseName(resolved.path),
-              lineStart: resolved.lineStart || null,
-              isDirectory: Boolean(resolved.isDirectory),
+              sourcePath: activeFilePath,
+              rawTarget: rawHref,
+              kind,
+              workspaceRoots: discoverWorkspaceRoots(discoverHostBridge().reduxStore),
             },
-            { background: Boolean(ev.ctrlKey || ev.metaKey) }
+            5000
           );
-        }
+          const info = live?.ok && live.ref ? live.ref : null;
+          if (info && info.openable && info.resolvedPath) {
+            await handleLinkActivation(
+              {
+                path: info.resolvedPath,
+                title: info.label || baseName(info.resolvedPath),
+                lineStart: info.lineStart || null,
+                isDirectory: Boolean(info.isDirectory),
+              },
+              { background: Boolean(ev.ctrlKey || ev.metaKey) }
+            );
+            return;
+          }
+          if (info && !info.openable && W.AnchorWheelDocViewer?.openRefDiagnosticPopover) {
+            W.AnchorWheelDocViewer.openRefDiagnosticPopover(D, linkEl, info, {
+              onOpenLocalRef: (refInfo, actOpts) =>
+                void handleLinkActivation(
+                  {
+                    path: refInfo.resolvedPath,
+                    title: refInfo.label || baseName(refInfo.resolvedPath),
+                    lineStart: refInfo.lineStart || null,
+                    isDirectory: Boolean(refInfo.isDirectory),
+                  },
+                  { background: Boolean(actOpts?.background) }
+                ),
+              onOpenExternal: async (p) => {
+                const extRes = await callRpc('openExternal', { path: p });
+                if (extRes?.ok) showToast('已调用系统默认应用打开');
+                else showToast(`外部打开失败：${extRes?.error || '未知错误'}`);
+              },
+              onRevealPath: (p, rOpts) => void revealPathInExplorer(p, rOpts || {}),
+              onSearchFileName: (name) => openFileFinderModal({ query: name, category: 'all' }),
+              onNotify: (msg) => showToast(msg),
+              themeHost: overlay,
+              portalRoot: getPortalRoot(),
+            });
+            return;
+          }
+          const resolved = resolvePathRelativeToActive(rawHref);
+          if (resolved?.path) {
+            await handleLinkActivation(
+              {
+                path: resolved.path,
+                title: baseName(resolved.path),
+                lineStart: resolved.lineStart || null,
+                isDirectory: Boolean(resolved.isDirectory),
+              },
+              { background: Boolean(ev.ctrlKey || ev.metaKey) }
+            );
+          }
+        })();
       }
     });
     renderStrip();
@@ -2983,7 +3134,7 @@
   }
 
   function shouldAutoOpenDocOverlay(meta, hostState, mediaCompat = null) {
-    if (!meta || !meta.autoRender || meta.optionalTable) return false;
+    if (!meta || !meta.autoRender || meta.optionalTable || meta.optionalMarkdown) return false;
     if (!isPreviewEnabledForMeta(meta)) return false;
     const strategy = getPreviewStrategyForMeta(meta);
     if (strategy === 'manual_only') return false;
@@ -3198,6 +3349,7 @@
     docRenderSeq++;
     clearTimeout(docProbeTimer);
     docProbeTimer = null;
+    try { W.AnchorWheelDocViewer?.closeActiveRefDiagnosticPopover?.(); } catch {}
     try { docViewerInstance?.destroy?.(); } catch {}
     docViewerInstance = null;
     const existing = D.getElementById(DOC_OVERLAY_ID);
@@ -3256,21 +3408,30 @@
 
     const hadPriorSameKey = lastRenderedDocKey === targetKey && Boolean(lastRenderedDocData);
     const mediaTarget = isMediaMeta(meta);
-    if (!hadPriorSameKey) {
+    const mdTarget = Boolean(meta.optionalMarkdown);
+    if (!hadPriorSameKey || mdTarget) {
       const loadingPrefix = meta.isAudio
         ? '正在加载音频插件预览'
         : meta.isVideo
         ? '正在准备视频插件预览'
+        : mdTarget
+        ? '正在加载 Markdown 插件预览'
         : '正在加载插件预览';
       host.innerHTML = `<div class="aw-doc-loading-card">${loadingPrefix} ${S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath)} ...</div>`;
     }
     const rpcAction = meta.isAudio ? 'prepareMedia' : meta.isVideo ? 'prepareVideo' : 'renderDocument';
-    let res = await callRpc(rpcAction, { path: targetPath }, 18000);
+    const mediaQualityPref = settings.mediaPreviewQuality || 'balanced';
+    const rpcPayload = mdTarget
+      ? { path: targetPath, workspaceRoots: discoverWorkspaceRoots(discoverHostBridge().reduxStore) }
+      : mediaTarget
+      ? { path: targetPath, quality: mediaQualityPref }
+      : { path: targetPath };
+    let res = await callRpc(rpcAction, rpcPayload, 18000);
     if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
       return false;
     }
     if (!res || (!res.ok && (res.offline || res.timeout))) {
-      if (!hadPriorSameKey) {
+      if (!hadPriorSameKey || mdTarget) {
         const safeName = S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath);
         const retryHint = res?.offline
           ? `正在重新连接后台服务，自动重试 ${safeName} ...`
@@ -3281,7 +3442,7 @@
       if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
         return false;
       }
-      res = await callRpc(rpcAction, { path: targetPath }, 22000);
+      res = await callRpc(rpcAction, rpcPayload, 22000);
       if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
         return false;
       }
@@ -3324,11 +3485,52 @@
     lastRenderedDocKey = targetKey;
     lastRenderedDocData = res;
 
+    const mdPreviewCtrl =
+      mdTarget && S?.createPreviewController
+        ? S.createPreviewController({
+            document: D,
+            mountRoot: getPortalRoot(),
+            fetchPreview,
+            getTheme,
+            getDelayMs: () => settings.hoverPreviewDelayMs ?? 250,
+            getAnimated: () => settings.videoPreviewAnimated !== false,
+            isOwnerOpen: () => Boolean(docOverlayVisible && docOverlayTargetKey === targetKey),
+          })
+        : null;
+
     try { docViewerInstance?.destroy?.(); } catch {}
     docViewerInstance = W.AnchorWheelDocViewer.mountDocumentViewer(host, docData, {
       paperMode: Boolean(settings.richDocPaperMode),
       compactChrome: Boolean(hasNativeHeader),
       rawLabel: meta.optionalTable ? '源码视图' : '官方预览',
+      portalRoot: getPortalRoot(),
+      previewCtrl: mdPreviewCtrl,
+      onResolveMdRef: mdTarget
+        ? (payload) =>
+            callRpc(
+              'resolveMdRef',
+              {
+                ...payload,
+                workspaceRoots: discoverWorkspaceRoots(discoverHostBridge().reduxStore),
+              },
+              6000
+            )
+        : null,
+      onOpenLocalRef: mdTarget
+        ? (refInfo, actOpts) =>
+            void handleLinkActivation(
+              {
+                path: refInfo.resolvedPath,
+                title: refInfo.label || baseName(refInfo.resolvedPath),
+                lineStart: refInfo.lineStart || null,
+                isDirectory: Boolean(refInfo.isDirectory),
+              },
+              { background: Boolean(actOpts?.background) }
+            )
+        : null,
+      onRevealPath: mdTarget ? (p, rOpts) => void revealPathInExplorer(p, rOpts || {}) : null,
+      onSearchFileName: mdTarget ? (name) => openFileFinderModal({ query: name, category: 'all' }) : null,
+      onStartDragLocalRef: mdTarget ? (payload) => { dragPayload = payload; } : null,
       getDisplayPath: (p) => computeDisplayRelativePath(p),
       getTabHotkey: () => settings.tabCustomHotkey || 'Tab',
       mediaAlwaysPlugin: (settings.mediaPreviewStrategy || 'auto_yield') === 'always_plugin',
@@ -3349,17 +3551,49 @@
         void callRpc('updateSettings', { settings: { richDocPaperMode: Boolean(nextPaper) } });
       },
       onRequestHiRes: (p) => callRpc('renderSlidesHiRes', { path: p || targetPath }, 32000),
+      mediaPreviewQuality: settings.mediaPreviewQuality || 'balanced',
+      onSwitchMediaQuality: mediaTarget
+        ? (p, q) => callRpc(meta.isAudio ? 'prepareMedia' : 'prepareVideo', { path: p || targetPath, quality: q }, 15000)
+        : null,
+      onSaveDefaultMediaQuality: mediaTarget
+        ? (q) => {
+            settings = { ...settings, mediaPreviewQuality: q };
+            void callRpc('updateSettings', { settings: { mediaPreviewQuality: q } });
+            const lbl = q === 'fast' ? '极速流畅' : q === 'high' ? '原画高保真' : '均衡标准';
+            showToast(`已将「${lbl}」设为全局默认音视频预览画质`);
+          }
+        : null,
       onPollVideoReady: mediaTarget
-        ? (p) => callRpc(meta.isAudio ? 'prepareMedia' : 'prepareVideo', { path: p || targetPath }, 12000)
+        ? (p, qOpts) =>
+            callRpc(
+              meta.isAudio ? 'prepareMedia' : 'prepareVideo',
+              { path: p || targetPath, quality: qOpts?.quality || settings.mediaPreviewQuality || 'balanced' },
+              12000
+            )
         : null,
       onReadMediaBlob: mediaTarget
-        ? (p, mode) => callRpc('readMediaBlob', { path: p || targetPath, mode: mode || '' }, 15000)
+        ? (p, mode) =>
+            callRpc(
+              'readMediaBlob',
+              { path: p || targetPath, mode: mode || '', quality: settings.mediaPreviewQuality || 'balanced' },
+              15000
+            )
         : null,
       onFetchWaveform: mediaTarget
-        ? (p) => callRpc('getMediaWaveform', { path: p || targetPath }, 25000)
+        ? (p, qOpts) =>
+            callRpc(
+              'getMediaWaveform',
+              { path: p || targetPath, quality: qOpts?.quality || settings.mediaPreviewQuality || 'balanced' },
+              25000
+            )
         : null,
       onFetchVideoSprite: meta.isVideo
-        ? (p) => callRpc('getVideoSprite', { path: p || targetPath }, 25000)
+        ? (p, qOpts) =>
+            callRpc(
+              'getVideoSprite',
+              { path: p || targetPath, quality: qOpts?.quality || settings.mediaPreviewQuality || 'balanced' },
+              25000
+            )
         : null,
       onCaptureVideoFrame: meta.isVideo
         ? (payload) => callRpc('captureVideoFrame', payload, 15000)
@@ -3859,7 +4093,7 @@
       strip.appendChild(pill);
     }
 
-    if (activeFilePath && (activeIsDirectory || /\.(md|mdx|txt)$/i.test(activeFilePath)) && (!roleInfo || roleInfo.role !== 'anchor')) {
+    if (activeFilePath && (activeIsDirectory || /\.(md|mdx|markdown|txt)$/i.test(activeFilePath)) && (!roleInfo || roleInfo.role !== 'anchor')) {
       const pinBtn = markOwned(D.createElement('button'));
       pinBtn.className = 'aw-status-pill';
       pinBtn.textContent = '设为母页';
@@ -3970,7 +4204,12 @@
       docBtn.className = 'aw-status-pill';
       docBtn.setAttribute('data-aw-role', 'doc-preview-btn');
       const isMediaBtn = isMediaMeta(activeRichMeta);
-      if (isMediaBtn || (lastHostPreviewState !== 'native_rich' && lastHostPreviewState !== 'companion_mounted')) {
+      if (
+        isMediaBtn ||
+        (!activeRichMeta.optionalMarkdown &&
+          lastHostPreviewState !== 'native_rich' &&
+          lastHostPreviewState !== 'companion_mounted')
+      ) {
         docBtn.setAttribute('data-has-links', '1');
       }
       const pillLabel = activeRichMeta.isAudio
@@ -3983,6 +4222,8 @@
         ? '切换至音频插件预览（支持滚轮缩放、A-B 循环、200% 增益与批注发给 AI）'
         : activeRichMeta.isVideo
         ? '切换至视频插件预览（支持逐帧步进、同步音轨波形、全屏与画面圈选批注）'
+        : activeRichMeta.optionalMarkdown
+        ? '切换至 Markdown 插件预览（支持直接点击文中所有本地真实文件/文件夹，并精准诊断无法打开的原因）'
         : activeRichMeta.optionalTable
         ? `以结构化表格方式查看此 ${activeRichMeta.badge} 文件`
         : lastHostPreviewState === 'native_rich'
@@ -4223,13 +4464,19 @@
       const earlyWrap = getContentContainer(getRightPaneColumn());
       const { mountParent: earlyMount } = earlyWrap ? resolveDocMountLayout(earlyWrap) : { mountParent: null };
       const curOverlay = D.getElementById(DOC_OVERLAY_ID);
-      if (
-        earlyMount &&
-        (!docOverlayVisible || !curOverlay || curOverlay.parentElement !== earlyMount || docOverlayTargetKey !== earlyFileKey)
-      ) {
+      const mediaStillMounted = Boolean(
+        docOverlayVisible &&
+          curOverlay &&
+          curOverlay.isConnected &&
+          earlyWrap?.contains(curOverlay) &&
+          docOverlayTargetKey === earlyFileKey
+      );
+      if (earlyMount && !mediaStillMounted) {
         clearTimeout(docProbeTimer);
         docProbeTimer = null;
         void openDocOverlay({ force: false });
+      } else if (mediaStillMounted && curOverlay?.parentElement) {
+        hideNativeContentSiblings(curOverlay.parentElement, new Set([DOC_OVERLAY_ID]));
       }
     }
 
@@ -4316,7 +4563,18 @@
         docProbeTimer = null;
         const { mountParent } = resolveDocMountLayout(contentWrap);
         const curOverlay = D.getElementById(DOC_OVERLAY_ID);
-        if (
+        // Never destroy & remount an active media studio just because Antigravity finished hydrating an inner wrapper!
+        const keepActiveMediaOverlay = Boolean(
+          docOverlayVisible &&
+            isMediaMeta(activeDocMeta) &&
+            curOverlay &&
+            curOverlay.isConnected &&
+            contentWrap.contains(curOverlay) &&
+            docOverlayTargetKey === curFileKey
+        );
+        if (keepActiveMediaOverlay) {
+          hideNativeContentSiblings(curOverlay.parentElement, new Set([DOC_OVERLAY_ID]));
+        } else if (
           !docOverlayVisible ||
           !curOverlay ||
           curOverlay.parentElement !== mountParent ||
@@ -5209,10 +5467,14 @@
         } else if (docOverlayVisible && contentEl) {
           const { mountParent } = resolveDocMountLayout(contentEl);
           const docOv = D.getElementById(DOC_OVERLAY_ID);
-          if (!docOv || docOv.parentElement !== mountParent) {
+          const curMetaObs = getActiveRichDocMeta();
+          const keepMediaInPlace = Boolean(
+            isMediaMeta(curMetaObs) && docOv && docOv.isConnected && contentEl.contains(docOv)
+          );
+          if (!docOv || (!keepMediaInPlace && docOv.parentElement !== mountParent)) {
             scheduleSync();
           } else {
-            hideNativeContentSiblings(mountParent, new Set([DOC_OVERLAY_ID]));
+            hideNativeContentSiblings(docOv.parentElement || mountParent, new Set([DOC_OVERLAY_ID]));
           }
         } else if (!docOverlayVisible && contentEl && getActiveRichDocMeta()?.autoRender) {
           const nextHostState = inspectHostFileViewState(contentEl);
@@ -5249,6 +5511,7 @@
         richDocAutoStrategy: settings.richDocAutoStrategy || 'auto_yield',
         mediaPreviewEnabled: settings.mediaPreviewEnabled !== false,
         mediaPreviewStrategy: settings.mediaPreviewStrategy || 'auto_yield',
+        mediaPreviewQuality: settings.mediaPreviewQuality || 'balanced',
         explicitThemePanelScope: settings.explicitThemePanelScope || 'controls_only',
         videoWheelZoomEnabled: settings.videoWheelZoomEnabled !== false,
         uiClickMotionEnabled: Boolean(settings.uiClickMotionEnabled),

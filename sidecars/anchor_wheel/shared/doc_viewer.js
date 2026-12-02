@@ -56,6 +56,7 @@
     /\.(?:docx|docm|dotx|doc|xlsx|xlsm|xltx|xls|pptx|ppsx|potx|ppt|odt|ods|odp|rtf|epub|sqlite|sqlite3|db|zip|tar|tgz|7z|rar|glb|ttf|otf|woff|woff2|pdf|psd|psb|aep|prproj|ai|mogrt|indd)$/i;
   const PREFER_WHEN_RAW_EXT_RE = /\.(?:ipynb|eml|stl|obj|aepx|prtextstyle|sesx)$/i;
   const OPTIONAL_TABLE_EXT_RE = /\.(?:csv|tsv|jsonl|ndjson|srt|ass|ssa|vtt|lrc|cube)$/i;
+  const OPTIONAL_MARKDOWN_EXT_RE = /\.(?:md|mdx|markdown)$/i;
 
   function classifyDocPathClient(filePath) {
     const p = String(filePath || '').trim().replace(/[\\/]+$/, '');
@@ -128,7 +129,20 @@
         autoRender: false,
         preferWhenRawCode: false,
         optionalTable: true,
+        optionalMarkdown: false,
         pillLabel: isLut ? 'LUT 预览' : isSubtitle ? '时间轴表' : '表格预览',
+        isBinaryDoc: false,
+      };
+    }
+    if (OPTIONAL_MARKDOWN_EXT_RE.test(p)) {
+      return {
+        ext,
+        badge: ext === 'mdx' ? 'MDX' : 'MD',
+        autoRender: false,
+        preferWhenRawCode: false,
+        optionalTable: false,
+        optionalMarkdown: true,
+        pillLabel: 'MD 插件预览',
         isBinaryDoc: false,
       };
     }
@@ -563,6 +577,264 @@
     return null;
   }
 
+  function resolveMarkdownRenderer() {
+    if (typeof globalThis !== 'undefined' && globalThis.AnchorWheelMarkdown) {
+      return globalThis.AnchorWheelMarkdown;
+    }
+    if (typeof module !== 'undefined' && module.exports) {
+      try {
+        return require('./markdown_render.js');
+      } catch {}
+    }
+    return null;
+  }
+
+  let activeRefDiagCleanup = null;
+
+  function closeActiveRefDiagnosticPopover() {
+    if (typeof activeRefDiagCleanup === 'function') {
+      const fn = activeRefDiagCleanup;
+      activeRefDiagCleanup = null;
+      try { fn(); } catch {}
+    }
+  }
+
+  /**
+   * Opens a crisp anchored diagnostic popover explaining WHY a Markdown local reference
+   * cannot be directly opened in the sidebar, plus truthful category-specific actions
+   * (e.g. matched local files for wildcards, candidate picker for ambiguous names,
+   * reveal in explorer, open parent folder, or pre-filled Global File Finder).
+   */
+  function openRefDiagnosticPopover(doc, anchorEl, refInfo, handlers = {}) {
+    closeActiveRefDiagnosticPopover();
+    if (!doc || !anchorEl || !refInfo) return null;
+    const win = doc.defaultView || window;
+    const mountRoot = handlers.portalRoot || doc.body;
+    if (!mountRoot) return null;
+
+    const pop = mark(doc.createElement('div'));
+    pop.className = 'aw-md-ref-popover';
+    pop.setAttribute('data-aw-ref-cat', String(refInfo.category || 'unknown'));
+
+    const themeHost = handlers.themeHost || anchorEl.closest?.('[data-aw-theme]') || doc.documentElement;
+    const themeVal = themeHost?.getAttribute?.('data-aw-theme') || '';
+    if (themeVal && themeVal !== 'auto') pop.setAttribute('data-aw-theme', themeVal);
+
+    const cat = String(refInfo.category || '');
+    const badge = String(refInfo.badge || '无法打开');
+    const title = String(refInfo.reasonTitle || '该引用暂无法直接在侧边栏打开');
+    const detail = String(refInfo.reasonDetail || '未能定位或预览该本地文件。');
+    const rawTarget = String(refInfo.rawTarget || '');
+    const resolvedPath = String(refInfo.resolvedPath || '');
+    const displayPath = resolvedPath || rawTarget;
+    const matchedFiles = Array.isArray(refInfo.matchedFiles) ? refInfo.matchedFiles : [];
+    const candidates = Array.isArray(refInfo.candidates) ? refInfo.candidates : [];
+
+    const copyReliable = async (txt) => {
+      const str = String(txt || '');
+      if (!str) return false;
+      try {
+        if (win?.navigator?.clipboard?.writeText) {
+          await win.navigator.clipboard.writeText(str);
+          return true;
+        }
+      } catch {}
+      try {
+        const ta = doc.createElement('textarea');
+        ta.value = str;
+        ta.setAttribute('readonly', 'readonly');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+        doc.body.appendChild(ta);
+        ta.select();
+        const ok = doc.execCommand?.('copy') !== false;
+        ta.remove();
+        return ok;
+      } catch {
+        return false;
+      }
+    };
+
+    const listTitle =
+      cat === 'wildcard_pattern' && matchedFiles.length
+        ? `当前目录已匹配到 ${matchedFiles.length} 个真实文件（点击直接打开）`
+        : cat === 'ambiguous_name' && candidates.length
+        ? `工作区找到 ${candidates.length} 个同名文件（请选择目标）`
+        : '';
+    const pickItems = cat === 'wildcard_pattern' ? matchedFiles : cat === 'ambiguous_name' ? candidates : [];
+
+    const pickListHtml = pickItems.length
+      ? `<div class="aw-md-ref-pop-section">
+          <div class="aw-md-ref-pop-sec-head">${esc(listTitle)}</div>
+          <div class="aw-md-ref-pop-list">
+            ${pickItems
+              .map(
+                (it, idx) => `
+              <button type="button" class="aw-md-ref-pop-item" data-aw-pick-idx="${idx}" title="${esc(it.path || '')}">
+                <span class="aw-md-ref-pop-item-main">${Shared?.pickIconForItem ? Shared.pickIconForItem(it) : ''}<span>${esc(it.name || it.path || '')}</span></span>
+                <span class="aw-md-ref-pop-item-sub">${esc(it.isDirectory ? '文件夹' : (it.ext || '').toUpperCase() || '文件')}</span>
+              </button>`
+              )
+              .join('')}
+          </div>
+        </div>`
+      : '';
+
+    const actions = [];
+    if (refInfo.canOpenExternal && resolvedPath && typeof handlers.onOpenExternal === 'function') {
+      actions.push(`<button type="button" class="aw-primary-btn aw-md-ref-act" data-aw-ref-act="external">用系统软件打开</button>`);
+    }
+    if (
+      (cat === 'missing_file' || cat === 'wildcard_pattern' || cat === 'broken_symlink') &&
+      refInfo.parentDirExists &&
+      refInfo.parentDirPath &&
+      typeof handlers.onOpenLocalRef === 'function'
+    ) {
+      actions.push(`<button type="button" class="aw-ghost-btn aw-md-ref-act" data-aw-ref-act="open-parent">打开所在目录</button>`);
+    }
+    if (refInfo.canReveal && (resolvedPath || refInfo.parentDirPath) && typeof handlers.onRevealPath === 'function') {
+      actions.push(`<button type="button" class="aw-ghost-btn aw-md-ref-act" data-aw-ref-act="reveal">在文件夹中定位</button>`);
+    }
+    if (cat === 'missing_file' && typeof handlers.onSearchFileName === 'function') {
+      actions.push(`<button type="button" class="aw-ghost-btn aw-md-ref-act" data-aw-ref-act="search">全局文件检索</button>`);
+    }
+    if (displayPath) {
+      actions.push(`<button type="button" class="aw-ghost-btn aw-md-ref-act" data-aw-ref-act="copy">复制路径</button>`);
+    }
+
+    pop.innerHTML = `
+      <div class="aw-md-ref-pop-head">
+        <span class="aw-md-ref-pop-badge" data-cat="${esc(cat)}">${esc(badge)}</span>
+        <span class="aw-md-ref-pop-title">${esc(title)}</span>
+        <button type="button" class="aw-tray-btn aw-md-ref-pop-close" title="关闭 (Esc)">${VIEWER_ICONS.close}</button>
+      </div>
+      <div class="aw-md-ref-pop-detail">${esc(detail)}</div>
+      ${
+        displayPath && cat !== 'blocked_sensitive'
+          ? `<div class="aw-md-ref-pop-path" title="${esc(displayPath)}">${esc(displayPath)}</div>`
+          : ''
+      }
+      ${pickListHtml}
+      ${actions.length ? `<div class="aw-md-ref-pop-actions">${actions.join('')}</div>` : ''}
+    `;
+
+    pop.addEventListener('click', (e) => e.stopPropagation());
+    pop.addEventListener('mousedown', (e) => e.stopPropagation());
+
+    const close = () => {
+      try { handlers.previewCtrl?.hide?.(); } catch {}
+      win.removeEventListener('keydown', onKeyDown, true);
+      doc.removeEventListener('mousedown', onDocDown, true);
+      pop.remove();
+      if (activeRefDiagCleanup === close) activeRefDiagCleanup = null;
+    };
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        close();
+      }
+    };
+    const onDocDown = (ev) => {
+      if (!pop.contains(ev.target)) {
+        close();
+      }
+    };
+
+    pop.querySelector('.aw-md-ref-pop-close')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      close();
+    });
+
+    for (const itemBtn of pop.querySelectorAll('[data-aw-pick-idx]')) {
+      const idx = Number(itemBtn.getAttribute('data-aw-pick-idx'));
+      const item = pickItems[idx];
+      if (!item || !item.path) continue;
+      itemBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        close();
+        handlers.onOpenLocalRef?.(
+          {
+            resolvedPath: item.path,
+            isDirectory: Boolean(item.isDirectory),
+            label: item.name || item.path,
+          },
+          { background: Boolean(e.ctrlKey || e.metaKey) }
+        );
+      });
+      if (handlers.previewCtrl?.scheduleShow) {
+        itemBtn.addEventListener('mouseenter', () => {
+          handlers.previewCtrl.scheduleShow(
+            { path: item.path, title: item.name || item.path, isDirectory: Boolean(item.isDirectory) },
+            itemBtn.getBoundingClientRect(),
+            'left'
+          );
+        });
+        itemBtn.addEventListener('mouseleave', () => handlers.previewCtrl.hide?.());
+      }
+    }
+
+    pop.querySelector('[data-aw-ref-act="external"]')?.addEventListener('click', () => {
+      close();
+      handlers.onOpenExternal?.(resolvedPath);
+    });
+    pop.querySelector('[data-aw-ref-act="open-parent"]')?.addEventListener('click', () => {
+      close();
+      handlers.onOpenLocalRef?.(
+        {
+          resolvedPath: refInfo.parentDirPath,
+          isDirectory: true,
+          label: refInfo.parentDirPath.split(/[\\/]/).filter(Boolean).pop() || refInfo.parentDirPath,
+        },
+        { background: false }
+      );
+    });
+    pop.querySelector('[data-aw-ref-act="reveal"]')?.addEventListener('click', () => {
+      close();
+      const targetReveal = refInfo.exists && resolvedPath ? resolvedPath : refInfo.parentDirPath || resolvedPath;
+      const preferDir = !refInfo.exists || Boolean(refInfo.isDirectory) || cat === 'wildcard_pattern';
+      handlers.onRevealPath?.(targetReveal, { isDirectory: preferDir, preferDirectory: preferDir });
+    });
+    pop.querySelector('[data-aw-ref-act="search"]')?.addEventListener('click', () => {
+      close();
+      const base = (rawTarget || resolvedPath).split(/[\\/]/).filter(Boolean).pop() || rawTarget;
+      handlers.onSearchFileName?.(base);
+    });
+    pop.querySelector('[data-aw-ref-act="copy"]')?.addEventListener('click', async () => {
+      const ok = await copyReliable(displayPath);
+      if (ok) handlers.onNotify?.('已复制目标路径');
+      close();
+    });
+
+    mountRoot.appendChild(pop);
+
+    // Position smartly relative to anchorEl inside viewport
+    const aRect = anchorEl.getBoundingClientRect();
+    const pRect = pop.getBoundingClientRect();
+    const vw = win.innerWidth || 1200;
+    const vh = win.innerHeight || 800;
+    const pad = 10;
+    let left = aRect.left;
+    if (left + pRect.width > vw - pad) left = vw - pRect.width - pad;
+    if (left < pad) left = pad;
+    let top = aRect.bottom + 8;
+    if (top + pRect.height > vh - pad) {
+      const aboveTop = aRect.top - pRect.height - 8;
+      top = aboveTop >= pad ? aboveTop : Math.max(pad, vh - pRect.height - pad);
+    }
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+
+    activeRefDiagCleanup = close;
+    win.addEventListener('keydown', onKeyDown, true);
+    setTimeout(() => {
+      if (activeRefDiagCleanup === close) {
+        doc.addEventListener('mousedown', onDocDown, true);
+      }
+    }, 0);
+
+    return { close };
+  }
+
   /**
    * Mounts a complete native-aligned document viewer into `mountEl`.
    * Returns `{ destroy(), getScrollEl(), setPaperMode(), getMediaController() }`.
@@ -572,6 +844,7 @@
     const doc = mountEl.ownerDocument || document;
     const win = doc.defaultView || window;
     const format = String(docData.format || '');
+    const isMarkdownDoc = format === 'markdown';
     const isSpreadsheet = format === 'xlsx' || format === 'ods' || format === 'sqlite';
     const isCsvLike = format === 'csv' || format === 'tsv' || format === 'jsonl';
     const isPresentation = format === 'pptx' || format === 'odp' || format === 'ppt';
@@ -583,7 +856,10 @@
     const isAudio = format === 'audio';
     const isMedia = isVideo || isAudio;
     const hasSections = Array.isArray(docData.sections) && docData.sections.length > 0;
-    const outline = Array.isArray(docData.outline) ? docData.outline : [];
+    const outline = (Array.isArray(docData.outline) ? docData.outline : []).map((it) => ({
+      ...it,
+      title: it?.title || it?.text || '',
+    }));
     const warnings = Array.isArray(docData.warnings) ? docData.warnings : [];
     const supportsPaper = Boolean(docData.supportsPaperMode);
     const supportsHiRes = Boolean(docData.supportsLocalHiRes && typeof opts.onRequestHiRes === 'function');
@@ -612,10 +888,17 @@
     shell.setAttribute('data-aw-doc-format', format);
     shell.setAttribute('data-aw-paper', paperMode ? '1' : '0');
 
-    const statsLabel = esc(docData.meta?.statsLabel || '');
+    const mdRefSummary = isMarkdownDoc ? docData.refSummary || null : null;
+    const mdOpenableCount = mdRefSummary ? (mdRefSummary.openableFiles || 0) + (mdRefSummary.openableDirs || 0) : 0;
+    const mdUnopenableCount = mdRefSummary ? Math.max(0, (mdRefSummary.total || 0) - mdOpenableCount) : 0;
+    const mdStatsText =
+      isMarkdownDoc && mdRefSummary && mdRefSummary.total > 0
+        ? `可打开 ${mdOpenableCount}${mdUnopenableCount > 0 ? ` · 不可直开 ${mdUnopenableCount}` : ''}`
+        : '';
+    const statsLabel = esc(mdStatsText || docData.meta?.statsLabel || '');
     const titleStr = esc(docData.title || '');
     const canOutline = outline.length > 0 && !isSpreadsheet && !isEpub && !isMedia;
-    const canCopy = Boolean(docData.plainText) && !isModel3d && !isFont && !isPdf && !isMedia;
+    const canCopy = Boolean(docData.plainText || docData.text) && !isModel3d && !isFont && !isPdf && !isMedia;
     const canFind = !isPdf && !isModel3d && !isFont && !isMedia;
     const canToggleMediaAlways = isMedia && typeof opts.onToggleMediaAlwaysPlugin === 'function';
 
@@ -867,7 +1150,133 @@
         }
       }
 
-      if (hasSections && (isSpreadsheet || isEpub)) {
+      if (isMarkdownDoc) {
+        const MD = resolveMarkdownRenderer();
+        const refMap = Object.assign(
+          Object.create(null),
+          docData.refMap && typeof docData.refMap === 'object' ? docData.refMap : null
+        );
+        canvasEl.className = 'aw-doc-canvas aw-doc-canvas-article aw-doc-canvas-md';
+        canvasEl.innerHTML = MD?.renderMarkdown
+          ? `<article class="aw-md-doc">${MD.renderMarkdown(docData.text || '', { refMap })}</article>`
+          : `<pre>${esc(docData.text || '')}</pre>`;
+
+        const handleMdRefActivate = async (refEl, { background = false } = {}) => {
+          const rawKey = refEl.getAttribute('data-aw-ref-key') || refEl.getAttribute('data-aw-link') || '';
+          const kind = refEl.getAttribute('data-aw-ref-kind') || 'inline_path';
+          if (!rawKey) return;
+          let info = refMap[rawKey] || null;
+          if (typeof opts.onResolveMdRef === 'function') {
+            try {
+              const live = await opts.onResolveMdRef({
+                sourcePath: docData.path || '',
+                rawTarget: rawKey,
+                kind,
+              });
+              if (live && live.ok && live.ref) {
+                info = live.ref;
+                refMap[rawKey] = info;
+                refEl.setAttribute('data-aw-openable', info.openable ? '1' : '0');
+                refEl.setAttribute('data-aw-ref-cat', String(info.category || ''));
+                refEl.setAttribute('data-dead', info.openable ? '0' : '1');
+                if (info.openable) {
+                  refEl.classList.remove('aw-md-ref-unopenable');
+                  refEl.setAttribute('data-aw-resolved', info.resolvedPath || '');
+                  refEl.setAttribute('data-aw-dir', info.isDirectory ? '1' : '0');
+                } else {
+                  refEl.classList.add('aw-md-ref-unopenable');
+                }
+              }
+            } catch {}
+          }
+          if (!info) {
+            info = {
+              rawTarget: rawKey,
+              category: 'missing_file',
+              openable: false,
+              badge: '无法打开',
+              reasonTitle: '未能解析该本地引用',
+              reasonDetail: `无法定位本地文件「${rawKey}」。`,
+            };
+          }
+          if (info.openable && info.resolvedPath) {
+            closeActiveRefDiagnosticPopover();
+            opts.previewCtrl?.hide?.();
+            opts.onOpenLocalRef?.(info, { background });
+            return;
+          }
+          opts.previewCtrl?.hide?.();
+          openRefDiagnosticPopover(doc, refEl, info, {
+            onOpenLocalRef: opts.onOpenLocalRef,
+            onOpenExternal: opts.onOpenExternal,
+            onRevealPath: opts.onRevealPath,
+            onSearchFileName: opts.onSearchFileName,
+            onNotify: opts.onNotify,
+            previewCtrl: opts.previewCtrl,
+            themeHost: shell.closest?.('[data-aw-theme]') || shell,
+            portalRoot: opts.portalRoot || doc.body,
+          });
+        };
+
+        for (const copyBtn of canvasEl.querySelectorAll('[data-aw-copy-code="1"]')) {
+          copyBtn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const pre = copyBtn.closest('.aw-md-codewrap')?.querySelector('pre');
+            const txt = pre?.textContent || '';
+            if (!txt) return;
+            void copyPlainTextReliable(txt).then((ok) => {
+              if (!ok || !copyBtn.isConnected) return;
+              copyBtn.textContent = '已复制';
+              setTimeout(() => {
+                if (copyBtn.isConnected) copyBtn.textContent = '复制';
+              }, 1300);
+            });
+          });
+        }
+
+        for (const refEl of canvasEl.querySelectorAll('[data-aw-ref-key]')) {
+          refEl.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            void handleMdRefActivate(refEl, { background: Boolean(ev.ctrlKey || ev.metaKey) });
+          });
+          refEl.addEventListener('auxclick', (ev) => {
+            if (ev.button !== 1) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            void handleMdRefActivate(refEl, { background: true });
+          });
+          refEl.addEventListener('dragstart', (ev) => {
+            const resolved = refEl.getAttribute('data-aw-resolved') || '';
+            const openable = refEl.getAttribute('data-aw-openable') === '1';
+            if (!openable || !resolved) {
+              ev.preventDefault();
+              return;
+            }
+            const isDir = refEl.getAttribute('data-aw-dir') === '1';
+            opts.onStartDragLocalRef?.({ path: resolved, isDirectory: isDir, title: refEl.textContent?.trim() || '' });
+            try {
+              ev.dataTransfer?.setData('text/aw-link', resolved);
+              ev.dataTransfer?.setData('text/plain', resolved);
+            } catch {}
+          });
+          if (opts.previewCtrl?.scheduleShow) {
+            refEl.addEventListener('mouseenter', () => {
+              const openable = refEl.getAttribute('data-aw-openable') === '1';
+              const resolved = refEl.getAttribute('data-aw-resolved') || '';
+              if (!openable || !resolved) return;
+              const isDir = refEl.getAttribute('data-aw-dir') === '1';
+              opts.previewCtrl.scheduleShow(
+                { path: resolved, title: refEl.textContent?.trim() || resolved, isDirectory: isDir },
+                refEl.getBoundingClientRect(),
+                'left'
+              );
+            });
+            refEl.addEventListener('mouseleave', () => opts.previewCtrl.hide?.());
+          }
+        }
+      } else if (hasSections && (isSpreadsheet || isEpub)) {
         const sec = docData.sections[activeSectionIdx] || docData.sections[0];
         canvasEl.className = isSpreadsheet ? 'aw-doc-canvas aw-doc-canvas-sheet' : 'aw-doc-canvas aw-doc-canvas-article';
         canvasEl.innerHTML = sec?.html || '<p class="aw-doc-empty-msg">内容为空。</p>';
@@ -883,7 +1292,7 @@
       }
 
       // Bind internal anchor links (#aw-doc-note-1 etc.) safely inside the scroll container
-      for (const a of canvasEl.querySelectorAll('a[href^="#"]')) {
+      for (const a of canvasEl.querySelectorAll('a[href^="#"]:not([data-aw-ref-key])')) {
         a.addEventListener('click', (ev) => {
           const hash = a.getAttribute('href') || '';
           const id = hash.slice(1);
@@ -1108,7 +1517,7 @@
     shell.querySelector('[data-aw-doc-act="copy"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       const btn = e.currentTarget;
-      const text = docData.plainText || '';
+      const text = docData.plainText || docData.text || '';
       if (!text) return;
       void copyPlainTextReliable(text).then((ok) => {
         if (!ok || !btn.isConnected) return;
@@ -1254,6 +1663,8 @@
         if (btn) btn.setAttribute('data-active', paperMode ? '1' : '0');
       },
       destroy() {
+        closeActiveRefDiagnosticPopover();
+        opts.previewCtrl?.hide?.();
         clearTimeout(findTimer);
         clearTimeout(copyResetTimer);
         epubCustomSelect?.destroy?.();
@@ -1272,6 +1683,8 @@
   return {
     classifyDocPathClient,
     mountDocumentViewer,
+    openRefDiagnosticPopover,
+    closeActiveRefDiagnosticPopover,
     VIEWER_ICONS,
   };
 });
