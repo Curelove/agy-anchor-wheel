@@ -228,6 +228,12 @@ function runReleaseCli() {
       'tests/native_logic.test.mjs',
       'tests/edit_and_ux.test.mjs',
       'tests/release_pipeline.test.mjs',
+      'tests/round2.test.mjs',
+      'tests/round3.test.mjs',
+      'tests/round4.test.mjs',
+      'tests/security_batch1.test.mjs',
+      'tests/security_batch2.test.mjs',
+      'tests/security_batch3.test.mjs',
     ], { cwd: REPO_ROOT, stdio: 'inherit' });
   }
 

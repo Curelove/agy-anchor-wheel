@@ -27,14 +27,19 @@ function findBrowserExe() {
   return null;
 }
 
-async function waitForPortFile(userDataDir, timeoutMs = 8000) {
+async function waitForPortFile(userDataDir, timeoutMs = 10000) {
   const portFile = path.join(userDataDir, 'DevToolsActivePort');
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (fs.existsSync(portFile)) {
-      const lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/);
+      const lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/).filter(Boolean);
       const port = Number(lines[0]);
-      if (Number.isInteger(port) && port > 0) return port;
+      if (lines.length >= 2 && Number.isInteger(port) && port > 0 && port <= 65535) {
+        try {
+          const probe = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(800) });
+          if (probe.ok) return port;
+        } catch {}
+      }
     }
     await new Promise((r) => setTimeout(r, 80));
   }
@@ -690,16 +695,16 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
       await new Promise((r) => setTimeout(r, 30));
       const lockedOtherVisible = Boolean(document.querySelector('.aw-rule-locked'));
 
-      // Verify adding & deleting categories updates the live SVG wheel beyond 3 custom rules AND preserves scroll
+      // Verify adding & deleting categories updates the live SVG wheel beyond 4 default rules AND preserves scroll
       const getCatSvgText = () => document.querySelector('#aw-sm-cat-live-preview [data-aw-mini-col="bilateral"] .aw-guide-svg')?.textContent || '';
       const catSvgBeforeAdd = getCatSvgText();
       const bodyEl = document.querySelector('.aw-settings-body');
       if (bodyEl) bodyEl.scrollTop = 40;
       const addBtn = document.querySelector('#aw-sm-add-rule');
-      addBtn?.click(); // 4 custom + 其他 = 5
       addBtn?.click(); // 5 custom + 其他 = 6
       addBtn?.click(); // 6 custom + 其他 = 7
       addBtn?.click(); // 7 custom + 其他 = 8
+      addBtn?.click(); // 8 custom + 其他 = 9
       await new Promise((r) => setTimeout(r, 30));
       const catSvgAfterAdd = getCatSvgText();
       const ruleRowCountAfterAdd = document.querySelectorAll('.aw-rule-row[data-aw-rule-idx]').length;
@@ -712,7 +717,7 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
       await new Promise((r) => setTimeout(r, 20));
       const catSvgAfterEdit = getCatSvgText();
 
-      // Delete added rules back down to 3 default rules cleanly
+      // Delete added rules back down to 4 default rules cleanly
       for (let k = 0; k < 4; k++) {
         const dels = document.querySelectorAll('.aw-sm-del-rule');
         dels[dels.length - 1]?.click();
@@ -748,11 +753,11 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
         activeKeyAfterClick,
         treeSvgHasAltQ: treeSvgText.includes('Alt+Q'),
         lockedOtherVisible,
-        catHas4Before: catSvgBeforeAdd.includes('共 4 分类扇区'),
+        catHas5Before: catSvgBeforeAdd.includes('共 5 分类扇区'),
         ruleRowCountAfterAdd,
-        catHas8After: catSvgAfterAdd.includes('共 8 分类扇区'),
+        catHas9After: catSvgAfterAdd.includes('共 9 分类扇区'),
         catReflectsEdit: catSvgAfterEdit.includes('立绘') && catSvgAfterEdit.includes('.psd'),
-        catHas4AfterDel: catSvgAfterDel.includes('共 4 分类扇区'),
+        catHas5AfterDel: catSvgAfterDel.includes('共 5 分类扇区'),
         mdSafeAmp,
         mdSafeStar,
         hasCompatGrid,
@@ -770,11 +775,11 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
     assert.equal(settingsResult.activeKeyAfterClick, 'ae_tree');
     assert.equal(settingsResult.treeSvgHasAltQ, true);
     assert.equal(settingsResult.lockedOtherVisible, true);
-    assert.equal(settingsResult.catHas4Before, true);
-    assert.equal(settingsResult.ruleRowCountAfterAdd, 7);
-    assert.equal(settingsResult.catHas8After, true);
+    assert.equal(settingsResult.catHas5Before, true);
+    assert.equal(settingsResult.ruleRowCountAfterAdd, 8);
+    assert.equal(settingsResult.catHas9After, true);
     assert.equal(settingsResult.catReflectsEdit, true);
-    assert.equal(settingsResult.catHas4AfterDel, true);
+    assert.equal(settingsResult.catHas5AfterDel, true);
     assert.equal(settingsResult.mdSafeAmp, true);
     assert.equal(settingsResult.mdSafeStar, true);
     assert.equal(settingsResult.hasCompatGrid, true);
@@ -1278,6 +1283,7 @@ test('Mode 1 native_enhancer: auto-renders DOCX overlay over dead native preview
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
   const settingsModalJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'settings_modal.js'), 'utf8');
   const mdJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'markdown_render.js'), 'utf8');
+  const mediaStudioJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'media_studio.js'), 'utf8');
   const docViewerJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'doc_viewer.js'), 'utf8');
   const nativeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'native', 'native_enhancer.js'), 'utf8');
 
@@ -1468,6 +1474,7 @@ test('Mode 1 native_enhancer: auto-renders DOCX overlay over dead native preview
       eval(${JSON.stringify(aeTreeJs)});
       eval(${JSON.stringify(settingsModalJs)});
       eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(mediaStudioJs)});
       eval(${JSON.stringify(docViewerJs)});
       eval(${JSON.stringify(nativeJs)});
 
@@ -1613,6 +1620,7 @@ test('Mode 1 native_enhancer: directoryView overflow menu injects explorer open 
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
   const settingsModalJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'settings_modal.js'), 'utf8');
   const mdJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'markdown_render.js'), 'utf8');
+  const mediaStudioJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'media_studio.js'), 'utf8');
   const docViewerJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'doc_viewer.js'), 'utf8');
   const nativeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'native', 'native_enhancer.js'), 'utf8');
 
@@ -1804,6 +1812,7 @@ test('Mode 1 native_enhancer: directoryView overflow menu injects explorer open 
       eval(${JSON.stringify(aeTreeJs)});
       eval(${JSON.stringify(settingsModalJs)});
       eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(mediaStudioJs)});
       eval(${JSON.stringify(docViewerJs)});
       eval(${JSON.stringify(nativeJs)});
       await new Promise((r) => setTimeout(r, 150));
@@ -1968,6 +1977,7 @@ test('Mode 1 native_enhancer: Native-First Auto-Yield yields when host renders r
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
   const settingsModalJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'settings_modal.js'), 'utf8');
   const mdJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'markdown_render.js'), 'utf8');
+  const mediaStudioJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'media_studio.js'), 'utf8');
   const docViewerJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'doc_viewer.js'), 'utf8');
   const nativeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'native', 'native_enhancer.js'), 'utf8');
 
@@ -2138,6 +2148,7 @@ test('Mode 1 native_enhancer: Native-First Auto-Yield yields when host renders r
       eval(${JSON.stringify(aeTreeJs)});
       eval(${JSON.stringify(settingsModalJs)});
       eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(mediaStudioJs)});
       eval(${JSON.stringify(docViewerJs)});
       eval(${JSON.stringify(nativeJs)});
 
@@ -2247,6 +2258,7 @@ test('Mode 1 native_enhancer: MOV/video player auto-takeover, right/side mouse w
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
   const settingsModalJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'settings_modal.js'), 'utf8');
   const mdJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'markdown_render.js'), 'utf8');
+  const mediaStudioJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'media_studio.js'), 'utf8');
   const docViewerJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'doc_viewer.js'), 'utf8');
   const nativeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'native', 'native_enhancer.js'), 'utf8');
 
@@ -2446,6 +2458,7 @@ test('Mode 1 native_enhancer: MOV/video player auto-takeover, right/side mouse w
       eval(${JSON.stringify(aeTreeJs)});
       eval(${JSON.stringify(settingsModalJs)});
       eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(mediaStudioJs)});
       eval(${JSON.stringify(docViewerJs)});
       eval(${JSON.stringify(nativeJs)});
 
@@ -2632,6 +2645,7 @@ test('Mode 1 native_enhancer: companion ProRes MOV auto-takeover, chat preview-t
     const aeTreeJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'ae_tree.js'), 'utf8');
     const settingsModalJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'settings_modal.js'), 'utf8');
     const mdJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'markdown_render.js'), 'utf8');
+    const mediaStudioJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'media_studio.js'), 'utf8');
     const docViewerJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'doc_viewer.js'), 'utf8');
     const nativeJs = fs.readFileSync(path.join(sidecarRoot, 'native', 'native_enhancer.js'), 'utf8');
 
@@ -2797,6 +2811,7 @@ test('Mode 1 native_enhancer: companion ProRes MOV auto-takeover, chat preview-t
       eval(${JSON.stringify(aeTreeJs)});
       eval(${JSON.stringify(settingsModalJs)});
       eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(mediaStudioJs)});
       eval(${JSON.stringify(docViewerJs)});
       eval(${JSON.stringify(nativeJs)});
 
@@ -2897,6 +2912,7 @@ test('Mode 1 native_enhancer: Quicker anti-conflict modifier+mouse triggers, sen
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
   const settingsModalJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'settings_modal.js'), 'utf8');
   const mdJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'markdown_render.js'), 'utf8');
+  const mediaStudioJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'media_studio.js'), 'utf8');
   const docViewerJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'doc_viewer.js'), 'utf8');
   const nativeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'native', 'native_enhancer.js'), 'utf8');
 
@@ -3053,6 +3069,7 @@ test('Mode 1 native_enhancer: Quicker anti-conflict modifier+mouse triggers, sen
       eval(${JSON.stringify(aeTreeJs)});
       eval(${JSON.stringify(settingsModalJs)});
       eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(mediaStudioJs)});
       eval(${JSON.stringify(docViewerJs)});
       eval(${JSON.stringify(nativeJs)});
 
@@ -3244,6 +3261,7 @@ test('Mode 1 native_enhancer: opt-in main-chat 5-direction layout wheel (default
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
   const settingsModalJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'settings_modal.js'), 'utf8');
   const mdJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'markdown_render.js'), 'utf8');
+  const mediaStudioJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'media_studio.js'), 'utf8');
   const docViewerJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'doc_viewer.js'), 'utf8');
   const nativeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'native', 'native_enhancer.js'), 'utf8');
 
@@ -3427,6 +3445,7 @@ test('Mode 1 native_enhancer: opt-in main-chat 5-direction layout wheel (default
       eval(${JSON.stringify(aeTreeJs)});
       eval(${JSON.stringify(settingsModalJs)});
       eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(mediaStudioJs)});
       eval(${JSON.stringify(docViewerJs)});
       eval(${JSON.stringify(nativeJs)});
 
@@ -3758,6 +3777,316 @@ test('Mode 1 native_enhancer: opt-in main-chat 5-direction layout wheel (default
     assert.equal(res.toggleRightClosed, true);
     assert.equal(res.toggleRightReopened, true);
     assert.equal(res.resetRestoredDefault, true);
+  } finally {
+    try { ws?.close(); } catch {}
+    if (browserProc) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        browserProc.once('exit', () => { clearTimeout(timer); resolve(); });
+        try { browserProc.kill(); } catch { resolve(); }
+      });
+    }
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
+    } catch {}
+  }
+});
+
+test('Mode 1 native_enhancer: Media Studio decoupled strategy, zero-double-audio iframe mutex, Audio Waveform Deck, and Video Director Monitor', async (t) => {
+  const exe = findBrowserExe();
+  if (!exe) {
+    t.skip('No headless Chromium binary available');
+    return;
+  }
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-media-studio-mode1-'));
+  const profileDir = path.join(tmpRoot, 'profile');
+  fs.mkdirSync(profileDir, { recursive: true });
+
+  const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
+  const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
+  const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
+  const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
+  const settingsModalJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'settings_modal.js'), 'utf8');
+  const mdJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'markdown_render.js'), 'utf8');
+  const mediaStudioJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'media_studio.js'), 'utf8');
+  const docViewerJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'doc_viewer.js'), 'utf8');
+  const nativeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'native', 'native_enhancer.js'), 'utf8');
+
+  let browserProc = null;
+  let ws = null;
+
+  try {
+    browserProc = spawn(
+      exe,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--no-sandbox',
+        '--disable-dev-shm-usage',
+        `--user-data-dir=${profileDir}`,
+        '--remote-debugging-port=0',
+        '--window-size=1280,820',
+        'about:blank',
+      ],
+      { stdio: 'ignore', windowsHide: true }
+    );
+    const port = await waitForPortFile(profileDir);
+    const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const pageTarget = pages.find((p) => p.type === 'page') || pages[0];
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await new Promise((r) => ws.addEventListener('open', r));
+    const cdp = new MiniCdp(ws);
+    await cdp.send('Runtime.enable');
+
+    const res = await cdp.evalAsync(`(async () => {
+      document.body.innerHTML = \`
+        <div id="root">
+          <div data-testid="aux-pane-split" style="display:flex;width:1280px;height:800px">
+            <div id="chat-col" style="width:480px;padding:12px">
+              <div data-testid="agent-input-box">
+                <div id="composer-ce" contenteditable="true" style="min-height:40px;border:1px solid #444"></div>
+              </div>
+            </div>
+            <div style="flex:1;min-width:0">
+              <div class="flex flex-col browser-hole-ancestor" style="height:100%;display:flex;flex-direction:column">
+                <div id="native-tabbar" style="height:36px;display:flex"><div class="agy-aux-tab">Tab</div></div>
+                <div id="native-content" style="flex:1;position:relative;display:flex;flex-direction:column">
+                  <div class="group/file-row" style="height:34px;display:flex"><button data-testid="more-actions-overflow">...</button></div>
+                  <div id="native-body" style="flex:1;position:relative">
+                    <div data-omni-aux-mounted="1" data-testid="ag-omni-aux-switcher">检视台视图</div>
+                    <iframe id="companion-ifr" data-testid="ag-omni-aux-iframe" src="data:text/html,<p>CompanionAudio</p>"></iframe>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      \`;
+
+      const wavUri = 'file:///C:/proj/audio/voice_take.wav';
+      const docxUri = 'file:///C:/proj/docs/brief.docx';
+      const vidAudioUri = 'file:///C:/proj/video/scene01.mov';
+      const vidSilentUri = 'file:///C:/proj/video/silent_loop.mp4';
+      const cid = '88888888-2222-3333-4444-555555555555';
+      const listeners = new Set();
+      let state = {
+        sidePanelV2: {
+          conversationPanes: {
+            [cid]: {
+              activeTabId: 'file__' + wavUri,
+              tabs: [
+                { id: 'file__' + wavUri, content: { type: 'fileView', fileView: { fileUri: wavUri } } },
+                { id: 'file__' + docxUri, content: { type: 'fileView', fileView: { fileUri: docxUri } } },
+                { id: 'file__' + vidAudioUri, content: { type: 'fileView', fileView: { fileUri: vidAudioUri } } },
+                { id: 'file__' + vidSilentUri, content: { type: 'fileView', fileView: { fileUri: vidSilentUri } } },
+              ],
+            },
+          },
+        },
+        workspace: { roots: ['C:/proj'] },
+      };
+      const reduxStore = {
+        getState: () => state,
+        subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        dispatch: (act) => {
+          if (act.type === 'sidePanelV2/setActiveTab') {
+            state.sidePanelV2.conversationPanes[cid].activeTabId = act.payload.tabId;
+            for (const fn of listeners) fn();
+          }
+        },
+      };
+      const rootEl = document.getElementById('root');
+      rootEl.__reactFiber$mock = {
+        memoizedProps: { store: reduxStore },
+        child: { memoizedProps: { openUrlInBrowserPane: () => {}, getTargetTreeId: () => ({ kind: 'cascadeId', cascadeId: cid }) }, child: null, sibling: null },
+        sibling: null,
+      };
+
+      // Decoupled: non-media docs stay auto_yield (yield to companion_mounted), while media is always_plugin!
+      const mockSettings = {
+        middleMode: 'bilateral_wheel',
+        wheelTriggerButton: 'left',
+        wheelTriggerModifier: 'alt',
+        tabMode: 'ae_tree',
+        richDocPreviewEnabled: true,
+        richDocAutoStrategy: 'auto_yield',
+        mediaPreviewEnabled: true,
+        mediaPreviewStrategy: 'always_plugin',
+        autoCheckUpdates: false,
+      };
+      const mockSession = { groups: [], history: { entries: [], index: -1 }, recentlyEvicted: [], lineage: { parentByKey: {} } };
+      const samplePeaks = Array.from({ length: 240 }, (_, i) => Number((0.15 + 0.7 * Math.abs(Math.sin(i * 0.14))).toFixed(3)));
+      let captureCalls = 0;
+
+      window.__agAnchorWheelCall = (raw) => {
+        const req = JSON.parse(raw);
+        let res = { ok: true };
+        if (req.action === 'getBoot') {
+          res = { ok: true, version: '0.15.0', settings: mockSettings, session: mockSession };
+        } else if (req.action === 'getBacklinks') {
+          res = { ok: true, path: req.path, backlinks: [], outlinks: [] };
+        } else if (req.action === 'getNavContext') {
+          res = { ok: true, activePath: req.path, current: { path: req.path, title: 'item', isDirectory: false, children: [] }, ancestors: [], parent: null, categories: [] };
+        } else if (req.action === 'prepareMedia') {
+          res = {
+            ok: true,
+            format: 'audio',
+            formatLabel: 'WAV 音频',
+            badge: 'WAV',
+            ext: 'wav',
+            path: req.path,
+            title: 'voice_take.wav',
+            autoRender: true,
+            ffmpegAvailable: true,
+            strategy: 'direct',
+            ready: true,
+            preparing: false,
+            streamUrl: '',
+            audioMeta: { duration: 18.4, durationText: '0:18', sampleRate: 48000, sampleRateText: '48.0 kHz', channels: 2, channelLabel: '立体声', bitsPerSample: 16, sizeText: '3.4 MB' },
+            waveform: { ok: true, duration: 18.4, sampleRate: 48000, channels: 2, bitsPerSample: 16, peakDb: -1.4, peaks: samplePeaks, peaksL: samplePeaks, peaksR: samplePeaks.map((v) => v * 0.8), clipBuckets: [], silenceRanges: [{ start: 6.2, end: 7.4 }] },
+            meta: { statsLabel: '0:18 · 48.0 kHz · 立体声' },
+            warnings: [],
+          };
+        } else if (req.action === 'prepareVideo') {
+          const isSilent = String(req.path || '').includes('silent_loop');
+          res = {
+            ok: true,
+            format: 'video',
+            formatLabel: isSilent ? 'MP4 视频' : 'MOV 视频',
+            badge: isSilent ? 'MP4' : 'MOV',
+            ext: isSilent ? 'mp4' : 'mov',
+            path: req.path,
+            title: isSilent ? 'silent_loop.mp4' : 'scene01.mov',
+            autoRender: true,
+            ffmpegAvailable: true,
+            strategy: 'direct',
+            ready: true,
+            preparing: false,
+            streamUrl: '',
+            videoMeta: { width: 1920, height: 1080, duration: 14.0, durationText: '0:14', fps: 24, videoCodec: 'h264', audioCodec: isSilent ? '' : 'aac', hasAudio: !isSilent, hasAlpha: false },
+            meta: { statsLabel: '1920×1080 · 24 fps' },
+            warnings: [],
+          };
+        } else if (req.action === 'getMediaWaveform') {
+          const isSilent = String(req.path || '').includes('silent_loop');
+          res = isSilent
+            ? { ok: true, empty: true, hasAudio: false, peaks: [] }
+            : { ok: true, duration: 14.0, peaks: samplePeaks, peaksL: samplePeaks, peaksR: samplePeaks, silenceRanges: [], clipBuckets: [] };
+        } else if (req.action === 'getVideoSprite') {
+          res = { ok: false };
+        } else if (req.action === 'captureVideoFrame') {
+          captureCalls++;
+          res = {
+            ok: true,
+            capturePath: 'C:/Users/demo/AppData/frame_captures/scene01_00-00-00.png',
+            fileName: 'scene01_00-00-00.png',
+            dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+          };
+        }
+        setTimeout(() => window.__agAnchorWheelResolve?.(req.id, res), 0);
+      };
+
+      window.__agAnchorWheelBoot = { version: '0.15.0', settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
+      eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(wheelJs)});
+      eval(${JSON.stringify(bilateralJs)});
+      eval(${JSON.stringify(aeTreeJs)});
+      eval(${JSON.stringify(settingsModalJs)});
+      eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(mediaStudioJs)});
+      eval(${JSON.stringify(docViewerJs)});
+      eval(${JSON.stringify(nativeJs)});
+
+      await new Promise((r) => setTimeout(r, 260));
+
+      // 1. Audio took over companion_mounted because mediaPreviewStrategy='always_plugin'
+      const audioMounted = Boolean(document.querySelector('.aw-audio-stage .aw-media-wave-canvas'));
+      const ifr = document.getElementById('companion-ifr');
+      const iframePausedToBlank = ifr?.getAttribute('src') === 'about:blank' && Boolean(ifr?.getAttribute('data-aw-paused-src'));
+
+      // 2. Left-drag (with Alt modifier matching wheel trigger) on waveform canvas must NOT open Anchor Wheel
+      const waveCanvas = document.querySelector('.aw-media-wave-canvas');
+      const rect = waveCanvas.getBoundingClientRect();
+      waveCanvas.dispatchEvent(new PointerEvent('pointerdown', { button: 0, buttons: 1, altKey: true, clientX: rect.left + 20, clientY: rect.top + 30, bubbles: true, cancelable: true }));
+      waveCanvas.dispatchEvent(new PointerEvent('pointermove', { button: 0, buttons: 1, altKey: true, clientX: rect.left + 120, clientY: rect.top + 30, bubbles: true, cancelable: true }));
+      waveCanvas.dispatchEvent(new PointerEvent('pointerup', { button: 0, buttons: 0, altKey: true, clientX: rect.left + 120, clientY: rect.top + 30, bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 150));
+      const wheelDidNotHijackWaveDrag = !window.__agAnchorWheel.getDebugState().bilateralOpen;
+      const abChipVisible = Boolean(document.querySelector('.aw-wave-ab-chip:not([hidden])'));
+
+      // 3. Volume 200% popover + Marker + Quote to AI into chat composer
+      document.querySelector('[data-aw-media-act="vol"]')?.click();
+      await new Promise((r) => setTimeout(r, 30));
+      const volPopoverHas200 = Boolean(document.querySelector('.aw-media-vol-pop [data-aw-vol-preset="200"]'));
+      document.querySelector('[data-aw-media-act="marker"]')?.click();
+      document.querySelector('[data-aw-media-act="quote-ai"]')?.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const composerAfterAudioQuote = document.getElementById('composer-ce')?.textContent || '';
+
+      // 4. Switch to 原生视图 -> iframe src is cleanly restored!
+      document.querySelector('[data-aw-doc-act="raw"]')?.click();
+      await new Promise((r) => setTimeout(r, 60));
+      const iframeRestoredAfterRaw = (ifr?.getAttribute('src') || '').includes('CompanionAudio') && !ifr?.hasAttribute('data-aw-paused-src');
+
+      // 5. Switch to .docx -> richDocAutoStrategy='auto_yield' still YIELDS to companion_mounted!
+      reduxStore.dispatch({ type: 'sidePanelV2/setActiveTab', payload: { tabId: 'file__' + docxUri } });
+      await new Promise((r) => setTimeout(r, 220));
+      const docxStillYieldedToCompanion = !window.__agAnchorWheel.getDebugState().docOverlayVisible;
+
+      // 6. Switch to Video WITH audio -> bottom synced waveform drawer expanded by default + Capture Frame to AI
+      document.getElementById('composer-ce').textContent = '';
+      try { localStorage.removeItem('aw_video_wave_pref_v1'); } catch {}
+      reduxStore.dispatch({ type: 'sidePanelV2/setActiveTab', payload: { tabId: 'file__' + vidAudioUri } });
+      await new Promise((r) => setTimeout(r, 240));
+      const vidAudioDrawerExpanded = Boolean(document.querySelector('.aw-video-wave-drawer:not([hidden])'));
+      document.querySelector('[data-aw-vid-act="capture-ai"]')?.click();
+      await new Promise((r) => setTimeout(r, 90));
+      const composerAfterFrameQuote = document.getElementById('composer-ce')?.textContent || '';
+
+      // 7. Switch to SILENT Video -> bottom synced waveform drawer collapsed by default!
+      reduxStore.dispatch({ type: 'sidePanelV2/setActiveTab', payload: { tabId: 'file__' + vidSilentUri } });
+      await new Promise((r) => setTimeout(r, 240));
+      const vidSilentDrawerCollapsed = Boolean(document.querySelector('.aw-video-wave-drawer[hidden]'));
+
+      return {
+        audioMounted,
+        iframePausedToBlank,
+        wheelDidNotHijackWaveDrag,
+        abChipVisible,
+        volPopoverHas200,
+        composerAfterAudioQuote,
+        iframeRestoredAfterRaw,
+        docxStillYieldedToCompanion,
+        vidAudioDrawerExpanded,
+        captureCalls,
+        composerAfterFrameQuote,
+        vidSilentDrawerCollapsed,
+      };
+    })()`);
+
+    assert.deepEqual(cdp.errors, []);
+    assert.equal(res.audioMounted, true);
+    assert.equal(res.iframePausedToBlank, true);
+    assert.equal(res.wheelDidNotHijackWaveDrag, true);
+    assert.equal(res.abChipVisible, true);
+    assert.equal(res.volPopoverHas200, true);
+    assert.ok(
+      res.composerAfterAudioQuote.includes('audio/voice_take.wav') && res.composerAfterAudioQuote.includes(' - '),
+      `Expected audio A-B quote in composer, got: ${res.composerAfterAudioQuote}`
+    );
+    assert.equal(res.iframeRestoredAfterRaw, true);
+    assert.equal(res.docxStillYieldedToCompanion, true);
+    assert.equal(res.vidAudioDrawerExpanded, true);
+    assert.equal(res.captureCalls, 1);
+    assert.ok(
+      res.composerAfterFrameQuote.includes('video/scene01.mov') && res.composerAfterFrameQuote.includes('当前画面 @'),
+      `Expected frame capture quote in composer, got: ${res.composerAfterFrameQuote}`
+    );
+    assert.equal(res.vidSilentDrawerCollapsed, true);
   } finally {
     try { ws?.close(); } catch {}
     if (browserProc) {

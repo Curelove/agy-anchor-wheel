@@ -52,7 +52,8 @@ export function readOle2Streams(buf) {
   if (!isOle2Buffer(buf)) return null;
   const sectorShift = buf.readUInt16LE(30);
   const miniSectorShift = buf.readUInt16LE(32);
-  if (sectorShift < 7 || sectorShift > 16) return null;
+  // MS-CFB v3 uses 512B (shift 9) and v4 uses 4096B (shift 12)
+  if (sectorShift !== 9 && sectorShift !== 12) return null;
   const sectorSize = 1 << sectorShift;
   const miniSectorSize = 1 << Math.max(4, Math.min(12, miniSectorShift || 6));
 
@@ -66,21 +67,38 @@ export function readOle2Streams(buf) {
   const sectorOffset = (secId) => (secId + 1) * sectorSize;
   const maxSectors = Math.floor(buf.length / sectorSize);
 
-  // 1. Collect DIFAT -> FAT sector IDs
+  // 1. Collect DIFAT -> FAT sector IDs (deduplicated, cycle-safe & byte-bounded to <= 4 MiB FAT table)
+  const MAX_OLE_FAT_BYTES = 4 * 1024 * 1024;
+  const MAX_OLE_FAT_SECTORS = Math.min(Math.max(109, maxSectors + 4), Math.floor(MAX_OLE_FAT_BYTES / sectorSize));
   const fatSectors = [];
-  for (let i = 0; i < 109; i++) {
-    const sid = buf.readUInt32LE(76 + i * 4);
-    if (sid !== FREESECT && sid !== ENDOFCHAIN && sid < maxSectors) fatSectors.push(sid);
+  const seenFat = new Set();
+  const pushFatSector = (sid) => {
+    if (sid !== FREESECT && sid !== ENDOFCHAIN && sid < maxSectors && !seenFat.has(sid) && fatSectors.length < MAX_OLE_FAT_SECTORS) {
+      seenFat.add(sid);
+      fatSectors.push(sid);
+    }
+  };
+  for (let i = 0; i < 109 && fatSectors.length < MAX_OLE_FAT_SECTORS; i++) {
+    pushFatSector(buf.readUInt32LE(76 + i * 4));
   }
   let difatSec = firstDifatSect;
   let difatGuard = 0;
-  while (difatSec !== ENDOFCHAIN && difatSec !== FREESECT && difatSec < maxSectors && difatGuard++ < numDifatSects + 4) {
+  const maxDifatSteps = Math.min(numDifatSects + 4, maxSectors + 4, 4096);
+  const visitedDifat = new Set();
+  while (
+    difatSec !== ENDOFCHAIN &&
+    difatSec !== FREESECT &&
+    difatSec < maxSectors &&
+    difatGuard++ < maxDifatSteps &&
+    fatSectors.length < MAX_OLE_FAT_SECTORS &&
+    !visitedDifat.has(difatSec)
+  ) {
+    visitedDifat.add(difatSec);
     const off = sectorOffset(difatSec);
     if (off + sectorSize > buf.length) break;
     const entriesPerSect = sectorSize / 4 - 1;
-    for (let i = 0; i < entriesPerSect; i++) {
-      const sid = buf.readUInt32LE(off + i * 4);
-      if (sid !== FREESECT && sid !== ENDOFCHAIN && sid < maxSectors) fatSectors.push(sid);
+    for (let i = 0; i < entriesPerSect && fatSectors.length < MAX_OLE_FAT_SECTORS; i++) {
+      pushFatSector(buf.readUInt32LE(off + i * 4));
     }
     difatSec = buf.readUInt32LE(off + entriesPerSect * 4);
   }
@@ -99,10 +117,18 @@ export function readOle2Streams(buf) {
 
   const readChain = (startSec, sizeHint = 0, maxCap = 24 * 1024 * 1024) => {
     const chunks = [];
+    const visited = new Set();
     let total = 0;
     let cur = startSec;
     let steps = 0;
-    while (cur !== ENDOFCHAIN && cur !== FREESECT && cur < maxSectors && steps++ < maxSectors + 2) {
+    while (
+      cur !== ENDOFCHAIN &&
+      cur !== FREESECT &&
+      cur < maxSectors &&
+      steps++ < maxSectors + 2 &&
+      !visited.has(cur)
+    ) {
+      visited.add(cur);
       const off = sectorOffset(cur);
       if (off < 0 || off + sectorSize > buf.length) break;
       chunks.push(buf.subarray(off, off + sectorSize));
@@ -157,11 +183,19 @@ export function readOle2Streams(buf) {
       ensureMiniStream();
       if (!miniStream.length) return null;
       const chunks = [];
+      const visitedMini = new Set();
       let total = 0;
       let cur = ent.startSec;
       let guard = 0;
       const maxMini = Math.floor(miniStream.length / miniSectorSize);
-      while (cur !== ENDOFCHAIN && cur !== FREESECT && cur < maxMini && guard++ < maxMini + 2) {
+      while (
+        cur !== ENDOFCHAIN &&
+        cur !== FREESECT &&
+        cur < maxMini &&
+        guard++ < maxMini + 2 &&
+        !visitedMini.has(cur)
+      ) {
+        visitedMini.add(cur);
         const off = cur * miniSectorSize;
         chunks.push(miniStream.subarray(off, off + miniSectorSize));
         total += miniSectorSize;
@@ -505,14 +539,29 @@ export function parseLegacyXls(buf, filePath, stat, { snippetOnly = false } = {}
     let maxC = -1;
     let lastFormulaCell = null;
 
+    const MAX_XLS_CELL_CHARS = 2000;
+    const MAX_XLS_SHEET_CHARS = 512 * 1024;
+    let sheetChars = 0;
+    let sheetTruncated = false;
+
     const putCell = (r, c, valStr) => {
       if (r < 0 || r >= maxRows || c < 0 || c >= maxCols || valStr === '') return;
+      if (sheetChars >= MAX_XLS_SHEET_CHARS) {
+        sheetTruncated = true;
+        return;
+      }
+      let s = String(valStr);
+      if (s.length > MAX_XLS_CELL_CHARS) {
+        s = `${s.slice(0, MAX_XLS_CELL_CHARS)}…`;
+        sheetTruncated = true;
+      }
+      sheetChars += s.length;
       let row = rowMap.get(r);
       if (!row) {
         row = new Map();
         rowMap.set(r, row);
       }
-      row.set(c, String(valStr));
+      row.set(c, s);
       if (r > maxR) maxR = r;
       if (c > maxC) maxC = c;
     };
@@ -649,10 +698,25 @@ export function parseLegacyPpt(buf, filePath, stat, { snippetOnly = false } = {}
 
   const slides = [];
   let currentSlideTexts = [];
+  const MAX_PPT_DEPTH = 32;
+  const MAX_PPT_RECORDS = 50000;
+  const MAX_PPT_TEXT_CHARS = 512 * 1024;
+  let recordCount = 0;
+  let totalTextChars = 0;
 
-  const walkRecords = (start, end, inSlide = false) => {
+  const pushPptText = (rawTxt) => {
+    if (!rawTxt || totalTextChars >= MAX_PPT_TEXT_CHARS) return;
+    const remain = MAX_PPT_TEXT_CHARS - totalTextChars;
+    const piece = rawTxt.length > remain ? rawTxt.slice(0, remain) : rawTxt;
+    totalTextChars += piece.length;
+    currentSlideTexts.push(piece);
+  };
+
+  const walkRecords = (start, end, inSlide = false, depth = 0) => {
+    if (depth > MAX_PPT_DEPTH || recordCount >= MAX_PPT_RECORDS) return;
     let p = start;
-    while (p + 8 <= end) {
+    while (p + 8 <= end && recordCount < MAX_PPT_RECORDS) {
+      recordCount++;
       const verInst = pptStream.readUInt16LE(p);
       const recVer = verInst & 0x0f;
       const recType = pptStream.readUInt16LE(p + 2);
@@ -665,7 +729,7 @@ export function parseLegacyPpt(buf, filePath, stat, { snippetOnly = false } = {}
         // Slide container
         const prev = currentSlideTexts;
         currentSlideTexts = [];
-        walkRecords(bodyStart, bodyEnd, true);
+        walkRecords(bodyStart, bodyEnd, true, depth + 1);
         if (currentSlideTexts.length) slides.push(currentSlideTexts);
         currentSlideTexts = prev;
       } else if (recType === 0x03f3 && !inSlide) {
@@ -676,23 +740,25 @@ export function parseLegacyPpt(buf, filePath, stat, { snippetOnly = false } = {}
         }
       } else if (recType === 0x0fa0) {
         // TextCharsAtom (UTF-16LE)
+        const sliceEnd = Math.min(bodyEnd, bodyStart + 65536);
         const txt = pptStream
-          .subarray(bodyStart, bodyEnd)
+          .subarray(bodyStart, sliceEnd)
           .toString('utf16le')
           .replace(/\r/g, '\n')
           .trim();
-        if (txt) currentSlideTexts.push(txt);
+        if (txt) pushPptText(txt);
       } else if (recType === 0x0fa8) {
         // TextBytesAtom (Latin1 / CJK single-byte fallback)
+        const sliceEnd = Math.min(bodyEnd, bodyStart + 65536);
         const txt = new TextDecoder('gb18030', { fatal: false })
-          .decode(pptStream.subarray(bodyStart, bodyEnd))
+          .decode(pptStream.subarray(bodyStart, sliceEnd))
           .replace(/\r/g, '\n')
           .trim();
-        if (txt) currentSlideTexts.push(txt);
+        if (txt) pushPptText(txt);
       } else if (recVer === 0x0f && recType !== 0x03e8) {
         // Container record (skip MainMaster 0x03F8 so master boilerplate isn't mistaken for slides!)
         if (recType !== 0x03f8 && recType !== 0x03f0) {
-          walkRecords(bodyStart, bodyEnd, inSlide);
+          walkRecords(bodyStart, bodyEnd, inSlide, depth + 1);
         }
       }
 
@@ -952,7 +1018,7 @@ export function parseSqliteDb(buf, filePath, stat, { snippetOnly = false } = {})
   if (!hdr) {
     const fd = fs.openSync(filePath, 'r');
     try {
-      const slice = Buffer.allocUnsafe(100);
+      const slice = Buffer.alloc(100);
       const n = fs.readSync(fd, slice, 0, 100, 0);
       hdr = slice.subarray(0, n);
     } finally {
@@ -986,7 +1052,7 @@ export function parseSqliteDb(buf, filePath, stat, { snippetOnly = false } = {})
     }
     const objects = db
       .prepare(
-        `SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name LIMIT 40`
+        `SELECT name, type, sql FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END, name LIMIT 40`
       )
       .all();
 
@@ -997,29 +1063,65 @@ export function parseSqliteDb(buf, filePath, stat, { snippetOnly = false } = {})
     const warnings = [];
     const maxRows = snippetOnly ? 10 : 300;
     const maxTables = snippetOnly ? 3 : 30;
+    const MAX_SQLITE_COLS = 60;
 
+    const MAX_SQLITE_COUNT_SCAN = 10000;
     for (let i = 0; i < objects.length && i < maxTables; i++) {
       const obj = objects[i];
       const tName = String(obj.name || '');
+      const isViewOrVirtual =
+        obj.type === 'view' || /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.test(String(obj.sql || ''));
       const qName = quoteSqlIdent(tName);
       let cols = [];
       let totalRows = 0;
+      let isRowCountCapped = false;
       let rows = [];
 
       try {
         cols = db.prepare(`PRAGMA table_info(${qName})`).all();
-        const cntRow = db.prepare(`SELECT COUNT(*) AS cnt FROM ${qName}`).get();
-        totalRows = Number(cntRow?.cnt || 0);
-        if (!snippetOnly || i === 0) {
-          rows = db.prepare(`SELECT * FROM ${qName} LIMIT ${maxRows}`).all();
+        if (!isViewOrVirtual) {
+          const cntRow = db
+            .prepare(`SELECT COUNT(*) AS cnt FROM (SELECT 1 FROM ${qName} LIMIT ${MAX_SQLITE_COUNT_SCAN + 1})`)
+            .get();
+          const rawCnt = Number(cntRow?.cnt || 0);
+          isRowCountCapped = rawCnt > MAX_SQLITE_COUNT_SCAN;
+          totalRows = isRowCountCapped ? MAX_SQLITE_COUNT_SCAN : rawCnt;
+          if (!snippetOnly || i === 0) {
+            const limitedCols = cols.slice(0, MAX_SQLITE_COLS);
+            // Truncate large TEXT and measure BLOB length inside SQLite so giant blobs never materialize in Node RAM
+            const selectExpr = limitedCols.length
+              ? limitedCols
+                  .map((c) => {
+                    const qc = quoteSqlIdent(String(c.name || ''));
+                    return `CASE WHEN typeof(${qc})='blob' THEN '[BLOB ' || length(${qc}) || ' B]' WHEN typeof(${qc})='text' AND length(${qc})>400 THEN substr(${qc},1,400) || '…' ELSE ${qc} END AS ${qc}`;
+                  })
+                  .join(', ')
+              : '*';
+            const rowsStmt = db.prepare(`SELECT ${selectExpr} FROM ${qName} LIMIT ${maxRows}`);
+            rowsStmt.setReadBigInts?.(true);
+            rows = rowsStmt.all();
+          }
         }
       } catch (qErr) {
         warnings.push(`读取表 ${tName} 时跳过：${qErr?.message || qErr}`);
         continue;
       }
 
-      const colNames = cols.length ? cols.map((c) => String(c.name)) : rows[0] ? Object.keys(rows[0]) : [];
-      snippetLines.push(`${tName} (${totalRows} 行 · ${colNames.length} 列)`);
+      const rowCountLabel = isViewOrVirtual
+        ? '视图/虚表'
+        : isRowCountCapped
+          ? `${MAX_SQLITE_COUNT_SCAN.toLocaleString('en-US')}+`
+          : String(totalRows);
+      const colNames = cols.length
+        ? cols.slice(0, MAX_SQLITE_COLS).map((c) => String(c.name))
+        : rows[0]
+          ? Object.keys(rows[0]).slice(0, MAX_SQLITE_COLS)
+          : [];
+      snippetLines.push(
+        isViewOrVirtual
+          ? `${tName} (视图/虚表 · ${colNames.length} 列)`
+          : `${tName} (${rowCountLabel} 行 · ${colNames.length} 列)`
+      );
 
       if (!snippetOnly) {
         let html = '<p class="aw-doc-empty-msg">此数据表暂无记录。</p>';
@@ -1060,15 +1162,18 @@ export function parseSqliteDb(buf, filePath, stat, { snippetOnly = false } = {})
             : `<tbody><tr><td colspan="${colNames.length + 1}" class="aw-doc-empty-msg">表内 0 条记录（列结构已展示）</td></tr></tbody>`;
           html = `<div class="aw-sheet-wrap"><table class="aw-sheet-table">${thead}${tbody}</table></div>`;
         }
-        if (totalRows > maxRows) {
+        if (isRowCountCapped) {
+          warnings.push(`表「${tName}」超过 ${MAX_SQLITE_COUNT_SCAN.toLocaleString('en-US')} 行，当前展示前 ${maxRows} 行。`);
+        } else if (totalRows > maxRows) {
           warnings.push(`表「${tName}」共 ${totalRows.toLocaleString('en-US')} 行，当前展示前 ${maxRows} 行。`);
         }
         const secId = `table-${i}`;
-        outline.push({ id: secId, level: 1, title: `${tName} (${totalRows})` });
+        outline.push({ id: secId, level: 1, title: `${tName} (${rowCountLabel})` });
         sections.push({
           id: secId,
-          title: `${tName} (${totalRows})`,
+          title: `${tName} (${rowCountLabel})`,
           rowCount: totalRows,
+          rowCountCapped: isRowCountCapped,
           colCount: colNames.length,
           html,
         });
@@ -1103,11 +1208,13 @@ export function parseSqliteDb(buf, filePath, stat, { snippetOnly = false } = {})
 
 // ── 5. POSIX & Multi-Archive Inventory (.tar, .tar.gz, .tgz, .7z, .rar) ─────
 
-function parseTarBufferEntries(tarBuf, maxItems = 400) {
+export function parseTarBufferEntries(tarBuf, maxItems = 400) {
   const entries = [];
   let pos = 0;
   let paxPath = '';
   let gnuLongName = '';
+  const MAX_TAR_ENTRY_BYTES = 64 * 1024 * 1024 * 1024; // 64 GiB sanity bound
+  const MAX_TAR_META_BYTES = 64 * 1024;
 
   while (pos + 512 <= tarBuf.length && entries.length < maxItems) {
     const hdr = tarBuf.subarray(pos, pos + 512);
@@ -1129,16 +1236,26 @@ function parseTarBufferEntries(tarBuf, maxItems = 400) {
 
     const rawName = readNullTerm(0, 100);
     const sizeOctal = readNullTerm(124, 12);
-    const size = parseInt(sizeOctal || '0', 8) || 0;
+    if (sizeOctal && !/^[0-7\s]+$/.test(sizeOctal)) {
+      // Reject non-octal / negative sizes (e.g. "-1000") that would stall or rewind `pos`.
+      break;
+    }
+    const size = sizeOctal ? parseInt(sizeOctal.trim(), 8) : 0;
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_TAR_ENTRY_BYTES) {
+      break;
+    }
     const typeFlag = hdr[156] ? String.fromCharCode(hdr[156]) : '0';
     const prefix = readNullTerm(345, 155);
     const dataStart = pos + 512;
     const paddedSize = Math.ceil(size / 512) * 512;
-    pos = dataStart + paddedSize;
+    const nextPos = dataStart + paddedSize;
+    if (!Number.isSafeInteger(nextPos) || nextPos <= pos) break;
+    pos = nextPos;
 
     if (typeFlag === 'x' || typeFlag === 'g') {
       // PAX extended header
-      const paxText = tarBuf.subarray(dataStart, Math.min(tarBuf.length, dataStart + size)).toString('utf8');
+      const metaLen = Math.min(size, MAX_TAR_META_BYTES);
+      const paxText = tarBuf.subarray(dataStart, Math.min(tarBuf.length, dataStart + metaLen)).toString('utf8');
       for (const line of paxText.split('\n')) {
         const m = /^\d+\s+path=(.+)$/.exec(line);
         if (m) paxPath = m[1];
@@ -1147,7 +1264,11 @@ function parseTarBufferEntries(tarBuf, maxItems = 400) {
     }
     if (typeFlag === 'L') {
       // GNU LongLink
-      gnuLongName = tarBuf.subarray(dataStart, Math.min(tarBuf.length, dataStart + size)).toString('utf8').replace(/\0+$/, '');
+      const metaLen = Math.min(size, MAX_TAR_META_BYTES);
+      gnuLongName = tarBuf
+        .subarray(dataStart, Math.min(tarBuf.length, dataStart + metaLen))
+        .toString('utf8')
+        .replace(/\0+$/, '');
       continue;
     }
 
@@ -1218,6 +1339,15 @@ function parse7zSltOutput(rawOut, maxItems = 400) {
   return entries;
 }
 
+export function buildArchiveTarArgVariants(bin, filePath, platform = process.platform) {
+  const hasColon = String(filePath || '').includes(':');
+  if (bin === 'tar' && platform !== 'win32' && hasColon) {
+    // NEVER fall back to bare `tar -tvf host:file` on Unix because GNU tar interprets `:` as remote rsh/ssh!
+    return [['--force-local', '-tvf', filePath]];
+  }
+  return [['-tvf', filePath]];
+}
+
 function listArchiveViaExternalTools(filePath, maxItems = 400) {
   const lower = path.basename(filePath).toLowerCase();
   const is7zOrRar = lower.endsWith('.7z') || lower.endsWith('.rar');
@@ -1255,11 +1385,7 @@ function listArchiveViaExternalTools(filePath, maxItems = 400) {
   const tarBins = process.platform === 'win32' ? ['tar'] : ['bsdtar', 'tar'];
   let lastErr = null;
   for (const bin of tarBins) {
-    const argVariants = [];
-    if (bin === 'tar' && process.platform !== 'win32' && filePath.includes(':')) {
-      argVariants.push(['--force-local', '-tvf', filePath]);
-    }
-    argVariants.push(['-tvf', filePath]);
+    const argVariants = buildArchiveTarArgVariants(bin, filePath, process.platform);
     for (const args of argVariants) {
       try {
         const out = execFileSync(bin, args, execOpts);
@@ -1431,6 +1557,10 @@ function finalizeMeshPreview(rawVerts, rawTris, filePath, stat, extraMeta = {}, 
   };
 }
 
+const MAX_3D_VERTS = 400000;
+const MAX_3D_TRIS = 300000;
+const MAX_GLB_JSON_BYTES = 8 * 1024 * 1024;
+
 function parseObjMesh(buf, filePath, stat, opts) {
   const txt = buf.toString('utf8');
   const verts = [];
@@ -1441,11 +1571,13 @@ function parseObjMesh(buf, filePath, stat, opts) {
     const line = rawLine.trim();
     if (!line || line[0] === '#') continue;
     if (line.startsWith('v ')) {
+      if (verts.length >= MAX_3D_VERTS * 3) continue;
       const p = line.split(/\s+/);
       if (p.length >= 4) {
         verts.push(Number(p[1]) || 0, Number(p[2]) || 0, Number(p[3]) || 0);
       }
     } else if (line.startsWith('f ')) {
+      if (tris.length >= MAX_3D_TRIS * 3) continue;
       const p = line.split(/\s+/).slice(1);
       if (p.length < 3) continue;
       const vTotal = verts.length / 3;
@@ -1453,8 +1585,15 @@ function parseObjMesh(buf, filePath, stat, opts) {
         const rawIdx = parseInt(tok.split('/')[0], 10);
         return rawIdx < 0 ? vTotal + rawIdx : rawIdx - 1;
       });
-      for (let k = 1; k + 1 < idxs.length; k++) {
-        if (idxs[0] >= 0 && idxs[k] >= 0 && idxs[k + 1] >= 0) {
+      for (let k = 1; k + 1 < idxs.length && tris.length < MAX_3D_TRIS * 3; k++) {
+        if (
+          idxs[0] >= 0 &&
+          idxs[k] >= 0 &&
+          idxs[k + 1] >= 0 &&
+          idxs[0] < vTotal &&
+          idxs[k] < vTotal &&
+          idxs[k + 1] < vTotal
+        ) {
           tris.push(idxs[0], idxs[k], idxs[k + 1]);
         }
       }
@@ -1480,7 +1619,7 @@ function parseStlMesh(buf, filePath, stat, opts) {
   const verts = [];
   const tris = [];
   if (isBinary) {
-    const count = Math.min(Math.floor((buf.length - 84) / 50), 300000);
+    const count = Math.min(Math.floor((buf.length - 84) / 50), MAX_3D_TRIS);
     for (let i = 0; i < count; i++) {
       const off = 84 + i * 50 + 12; // skip 12-byte normal
       const baseV = verts.length / 3;
@@ -1497,7 +1636,8 @@ function parseStlMesh(buf, filePath, stat, opts) {
     const txt = buf.toString('utf8');
     const re = /vertex\s+([-+\d.eE]+)\s+([-+\d.eE]+)\s+([-+\d.eE]+)/g;
     let m;
-    while ((m = re.exec(txt)) !== null) {
+    const maxAsciiVertFloats = MAX_3D_TRIS * 9;
+    while ((m = re.exec(txt)) !== null && verts.length < maxAsciiVertFloats) {
       verts.push(Number(m[1]) || 0, Number(m[2]) || 0, Number(m[3]) || 0);
     }
     const triCount = Math.floor(verts.length / 9);
@@ -1520,7 +1660,11 @@ function parseGlbMesh(buf, filePath, stat, opts) {
     const chunkType = buf.readUInt32LE(pos + 4);
     const dataStart = pos + 8;
     const dataEnd = Math.min(buf.length, dataStart + chunkLen);
+    if (dataEnd < dataStart) break;
     if (chunkType === 0x4e4f534a) {
+      if (dataEnd - dataStart > MAX_GLB_JSON_BYTES) {
+        throw new Error('GLB JSON 元数据块超过安全体积上限');
+      }
       jsonDoc = JSON.parse(buf.subarray(dataStart, dataEnd).toString('utf8'));
     } else if (chunkType === 0x004e4942) {
       binChunk = buf.subarray(dataStart, dataEnd);
@@ -1531,14 +1675,15 @@ function parseGlbMesh(buf, filePath, stat, opts) {
     throw new Error('GLB 缺少 JSON 或二进制几何数据块');
   }
 
-  const accessors = jsonDoc.accessors || [];
-  const bufferViews = jsonDoc.bufferViews || [];
+  const accessors = Array.isArray(jsonDoc.accessors) ? jsonDoc.accessors : [];
+  const bufferViews = Array.isArray(jsonDoc.bufferViews) ? jsonDoc.bufferViews : [];
   const verts = [];
   const tris = [];
 
-  for (const mesh of jsonDoc.meshes || []) {
-    for (const prim of mesh.primitives || []) {
-      if (prim.mode !== undefined && prim.mode !== 4) continue; // TRIANGLES = 4
+  for (const mesh of Array.isArray(jsonDoc.meshes) ? jsonDoc.meshes : []) {
+    for (const prim of Array.isArray(mesh?.primitives) ? mesh.primitives : []) {
+      if (verts.length >= MAX_3D_VERTS * 3 || tris.length >= MAX_3D_TRIS * 3) break;
+      if (prim?.mode !== undefined && prim.mode !== 4) continue; // TRIANGLES = 4
       const posAccIdx = prim.attributes?.POSITION;
       if (posAccIdx === undefined || !accessors[posAccIdx]) continue;
       const posAcc = accessors[posAccIdx];
@@ -1546,31 +1691,50 @@ function parseGlbMesh(buf, filePath, stat, opts) {
       if (!posBv || posAcc.componentType !== 5126) continue; // FLOAT = 5126
 
       const baseVert = verts.length / 3;
-      const stride = posBv.byteStride || 12;
-      const startOff = (posBv.byteOffset || 0) + (posAcc.byteOffset || 0);
-      for (let i = 0; i < posAcc.count; i++) {
+      const stride = Number(posBv.byteStride) || 12;
+      const startOff = (Number(posBv.byteOffset) || 0) + (Number(posAcc.byteOffset) || 0);
+      const accCount = Number(posAcc.count) || 0;
+      if (stride < 12 || startOff < 0 || accCount <= 0 || startOff + 12 > binChunk.length) continue;
+      const maxReadableVerts = Math.floor((binChunk.length - startOff - 12) / stride) + 1;
+      const vertBudget = Math.max(0, MAX_3D_VERTS - baseVert);
+      const safeVertCount = Math.min(accCount, maxReadableVerts, vertBudget);
+      for (let i = 0; i < safeVertCount; i++) {
         const o = startOff + i * stride;
         if (o + 12 > binChunk.length) break;
         verts.push(binChunk.readFloatLE(o), binChunk.readFloatLE(o + 4), binChunk.readFloatLE(o + 8));
       }
 
+      const triBudget = Math.max(0, MAX_3D_TRIS - tris.length / 3);
+      if (triBudget <= 0 || safeVertCount <= 0) continue;
+
       if (prim.indices !== undefined && accessors[prim.indices]) {
         const idxAcc = accessors[prim.indices];
         const idxBv = bufferViews[idxAcc.bufferView];
         if (!idxBv) continue;
-        const iStart = (idxBv.byteOffset || 0) + (idxAcc.byteOffset || 0);
+        const iStart = (Number(idxBv.byteOffset) || 0) + (Number(idxAcc.byteOffset) || 0);
         const ct = idxAcc.componentType;
+        const elemBytes = ct === 5123 ? 2 : ct === 5125 ? 4 : ct === 5121 ? 1 : 0;
+        const idxCount = Number(idxAcc.count) || 0;
+        if (!elemBytes || iStart < 0 || idxCount < 3 || iStart + elemBytes > binChunk.length) continue;
+        const maxReadableIdx = Math.floor((binChunk.length - iStart) / elemBytes);
+        const safeIdxCount = Math.min(idxCount, maxReadableIdx, triBudget * 3);
         const readIdx = (k) => {
-          if (ct === 5123) return binChunk.readUInt16LE(iStart + k * 2);
-          if (ct === 5125) return binChunk.readUInt32LE(iStart + k * 4);
-          if (ct === 5121) return binChunk[iStart + k];
-          return 0;
+          const off = iStart + k * elemBytes;
+          if (ct === 5123) return binChunk.readUInt16LE(off);
+          if (ct === 5125) return binChunk.readUInt32LE(off);
+          return binChunk[off];
         };
-        for (let k = 0; k + 2 < idxAcc.count; k += 3) {
-          tris.push(baseVert + readIdx(k), baseVert + readIdx(k + 1), baseVert + readIdx(k + 2));
+        for (let k = 0; k + 2 < safeIdxCount; k += 3) {
+          const a = readIdx(k);
+          const b = readIdx(k + 1);
+          const c = readIdx(k + 2);
+          if (a < safeVertCount && b < safeVertCount && c < safeVertCount) {
+            tris.push(baseVert + a, baseVert + b, baseVert + c);
+          }
         }
       } else {
-        for (let k = 0; k + 2 < posAcc.count; k += 3) {
+        const safeDirectIdx = Math.min(safeVertCount, triBudget * 3);
+        for (let k = 0; k + 2 < safeDirectIdx; k += 3) {
           tris.push(baseVert + k, baseVert + k + 1, baseVert + k + 2);
         }
       }
@@ -1640,7 +1804,7 @@ function extractOpenTypeNames(buf) {
     let val = '';
     if (platformId === 3 || platformId === 0) {
       // UTF-16BE
-      const swapped = Buffer.allocUnsafe(len - (len % 2));
+      const swapped = Buffer.alloc(len - (len % 2));
       for (let b = 0; b + 1 < swapped.length; b += 2) {
         swapped[b] = buf[off + b + 1];
         swapped[b + 1] = buf[off + b];

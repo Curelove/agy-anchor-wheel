@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
+import { atomicWriteFileSync } from './atomic_fs.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
@@ -104,11 +105,51 @@ function normalizeProxyString(raw) {
   if (!/^https?:\/\//i.test(s)) s = `http://${s}`;
   try {
     const u = new URL(s);
-    if (!u.hostname || !u.port) return '';
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return '';
     return u.toString();
   } catch {
     return '';
   }
+}
+
+export function shouldBypassProxy(
+  targetUrl,
+  noProxyRaw = process.env.NO_PROXY || process.env.no_proxy || ''
+) {
+  const list = String(noProxyRaw || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (!list.length) return false;
+  let target;
+  try {
+    target = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+  const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const port = target.port || (target.protocol === 'https:' ? '443' : '80');
+  for (const rawRule of list) {
+    if (rawRule === '*') return true;
+    let ruleHost = rawRule;
+    let rulePort = '';
+    const bracketMatch = /^\[([^\]]+)\](?::(\d+))?$/.exec(rawRule);
+    if (bracketMatch) {
+      ruleHost = bracketMatch[1];
+      rulePort = bracketMatch[2] || '';
+    } else {
+      const colonIdx = rawRule.lastIndexOf(':');
+      if (colonIdx > 0 && /^\d+$/.test(rawRule.slice(colonIdx + 1))) {
+        ruleHost = rawRule.slice(0, colonIdx);
+        rulePort = rawRule.slice(colonIdx + 1);
+      }
+    }
+    if (rulePort && rulePort !== port) continue;
+    const bare = ruleHost.startsWith('.') ? ruleHost.slice(1) : ruleHost;
+    if (!bare) continue;
+    if (host === bare || host.endsWith(`.${bare}`)) return true;
+  }
+  return false;
 }
 
 export function detectSystemProxyUrl() {
@@ -166,12 +207,23 @@ function requestViaHttpConnect(targetUrl, proxyUrl, { timeoutMs = 7000, headers 
       finishErr(new Error(`HTTPS request timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    connectReq = http.request({
+    const proxyTransport = proxy.protocol === 'https:' ? https : http;
+    const proxyPort = Number(proxy.port) || (proxy.protocol === 'https:' ? 443 : 80);
+    const connectHeaders = { Host: hostPort };
+    if (proxy.username || proxy.password) {
+      const auth = Buffer.from(
+        `${decodeURIComponent(proxy.username || '')}:${decodeURIComponent(proxy.password || '')}`,
+        'utf8'
+      ).toString('base64');
+      connectHeaders['Proxy-Authorization'] = `Basic ${auth}`;
+    }
+
+    connectReq = proxyTransport.request({
       host: proxy.hostname,
-      port: Number(proxy.port) || 80,
+      port: proxyPort,
       method: 'CONNECT',
       path: hostPort,
-      headers: { Host: hostPort },
+      headers: connectHeaders,
     });
 
     connectReq.on('connect', (res, socket) => {
@@ -201,7 +253,7 @@ function requestViaHttpConnect(targetUrl, proxyUrl, { timeoutMs = 7000, headers 
             ...headers,
           },
           createConnection: () => tlsSock,
-          agent: false,
+          agent: null,
         },
         (httpsRes) => {
           const chunks = [];
@@ -295,11 +347,15 @@ function requestDirectHttps(targetUrl, { timeoutMs = 7000, headers = {} } = {}) 
   });
 }
 
-export async function httpsGetText(url, { proxyUrl = '', timeoutMs = 7000, headers = {}, maxRedirects = 3 } = {}) {
+export async function httpsGetText(
+  url,
+  { proxyUrl = '', noProxy = undefined, timeoutMs = 7000, headers = {}, maxRedirects = 3 } = {}
+) {
   let curUrl = url;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     let resp;
-    if (proxyUrl) {
+    const bypass = shouldBypassProxy(curUrl, noProxy);
+    if (proxyUrl && !bypass) {
       const proxyTimeout = Math.min(timeoutMs, 4500);
       const directTimeout = Math.min(timeoutMs, 3500);
       try {
@@ -316,7 +372,11 @@ export async function httpsGetText(url, { proxyUrl = '', timeoutMs = 7000, heade
     }
 
     if ([301, 302, 307, 308].includes(resp.statusCode) && resp.headers?.location) {
-      curUrl = new URL(resp.headers.location, curUrl).toString();
+      const nextParsed = new URL(resp.headers.location, curUrl);
+      if (nextParsed.protocol !== 'https:') {
+        throw new Error(`Unsafe redirect protocol: ${nextParsed.protocol}`);
+      }
+      curUrl = nextParsed.toString();
       continue;
     }
 
@@ -694,15 +754,11 @@ export class UpdateService {
 
   _writeCacheFile(obj) {
     if (!this.cachePath) return;
-    const tmp = `${this.cachePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     const payload = JSON.stringify(obj, null, 2) + '\n';
     try {
-      fs.mkdirSync(path.dirname(this.cachePath), { recursive: true });
-      fs.writeFileSync(tmp, payload, 'utf8');
-      fs.renameSync(tmp, this.cachePath);
+      atomicWriteFileSync(this.cachePath, payload, { encoding: 'utf8', mode: 0o600 });
     } catch {
-      try { fs.unlinkSync(tmp); } catch {}
-      try { fs.writeFileSync(this.cachePath, payload, 'utf8'); } catch {}
+      // Cache persistence is best-effort; never corrupt existing cache file on transient lock
     }
   }
 
@@ -710,6 +766,9 @@ export class UpdateService {
     const meta = this.getPluginMeta();
     const cached = this._readCacheFile();
     if (!cached || !cached.latestVersion) return null;
+    if (!cached.repoUrl || cached.repoUrl !== meta.repoUrl) {
+      return null;
+    }
     const updateAvailable = compareSemver(cached.latestVersion, meta.version) > 0;
     const cleanTargetAgy = cached.targetAntigravity ? decodeHtmlEntities(cached.targetAntigravity) : '';
     const cleanSnippet = cached.bodySnippet ? decodeHtmlEntities(cached.bodySnippet) : '';

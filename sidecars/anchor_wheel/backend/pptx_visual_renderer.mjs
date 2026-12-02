@@ -16,6 +16,22 @@ const DEFAULT_SLIDE_CX = 12192000; // 16:9 widescreen (13.333 in * 914400 EMU/in
 const DEFAULT_SLIDE_CY = 6858000;  // 7.5 in * 914400 EMU/in
 const EMU_PER_PT = 12700;
 
+function sanitizeCssFontFamily(raw) {
+  return String(raw || '')
+    .replace(/[^\p{L}\p{N}\s._+-]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
+function sanitizeCssImageDataUrl(raw) {
+  const s = String(raw || '').trim();
+  if (/^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(s)) {
+    return s;
+  }
+  return '';
+}
+
 const PRESET_COLOR_HEX = Object.freeze({
   black: '#000000',
   white: '#FFFFFF',
@@ -358,11 +374,12 @@ function resolveFillCss(propContainer, { theme, clrMap, rels, baseXmlPath, media
       if (rel && !rel.external) {
         const imgPath = resolveZipRelPath(baseXmlPath, rel.target);
         const loaded = media.loadImageDataUrl(imgPath);
-        if (loaded.ok) {
+        const safeUrl = loaded.ok ? sanitizeCssImageDataUrl(loaded.dataUrl) : '';
+        if (safeUrl) {
           return {
             kind: 'image',
-            dataUrl: loaded.dataUrl,
-            css: `url("${loaded.dataUrl}") center / cover no-repeat`,
+            dataUrl: safeUrl,
+            css: `url('${safeUrl}') center / cover no-repeat`,
           };
         }
       }
@@ -829,13 +846,13 @@ function renderRichTxBody(txBodyNode, {
         styles.push(`color:${rMerged.color || defaultTextColor}`);
         if (rMerged.highlight) styles.push(`background:${rMerged.highlight}`);
         if (rMerged.fontFamily) {
-          const cleanFf = rMerged.fontFamily.replace(/["<>]/g, '');
-          if (cleanFf) styles.push(`font-family:"${cleanFf}",var(--aw-font-sans)`);
+          const cleanFf = sanitizeCssFontFamily(rMerged.fontFamily);
+          if (cleanFf) styles.push(`font-family:'${cleanFf}',var(--aw-font-sans)`);
         }
         let inner = escapeHtml(txt);
         if (rMerged.baseline > 0) inner = `<sup>${inner}</sup>`;
         else if (rMerged.baseline < 0) inner = `<sub>${inner}</sub>`;
-        runSpans.push(`<span style="${styles.join(';')}">${inner}</span>`);
+        runSpans.push(`<span style="${escapeHtml(styles.join(';'))}">${inner}</span>`);
       } else if (ch.local === 'br') {
         runSpans.push('<br/>');
         rawLine += '\n';
@@ -1139,7 +1156,7 @@ function renderPptPositionedTable(tblNode, { slideWidthPt, theme, clrMap }) {
           if (cs > 1) attrs.push(`colspan="${cs}"`);
           if (rs > 1) attrs.push(`rowspan="${rs}"`);
           const padCss = `${formatCqwFromPt(4, slideWidthPt)} ${formatCqwFromPt(6, slideWidthPt)}`;
-          attrs.push(`style="background:${bgCss};padding:${padCss}"`);
+          attrs.push(`style="${escapeHtml(`background:${bgCss};padding:${padCss}`)}"`);
           const tag = isHead ? 'th' : 'td';
           return `<${tag} ${attrs.join(' ')}>${tx.html || '&nbsp;'}</${tag}>`;
         })
@@ -1330,8 +1347,16 @@ export function renderVisualPptx(zip, filePath, stat, { snippetOnly = false, med
       return `left:${left}%;top:${top}%;width:${width}%;height:${height}%${transforms.length ? `;transform:${transforms.join(' ')}` : ''}`;
     };
 
-    const renderSpTreeChildren = (treeNode, layerCtx, groupMap = null) => {
+    const MAX_SP_TREE_DEPTH = 32;
+    const MAX_SMARTART_DEPTH = 4;
+    const renderSpTreeChildren = (
+      treeNode,
+      layerCtx,
+      groupMap = null,
+      guard = { visitedDiagrams: new Set(), diagramDepth: 0, treeDepth: 0 }
+    ) => {
       if (!treeNode || !Array.isArray(treeNode.children)) return;
+      if (guard.treeDepth > MAX_SP_TREE_DEPTH) return;
       for (const node of treeNode.children) {
         if (!node || node.text !== undefined) continue;
         const nvPr = findAll(node, 'cNvPr')[0];
@@ -1343,6 +1368,7 @@ export function renderVisualPptx(zip, filePath, stat, { snippetOnly = false, med
           const parentBox = parseXfrmBox(xfrm);
           const chOff = findChild(xfrm, 'chOff');
           const chExt = findChild(xfrm, 'chExt');
+          const nextGuard = { ...guard, treeDepth: guard.treeDepth + 1 };
           if (parentBox && chOff && chExt) {
             const mappedParent = mapBoxThroughGroup(parentBox, groupMap);
             const nextGroupMap = {
@@ -1358,9 +1384,9 @@ export function renderVisualPptx(zip, filePath, stat, { snippetOnly = false, med
               flipH: Boolean(mappedParent.flipH),
               flipV: Boolean(mappedParent.flipV),
             };
-            renderSpTreeChildren(node, layerCtx, nextGroupMap);
+            renderSpTreeChildren(node, layerCtx, nextGroupMap, nextGuard);
           } else {
-            renderSpTreeChildren(node, layerCtx, groupMap);
+            renderSpTreeChildren(node, layerCtx, groupMap, nextGuard);
           }
           continue;
         }
@@ -1504,7 +1530,7 @@ export function renderVisualPptx(zip, filePath, stat, { snippetOnly = false, med
 
           if (geomSvg || txBoxHtml || (fillSpec && fillSpec.kind !== 'none') || strokeSpec) {
             stageElementsHtml.push(
-              `<div class="aw-ppt-el aw-ppt-sp"${layerCtx.isBackdrop ? ' data-backdrop="1"' : ''} style="${wrapperStyles.join(';')}">${geomSvg}${txBoxHtml}</div>`
+              `<div class="aw-ppt-el aw-ppt-sp"${layerCtx.isBackdrop ? ' data-backdrop="1"' : ''} style="${escapeHtml(wrapperStyles.join(';'))}">${geomSvg}${txBoxHtml}</div>`
             );
           }
           continue;
@@ -1566,8 +1592,10 @@ export function renderVisualPptx(zip, filePath, stat, { snippetOnly = false, med
             }
           }
 
+          const safePicUrl = sanitizeCssImageDataUrl(loaded.dataUrl);
+          if (!safePicUrl) continue;
           stageElementsHtml.push(
-            `<div class="aw-ppt-el aw-ppt-pic" style="${picStyles.join(';')}"><img src="${loaded.dataUrl}" alt="" loading="lazy" style="${imgStyle}" /></div>`
+            `<div class="aw-ppt-el aw-ppt-pic" style="${escapeHtml(picStyles.join(';'))}"><img src="${escapeHtml(safePicUrl)}" alt="" loading="lazy" style="${escapeHtml(imgStyle)}" /></div>`
           );
           continue;
         }
@@ -1628,15 +1656,29 @@ export function renderVisualPptx(zip, filePath, stat, { snippetOnly = false, med
               if (zip.hasEntry(candidate)) drawingPath = candidate;
             }
             if (drawingPath) {
-              const drawXml = zip.getEntryText(drawingPath);
-              if (drawXml) {
-                const drawRoot = pruneAlternateContent(parseXml(drawXml));
-                const dspTree = findAll(drawRoot, 'spTree')[0];
-                const drawRelsPath = drawingPath.replace(/^ppt\/diagrams\//i, 'ppt/diagrams/_rels/') + '.rels';
-                const drawRels = parseRelsXml(zip.getEntryText(drawRelsPath));
-                if (dspTree) {
-                  renderSpTreeChildren(dspTree, { isBackdrop: false, rels: drawRels, baseXmlPath: drawingPath }, groupMap);
-                  renderedSmartArt = true;
+              const normDrawKey = String(drawingPath).toLowerCase();
+              if (guard.diagramDepth < MAX_SMARTART_DEPTH && !guard.visitedDiagrams.has(normDrawKey)) {
+                const drawXml = zip.getEntryText(drawingPath);
+                if (drawXml) {
+                  const drawRoot = pruneAlternateContent(parseXml(drawXml));
+                  const dspTree = findAll(drawRoot, 'spTree')[0];
+                  const drawRelsPath = drawingPath.replace(/^ppt\/diagrams\//i, 'ppt/diagrams/_rels/') + '.rels';
+                  const drawRels = parseRelsXml(zip.getEntryText(drawRelsPath));
+                  if (dspTree) {
+                    const nextVisited = new Set(guard.visitedDiagrams);
+                    nextVisited.add(normDrawKey);
+                    renderSpTreeChildren(
+                      dspTree,
+                      { isBackdrop: false, rels: drawRels, baseXmlPath: drawingPath },
+                      groupMap,
+                      {
+                        visitedDiagrams: nextVisited,
+                        diagramDepth: guard.diagramDepth + 1,
+                        treeDepth: guard.treeDepth + 1,
+                      }
+                    );
+                    renderedSmartArt = true;
+                  }
                 }
               }
             }
@@ -1725,7 +1767,7 @@ export function renderVisualPptx(zip, filePath, stat, { snippetOnly = false, med
         ? `<details class="aw-slide-notes"><summary>演讲者备注</summary><div class="aw-slide-notes-body">${escapeHtml(notesText).replace(/\n/g, '<br/>')}</div></details>`
         : '';
 
-      const bgStyle = `aspect-ratio:${slideCx} / ${slideCy};background:${slideBg.css}`;
+      const bgStyle = escapeHtml(`aspect-ratio:${slideCx} / ${slideCy};background:${slideBg.css}`);
       slideCardsHtml.push(`
         <section class="aw-slide-frame-wrap" id="${anchorId}" data-slide-no="${i + 1}">
           <div class="aw-slide-meta-line">

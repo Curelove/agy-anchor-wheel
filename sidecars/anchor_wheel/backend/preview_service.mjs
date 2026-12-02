@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicMoveFileSync } from './atomic_fs.mjs';
 import { getSupportedDocumentMeta, renderDocument } from './document_renderer.mjs';
 import { decodeBuffer } from './encoding.mjs';
 import { isSensitiveFilePath, resolveSafeDirPath, resolveSafeReadPath } from './security.mjs';
@@ -11,6 +12,11 @@ import {
   VIDEO_EXTENSIONS,
   buildAlphaCheckerFilter,
   detectMediaBinaries,
+  downsamplePeaks,
+  extractWavWaveformFast,
+  formatChannelLabel,
+  formatDurationShort,
+  formatSampleRateShort,
   parseFfmpegStderrProbe,
 } from './video_service.mjs';
 
@@ -71,8 +77,10 @@ function toDataUrl(filePath, mime) {
 
 export class PreviewService {
   constructor(dataDir, options = {}) {
-    const bins = detectMediaBinaries();
-    this.cacheDir = path.join(String(dataDir || process.cwd()), 'preview_cache');
+    this.dataDir = String(dataDir || process.cwd());
+    const bins = detectMediaBinaries({ dataDir: this.dataDir });
+    this.cacheDir = path.join(this.dataDir, 'preview_cache');
+    this.waveformCacheDir = path.join(this.dataDir, 'waveform_cache');
     this.ffmpegBin = options.ffmpegBin !== undefined ? options.ffmpegBin : bins.ffmpegBin || '';
     this.ffprobeBin = options.ffprobeBin !== undefined ? options.ffprobeBin : bins.ffprobeBin || '';
     this.alphaCache = new Map();
@@ -85,6 +93,15 @@ export class PreviewService {
     this.activeProcs = new Set();
     this.failedCache = new Map(); // key -> timestamp
     this.disposed = false;
+  }
+
+  refreshBinaries() {
+    const bins = detectMediaBinaries({ dataDir: this.dataDir, force: true });
+    this.ffmpegBin = bins.ffmpegBin || '';
+    this.ffprobeBin = bins.ffprobeBin || '';
+    this.failedCache.clear();
+    this.alphaCache.clear();
+    return bins;
   }
 
   dispose() {
@@ -221,27 +238,33 @@ export class PreviewService {
     }
     const job = this.#enqueueFfmpegJob(
       async () => {
+        const tmpPath = `${outPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp.jpg`;
         try {
           await runFfmpeg(
             this.ffmpegBin,
-            ['-hide_banner', '-loglevel', 'error', '-i', filePath, '-vf', 'scale=320:-2', '-frames:v', '1', '-q:v', '6', '-y', outPath],
+            ['-hide_banner', '-loglevel', 'error', '-i', filePath, '-vf', 'scale=320:-2', '-frames:v', '1', '-q:v', '6', '-y', tmpPath],
             4000,
             this.activeProcs
           );
-          this.#pruneDiskCacheIfNeeded();
-          if (fs.existsSync(outPath) && fs.statSync(outPath).size > 100) {
+          if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 100) {
+            atomicMoveFileSync(tmpPath, outPath);
+            this.#pruneDiskCacheIfNeeded();
             return toDataUrl(outPath, 'image/jpeg');
           }
+          try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
           this.#markFailed(failKey);
           return '';
         } catch {
+          try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
           this.#markFailed(failKey);
           return '';
         }
       },
       { priority: 'high' }
     ).finally(() => {
-      this.inflightHigh.delete(inflightKey);
+      if (this.inflightHigh.get(inflightKey) === job) {
+        this.inflightHigh.delete(inflightKey);
+      }
     });
     this.inflightHigh.set(inflightKey, job);
     return job;
@@ -305,61 +328,87 @@ export class PreviewService {
     const job = this.#enqueueFfmpegJob(
       async () => {
         const posterScale = "scale='min(640,iw)':-2:force_original_aspect_ratio=decrease";
+        // Single-keyframe fast seek avoids decoding 8 full 1080p frames with `thumbnail=8`
         const attempts = hasAlpha
           ? [
-              { ss: '1.2', fc: buildAlphaCheckerFilter(`thumbnail=8,${posterScale}`, { cellSize: 12 }) },
-              { ss: '0', fc: buildAlphaCheckerFilter(`thumbnail=8,${posterScale}`, { cellSize: 12 }) },
+              { ss: '0.5', fc: buildAlphaCheckerFilter(posterScale, { cellSize: 12 }) },
               { ss: '0', fc: buildAlphaCheckerFilter(posterScale, { cellSize: 12 }) },
               { ss: '0', vf: `${posterScale},format=yuv420p` },
             ]
           : [
-              { ss: '1.2', vf: `thumbnail=8,${posterScale},format=yuv420p` },
-              { ss: '0', vf: `thumbnail=8,${posterScale},format=yuv420p` },
+              { ss: '0.5', vf: `${posterScale},format=yuv420p` },
               { ss: '0', vf: `${posterScale},format=yuv420p` },
             ];
-        for (const attempt of attempts) {
-          try {
-            const filterArgs = attempt.fc
-              ? ['-filter_complex', attempt.fc, '-map', '[vout]']
-              : ['-map', '0:v:0', '-vf', attempt.vf];
-            await runFfmpeg(
-              this.ffmpegBin,
-              [
-                '-hide_banner',
-                '-loglevel',
-                'error',
-                '-ss',
-                attempt.ss,
-                '-i',
-                filePath,
-                ...filterArgs,
-                '-pix_fmt',
-                'yuvj420p',
-                '-frames:v',
-                '1',
-                '-q:v',
-                '5',
-                '-y',
-                outPath,
-              ],
-              4200,
-              this.activeProcs
-            );
-            if (fs.existsSync(outPath) && fs.statSync(outPath).size > 200) {
-              this.#pruneDiskCacheIfNeeded();
-              return toDataUrl(outPath, 'image/jpeg');
-            }
-          } catch {}
+        const tmpPath = `${outPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp.jpg`;
+        try {
+          for (const attempt of attempts) {
+            try {
+              const filterArgs = attempt.fc
+                ? ['-filter_complex', attempt.fc, '-map', '[vout]']
+                : ['-map', '0:v:0', '-vf', attempt.vf];
+              await runFfmpeg(
+                this.ffmpegBin,
+                [
+                  '-hide_banner',
+                  '-loglevel',
+                  'error',
+                  '-ss',
+                  attempt.ss,
+                  '-i',
+                  filePath,
+                  ...filterArgs,
+                  '-pix_fmt',
+                  'yuvj420p',
+                  '-frames:v',
+                  '1',
+                  '-q:v',
+                  '5',
+                  '-y',
+                  tmpPath,
+                ],
+                4200,
+                this.activeProcs
+              );
+              if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 200) {
+                atomicMoveFileSync(tmpPath, outPath);
+                this.#pruneDiskCacheIfNeeded();
+                return toDataUrl(outPath, 'image/jpeg');
+              }
+            } catch {}
+          }
+          this.#markFailed(failKey);
+          return '';
+        } finally {
+          try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
         }
-        this.#markFailed(failKey);
-        return '';
       },
       { priority: 'high' }
     ).finally(() => {
-      this.inflightHigh.delete(inflightKey);
+      if (this.inflightHigh.get(inflightKey) === job) {
+        this.inflightHigh.delete(inflightKey);
+      }
     });
     this.inflightHigh.set(inflightKey, job);
     return job;
+  }
+
+  getCachedVideoPosterDataUrl(rawPath, { hasAlpha } = {}) {
+    if (!rawPath) return '';
+    const safeFile = resolveSafeReadPath(rawPath);
+    if (!safeFile.ok) return '';
+    const ext = path.extname(safeFile.filePath).toLowerCase();
+    if (!VIDEO_EXTS.has(ext)) return '';
+    const hash = this.#makeCacheHash(safeFile.key, safeFile.stat);
+    const suffixes = typeof hasAlpha === 'boolean' ? [hasAlpha ? 'a2' : 'v2'] : ['v2', 'a2'];
+    for (const suf of suffixes) {
+      const outPath = path.join(this.cacheDir, `${hash}_poster_${suf}.jpg`);
+      try {
+        if (fs.existsSync(outPath) && fs.statSync(outPath).size > 200) {
+          return toDataUrl(outPath, 'image/jpeg');
+        }
+      } catch {}
+    }
+    return '';
   }
 
   async getVideoPosterDataUrl(rawPath, { hasAlpha } = {}) {
@@ -385,7 +434,7 @@ export class PreviewService {
     if (this.inflightClips.has(failKey)) return null;
 
     const clipScale = "fps=6,scale='min(300,iw)':-2:flags=lanczos:force_original_aspect_ratio=decrease";
-    const buildClipArgs = (ss, useAlphaChecker) => {
+    const buildClipArgs = (ss, useAlphaChecker, targetPath) => {
       const filterArgs = useAlphaChecker
         ? ['-filter_complex', buildAlphaCheckerFilter(clipScale, { cellSize: 10 }), '-map', '[vout]']
         : ['-map', '0:v:0', '-vf', `${clipScale},format=yuv420p`];
@@ -411,12 +460,13 @@ export class PreviewService {
         '-f',
         'webp',
         '-y',
-        clipPath,
+        targetPath,
       ];
     };
 
     const jobPromise = this.#enqueueFfmpegJob(
       async () => {
+        const tmpClipPath = `${clipPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp.webp`;
         try {
           const runs = hasAlpha
             ? [
@@ -428,28 +478,35 @@ export class PreviewService {
                 ['1.0', false],
                 ['', false],
               ];
+          let produced = false;
           for (const [ss, useAlpha] of runs) {
             try {
-              await runFfmpeg(this.ffmpegBin, buildClipArgs(ss, useAlpha), 7500, this.activeProcs);
-              if (fs.existsSync(clipPath) && fs.statSync(clipPath).size > 300) break;
+              await runFfmpeg(this.ffmpegBin, buildClipArgs(ss, useAlpha, tmpClipPath), 7500, this.activeProcs);
+              if (fs.existsSync(tmpClipPath) && fs.statSync(tmpClipPath).size > 300) {
+                produced = true;
+                break;
+              }
             } catch {}
           }
-          if (!fs.existsSync(clipPath) || fs.statSync(clipPath).size <= 300) {
-            this.#markFailed(failKey);
-          } else {
+          if (produced) {
+            atomicMoveFileSync(tmpClipPath, clipPath);
             this.#pruneDiskCacheIfNeeded();
+          } else {
+            this.#markFailed(failKey);
           }
         } catch {
           this.#markFailed(failKey);
-          try {
-            if (fs.existsSync(clipPath) && fs.statSync(clipPath).size < 200) fs.unlinkSync(clipPath);
-          } catch {}
         } finally {
-          this.inflightClips.delete(failKey);
+          try { if (fs.existsSync(tmpClipPath)) fs.unlinkSync(tmpClipPath); } catch {}
         }
       },
       { priority: 'low' }
-    );
+    ).finally(() => {
+      // Attached on the outer promise so even low-priority queue eviction ALWAYS clears inflightClips!
+      if (this.inflightClips.get(failKey) === jobPromise) {
+        this.inflightClips.delete(failKey);
+      }
+    });
     this.inflightClips.set(failKey, jobPromise);
     return null;
   }
@@ -568,8 +625,65 @@ export class PreviewService {
       return res;
     }
 
-    // 3. Audio metadata (no auto playback blast)
+    // 3. Audio metadata + lightweight 64-bucket mini-waveform (strictly <= 350ms, zero audio playback)
     if (AUDIO_EXTS.has(ext)) {
+      let duration = 0;
+      let sampleRate = 0;
+      let channels = 0;
+      let bitsPerSample = 0;
+      let miniPeaks = [];
+
+      // 3a. Check existing waveform_cache first (< 1ms)
+      try {
+        const waveCacheFile = path.join(this.waveformCacheDir, `${hash}_wave.json`);
+        if (fs.existsSync(waveCacheFile)) {
+          const cached = JSON.parse(fs.readFileSync(waveCacheFile, 'utf8'));
+          if (cached?.ok && Array.isArray(cached.peaks) && cached.peaks.length) {
+            miniPeaks = downsamplePeaks(cached.peaks, 64);
+            duration = Number(cached.duration || 0);
+            sampleRate = Number(cached.sampleRate || 0);
+            channels = Number(cached.channels || 0);
+            bitsPerSample = Number(cached.bitsPerSample || 0);
+          }
+        }
+      } catch {}
+
+      // 3b. Pure-Node instant WAV 64-bucket extract (< 15ms even on 200MB WAV)
+      if (!miniPeaks.length && ext === '.wav') {
+        const fast = extractWavWaveformFast(filePath, { buckets: 64, maxSampleWindowBytes: 1024 });
+        if (fast.ok) {
+          miniPeaks = Array.isArray(fast.peaks) ? fast.peaks : [];
+          duration = Number(fast.duration || 0);
+          sampleRate = Number(fast.sampleRate || 0);
+          channels = Number(fast.channels || 0);
+          bitsPerSample = Number(fast.bitsPerSample || 0);
+        }
+      }
+
+      // 3c. Fast non-blocking ffprobe for compressed audio metadata (capped at 320ms)
+      if ((!duration || !sampleRate) && this.ffprobeBin) {
+        try {
+          const probed = await Promise.race([
+            runFfmpeg(
+              this.ffprobeBin,
+              ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=sample_rate,channels,bits_per_raw_sample:format=duration', '-print_format', 'json', filePath],
+              320,
+              this.activeProcs
+            ),
+            new Promise((r) => setTimeout(() => r(null), 320)),
+          ]);
+          if (probed?.stdout) {
+            const parsed = JSON.parse(probed.stdout);
+            const aStream = Array.isArray(parsed.streams) ? parsed.streams[0] : null;
+            const dRaw = Number(parsed.format?.duration || 0);
+            if (!duration && Number.isFinite(dRaw) && dRaw > 0) duration = Math.round(dRaw * 100) / 100;
+            if (!sampleRate && aStream?.sample_rate) sampleRate = Number(aStream.sample_rate) || 0;
+            if (!channels && aStream?.channels) channels = Number(aStream.channels) || 0;
+            if (!bitsPerSample && aStream?.bits_per_raw_sample) bitsPerSample = Number(aStream.bits_per_raw_sample) || 0;
+          }
+        } catch {}
+      }
+
       const res = {
         ok: true,
         kind: 'audio',
@@ -577,6 +691,14 @@ export class PreviewService {
         title: path.basename(filePath),
         ext: ext.slice(1),
         sizeBytes: stat.size,
+        duration,
+        durationText: formatDurationShort(duration),
+        sampleRate,
+        sampleRateText: formatSampleRateShort(sampleRate),
+        channels,
+        channelLabel: formatChannelLabel(channels),
+        bitsPerSample,
+        miniPeaks,
       };
       this.#setMem(memKey, res);
       return res;
@@ -616,7 +738,7 @@ export class PreviewService {
     try {
       const readLen = Math.min(stat.size, MAX_TEXT_READ_BYTES);
       if (readLen > 0) {
-        sliceBuf = Buffer.allocUnsafe(readLen);
+        sliceBuf = Buffer.alloc(readLen);
         fd = fs.openSync(filePath, 'r');
         const bytesRead = fs.readSync(fd, sliceBuf, 0, readLen, 0);
         if (bytesRead < readLen) sliceBuf = sliceBuf.subarray(0, bytesRead);

@@ -1,22 +1,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AnnotationStore } from './annotation_store.mjs';
+import { ConversationFileSearchService } from './conversation_file_search.mjs';
 import { openExternalDocument, renderDocument } from './document_renderer.mjs';
 import { EditService } from './edit_service.mjs';
 import { convertFileToUtf8, inspectFileEncoding } from './encoding.mjs';
+import { FfmpegManager } from './ffmpeg_manager.mjs';
 import { renderSlidesWithLocalEngine } from './local_office_exporter.mjs';
 import { buildNavContext, classifyFile, listDirectoryDirectFiles } from './nav_context.mjs';
 import { PreviewService } from './preview_service.mjs';
 import { resolveSafeReadPath } from './security.mjs';
 import { revealInSystemExplorer } from './system_explorer.mjs';
 import { UpdateService } from './update_service.mjs';
-import { VideoService, getMediaMimeForExt } from './video_service.mjs';
+import { VideoService, getMediaMimeForExt, isAudioFilePath } from './video_service.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SIDECAR_ROOT = path.resolve(__dirname, '..');
 const PLUGIN_ROOT = path.resolve(SIDECAR_ROOT, '..', '..');
 
 const MAX_RAW_SERVE_BYTES = 64 * 1024 * 1024;
+
+export function parseBoolFlag(value, defaultValue = false) {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  const s = String(value).trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'yes' || s === 'on') return true;
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return false;
+  return defaultValue;
+}
 
 function readAsset(relPath) {
   return fs.readFileSync(path.join(SIDECAR_ROOT, relPath));
@@ -26,15 +39,22 @@ function readPluginAsset(relPath) {
   return fs.readFileSync(path.join(PLUGIN_ROOT, relPath));
 }
 
-const STANDALONE_PRELOAD_STUB = `
+function buildStandalonePreloadStub(standaloneToken = '') {
+  const tokJson = JSON.stringify(String(standaloneToken || ''));
+  return `
 (function(){
   if (window.sidecar) return;
   const qs = new URLSearchParams(window.location.search);
+  const token = ${tokJson};
   window.sidecar = {
     conversationId: qs.get('conversationId') || 'standalone',
     fetch: (url, opts = {}) => fetch(url, {
       ...opts,
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'X-Sidecar-Token': token } : {}),
+        ...(opts.headers || {})
+      }
     }),
     getWorkspaceUris: async () => [],
     onWorkspaceChange: () => () => {},
@@ -46,21 +66,40 @@ const STANDALONE_PRELOAD_STUB = `
   };
 })();
 `;
+}
 
 export function createRouterHandlers({
   stateStore,
+  annotationStore,
   backlinkIndex,
+  conversationFileSearch,
   previewService,
   videoService,
+  ffmpegManager,
   editService,
   updateService,
   getCdpStatus,
   pushNativeSync,
   ResponseCtor,
   isStandalone = false,
+  standaloneToken = '',
 }) {
+  const effectiveAnnotationStore = annotationStore || new AnnotationStore(stateStore.dataDir);
+  const effectiveFileSearch = conversationFileSearch || new ConversationFileSearchService();
   const effectivePreviewService = previewService || new PreviewService(stateStore.dataDir);
   const effectiveVideoService = videoService || new VideoService(stateStore.dataDir);
+  const effectiveFfmpegManager =
+    ffmpegManager ||
+    new FfmpegManager({
+      dataDir: stateStore.dataDir,
+      onChanged: (status) => {
+        effectiveVideoService.refreshBinaries();
+        effectivePreviewService.refreshBinaries();
+        if (typeof pushNativeSync === 'function') {
+          try { pushNativeSync({ ffmpegStatus: status }); } catch {}
+        }
+      },
+    });
   const effectiveEditService = editService || new EditService(stateStore.dataDir);
   const effectiveUpdateService =
     updateService ||
@@ -88,7 +127,9 @@ export function createRouterHandlers({
     ['/layout_wheel.js', 'shared/layout_wheel.js', 'application/javascript; charset=utf-8'],
     ['/ae_tree.js', 'shared/ae_tree.js', 'application/javascript; charset=utf-8'],
     ['/settings_modal.js', 'shared/settings_modal.js', 'application/javascript; charset=utf-8'],
+    ['/file_finder_modal.js', 'shared/file_finder_modal.js', 'application/javascript; charset=utf-8'],
     ['/markdown.js', 'shared/markdown_render.js', 'application/javascript; charset=utf-8'],
+    ['/media_studio.js', 'shared/media_studio.js', 'application/javascript; charset=utf-8'],
     ['/doc_viewer.js', 'shared/doc_viewer.js', 'application/javascript; charset=utf-8'],
     ['/text_editor.js', 'shared/text_editor.js', 'application/javascript; charset=utf-8'],
   ];
@@ -115,10 +156,17 @@ export function createRouterHandlers({
   });
 
   if (isStandalone) {
-    routes.set('GET /preload.js', () => makeResp(STANDALONE_PRELOAD_STUB, 'application/javascript; charset=utf-8', 200));
+    const preloadBody = buildStandalonePreloadStub(standaloneToken);
+    routes.set('GET /preload.js', () =>
+      makeResp(preloadBody, 'application/javascript; charset=utf-8', 200, {
+        'Cache-Control': 'no-store',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'X-Content-Type-Options': 'nosniff',
+      })
+    );
   }
 
-  routes.set('GET /api/status', () => {
+  const buildStatusPayload = () => {
     const meta = effectiveUpdateService.getPluginMeta();
     return {
       ok: true,
@@ -131,18 +179,31 @@ export function createRouterHandlers({
       repoUrl: meta.repoUrl,
       releasesUrl: meta.releasesUrl,
       update: effectiveUpdateService.getCachedResult(),
-      mediaToken: videoService?.mediaToken || '',
+      ffmpegStatus: effectiveFfmpegManager.getStatus(),
+      mediaToken: effectiveVideoService?.mediaToken || '',
     };
-  });
+  };
+
+  routes.set('GET /api/status', buildStatusPayload);
+  routes.set('GET /api/boot', buildStatusPayload);
+
+  routes.set('GET /api/ffmpeg/status', (data) =>
+    effectiveFfmpegManager.getStatus({
+      force: parseBoolFlag(data?.force, false),
+    })
+  );
+  routes.set('POST /api/ffmpeg/download', () => effectiveFfmpegManager.startDownload());
+  routes.set('POST /api/ffmpeg/cancel', () => effectiveFfmpegManager.cancelDownload());
+  routes.set('POST /api/ffmpeg/remove', () => effectiveFfmpegManager.removeManaged());
 
   routes.set('GET /api/update/check', (data) =>
     effectiveUpdateService.checkForUpdates({
-      force: data?.force === '1' || data?.force === 'true' || Boolean(data?.force),
+      force: parseBoolFlag(data?.force, false),
     })
   );
 
   routes.set('POST /api/update/check', (data) =>
-    effectiveUpdateService.checkForUpdates({ force: Boolean(data?.force) })
+    effectiveUpdateService.checkForUpdates({ force: parseBoolFlag(data?.force, false) })
   );
 
   routes.set('POST /api/update/ignore', (data) => {
@@ -325,6 +386,27 @@ export function createRouterHandlers({
     return { ok: true, files, stats: backlinkIndex.getStats() };
   });
 
+  routes.set('GET /api/search-conversation-files', async (data) => {
+    try {
+      return await effectiveFileSearch.search({
+        category: data?.category || 'all',
+        extensions: data?.extensions || data?.ext || '',
+        onlyExisting:
+          data?.onlyExisting !== undefined && data?.onlyExisting !== ''
+            ? parseBoolFlag(data.onlyExisting, true)
+            : undefined,
+        workspace: data?.workspace || '',
+        timeRange: data?.timeRange || 'all',
+        query: data?.query || data?.q || '',
+        sortBy: data?.sortBy || 'recent',
+        limit: data?.limit || 120,
+        refresh: parseBoolFlag(data?.refresh, false),
+      });
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err) };
+    }
+  });
+
   routes.set('POST /api/file/inspect', (data) => {
     return inspectFileEncoding(data?.path, {
       overrideEncoding: data?.encoding || '',
@@ -340,7 +422,7 @@ export function createRouterHandlers({
   });
 
   routes.set('POST /api/file/convert-utf8', (data) => {
-    if (!data?.confirm) {
+    if (data?.confirm !== true) {
       return { ok: false, error: 'Explicit user confirmation required' };
     }
     return convertFileToUtf8(data?.path, data?.encoding || '');
@@ -384,23 +466,65 @@ export function createRouterHandlers({
   });
 
   routes.set('POST /api/media/probe', async (data) => {
-    return effectiveVideoService.inspectVideoCompatibility(data?.path || '');
+    return effectiveVideoService.inspectMediaCompatibility(data?.path || '');
   });
 
   routes.set('POST /api/media/prepare', async (data) => {
     const targetPath = data?.path || '';
-    const probed = await effectiveVideoService.probeMedia(targetPath).catch(() => null);
-    const hasAlpha = Boolean(probed?.probe?.hasAlpha);
-    let posterDataUrl = '';
-    try {
-      posterDataUrl = await Promise.race([
-        effectivePreviewService.getVideoPosterDataUrl(targetPath, { hasAlpha }),
-        new Promise((r) => setTimeout(() => r(''), 2200)),
-      ]);
-    } catch {}
-    return effectiveVideoService.prepareVideo(targetPath, {
+    const isAud = isAudioFilePath(targetPath);
+    const cachedPoster =
+      !isAud && effectivePreviewService?.getCachedVideoPosterDataUrl
+        ? effectivePreviewService.getCachedVideoPosterDataUrl(targetPath)
+        : '';
+    const res = await effectiveVideoService.prepareMedia(targetPath, {
       mediaBaseUrl: '',
-      posterDataUrl: String(posterDataUrl || ''),
+      posterDataUrl: String(cachedPoster || ''),
+    });
+    if (!isAud && res?.ok && !res.posterDataUrl && effectivePreviewService) {
+      const hasAlpha = Boolean(res.hasAlpha || res.videoMeta?.hasAlpha);
+      if (!res.ready) {
+        let posterTimer = null;
+        try {
+          const posterDataUrl = await Promise.race([
+            effectivePreviewService.getVideoPosterDataUrl(targetPath, { hasAlpha }),
+            new Promise((r) => {
+              posterTimer = setTimeout(() => r(''), 1200);
+              posterTimer.unref?.();
+            }),
+          ]);
+          if (posterDataUrl) res.posterDataUrl = String(posterDataUrl);
+        } catch {} finally {
+          if (posterTimer) clearTimeout(posterTimer);
+        }
+      } else {
+        const warmTimer = setTimeout(() => {
+          void effectivePreviewService?.getVideoPosterDataUrl?.(targetPath, { hasAlpha }).catch(() => {});
+        }, 600);
+        warmTimer.unref?.();
+      }
+    }
+    return res;
+  });
+
+  routes.set('POST /api/media/waveform', async (data) => {
+    return effectiveVideoService.getWaveform(data?.path || '', {
+      buckets: Number(data?.buckets) || 960,
+    });
+  });
+
+  routes.set('POST /api/media/sprite', async (data) => {
+    return effectiveVideoService.getVideoSprite(data?.path || '', {
+      mediaBaseUrl: '',
+    });
+  });
+
+  routes.set('POST /api/media/capture-frame', async (data) => {
+    return effectiveVideoService.captureVideoFrame(data?.path || '', {
+      timeSec: Number(data?.timeSec || 0),
+      saveToCache: data?.saveToCache !== false,
+      pngBase64: typeof data?.pngBase64 === 'string' ? data.pngBase64 : '',
+      imageBase64: typeof data?.imageBase64 === 'string' ? data.imageBase64 : '',
+      tag: typeof data?.tag === 'string' ? data.tag : '',
     });
   });
 
@@ -408,6 +532,48 @@ export function createRouterHandlers({
     return effectiveVideoService.readMediaBlob(data?.path || '', {
       mode: data?.mode || '',
     });
+  });
+
+  routes.set('POST /api/media/annotations/load', (data) => {
+    return effectiveAnnotationStore.loadForFile(data?.path || '', {
+      mediaKind: data?.mediaKind || '',
+    });
+  });
+
+  routes.set('POST /api/media/annotations/save', (data) => {
+    return effectiveAnnotationStore.saveForFile(data?.path || '', {
+      mediaKind: data?.mediaKind || 'video',
+      annotations: Array.isArray(data?.annotations) ? data.annotations : [],
+      nextSeq: Number(data?.nextSeq || 1),
+    });
+  });
+
+  routes.set('GET /api/media/annotations/list', (data) => {
+    return effectiveAnnotationStore.listRecords({
+      checkExists: parseBoolFlag(data?.checkExists, true),
+      mediaKind: data?.mediaKind || '',
+    });
+  });
+
+  routes.set('POST /api/media/annotations/list', (data) => {
+    return effectiveAnnotationStore.listRecords({
+      checkExists: parseBoolFlag(data?.checkExists, true),
+      mediaKind: data?.mediaKind || '',
+    });
+  });
+
+  routes.set('POST /api/media/annotations/relink', (data) => {
+    return effectiveAnnotationStore.relinkRecord(data?.recordId || '', data?.targetPath || '', {
+      mode: data?.mode === 'copy' ? 'copy' : 'move',
+    });
+  });
+
+  routes.set('POST /api/media/annotations/delete', (data) => {
+    return effectiveAnnotationStore.deleteRecord(data?.recordId || '');
+  });
+
+  routes.set('POST /api/media/annotations/prune-missing', () => {
+    return effectiveAnnotationStore.pruneMissingRecords();
   });
 
   routes.set('POST /api/file/open-external', (data) => {
@@ -464,7 +630,7 @@ export function createRouterHandlers({
   });
 
   routes.set('GET /api/file/raw', (data) => {
-    if (videoService && !videoService.verifyMediaToken(data?.token || '')) {
+    if (!effectiveVideoService || !effectiveVideoService.verifyMediaToken(data?.token || '')) {
       return makeResp('Invalid media token', 'text/plain; charset=utf-8', 403);
     }
     const safe = resolveSafeReadPath(data?.path);
@@ -476,11 +642,12 @@ export function createRouterHandlers({
     const contentType = getMediaMimeForExt(ext);
     try {
       const buf = fs.readFileSync(safe.filePath);
+      const isCrossOriginMedia = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|mp4|m4v|webm|mov|mkv|avi|mp3|wav|ogg|opus|flac|m4a|aac)$/i.test(ext);
       const secHeaders = {
         'Cache-Control': 'private, max-age=60',
         'Content-Security-Policy': "default-src 'none'; sandbox",
         'X-Content-Type-Options': 'nosniff',
-        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Cross-Origin-Resource-Policy': isCrossOriginMedia ? 'cross-origin' : 'same-origin',
       };
       if (ext === '.svg') {
         secHeaders['Content-Disposition'] = 'attachment';

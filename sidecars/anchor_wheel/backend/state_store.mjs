@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFileSync } from './atomic_fs.mjs';
 import { canonicalKey, normalizeFilePath } from './security.mjs';
 
 export const DOC_CODE_SEED_EXTS = Object.freeze([
@@ -13,7 +14,7 @@ export const DEFAULT_CATEGORY_RULES = Object.freeze([
   Object.freeze({
     id: 'image',
     label: '图片',
-    extensions: Object.freeze(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'avif', 'ico']),
+    extensions: Object.freeze(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'avif', 'ico', 'heic']),
   }),
   Object.freeze({
     id: 'video',
@@ -21,6 +22,13 @@ export const DEFAULT_CATEGORY_RULES = Object.freeze([
     extensions: Object.freeze([
       'mp4', 'm4v', 'mov', 'qt', 'mkv', 'webm', 'avi', 'flv', 'f4v', 'wmv', 'asf',
       'mts', 'm2ts', 'mpg', 'mpeg', 'ogv', '3gp', 'rmvb', 'vob', 'mxf',
+    ]),
+  }),
+  Object.freeze({
+    id: 'audio',
+    label: '音频',
+    extensions: Object.freeze([
+      'mp3', 'wav', 'flac', 'm4a', 'ogg', 'opus', 'aac', 'wma', 'aiff', 'aif',
     ]),
   }),
   Object.freeze({
@@ -114,9 +122,34 @@ export const DEFAULT_SETTINGS = Object.freeze({
   hoverPreviewEnabled: true,
   hoverPreviewDelayMs: 250,
   videoPreviewAnimated: true,
+  videoWheelZoomEnabled: true,
+  videoFullscreenControlMode: 'bottom_bar', // 'bottom_bar' | 'side_strip' (legacy compat)
+  videoFullscreenStripPinned: false,
+  videoFullscreenStripSide: 'bottom', // 'bottom' | 'top' | 'left' | 'right'
+  videoFullscreenStripOffset: 0.5, // 0.08..0.92 along docked edge
+  videoFullscreenToolbarCollapsed: false, // false = expanded compact bar on entry; true = collapsed edge handle
+  videoFullscreenStripOpacity: 0.92, // 0.35..1.0 (legacy 0..100 auto-migrated)
+  mediaShortcutsEnabled: true,
+  mediaPlayPauseHotkey: 'Space',
+  mediaAuxShortcutsEnabled: true,
+  mediaSeekBackHotkey: 'ArrowLeft',
+  mediaSeekFwdHotkey: 'ArrowRight',
+  mediaSeekUnit: 'frames', // 'frames' | 'seconds'
+  mediaSeekStepBase: 5,
+  mediaSeekStepShift: 1,
+  mediaSeekStepCtrl: 30,
+  mediaSeekStepAlt: 150,
+  mediaFrameBackHotkey: 'Comma',
+  mediaFrameFwdHotkey: 'Period',
+  mediaFullscreenHotkey: '',
+  mediaSpeedDownHotkey: '',
+  mediaSpeedUpHotkey: '',
+  mediaSpeedResetHotkey: '',
   richDocPreviewEnabled: true,
   richDocAutoStrategy: 'auto_yield', // 'auto_yield' | 'always_plugin' | 'manual_only'
   richDocPaperMode: false,
+  mediaPreviewEnabled: true,
+  mediaPreviewStrategy: 'auto_yield', // 'auto_yield' | 'always_plugin' | 'manual_only'
   categoryRules: DEFAULT_CATEGORY_RULES,
   scanWorkspace: true,
   scanArtifacts: true,
@@ -130,6 +163,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   wheelDynamicEffect: 'soundwave', // 'soundwave' | 'tide' | 'strings'
   wheelMotionLevel: 'off', // 'full' | 'lite' | 'off' (derived for current theme)
   wheelMotionLevelByTheme: DEFAULT_WHEEL_MOTION_LEVEL_BY_THEME,
+  explicitThemePanelScope: 'controls_only', // 'controls_only' | 'full_panel'
+  uiClickMotionEnabled: false,
   docCodeExtsSeeded: true,
   autoCheckUpdates: true,
   ignoredUpdateVersion: '',
@@ -146,8 +181,12 @@ const VALID_TAB_ACTIONS = new Set(['toggle', 'hold']);
 const VALID_CHILD_SCOPES = new Set(['opened_and_outlinks', 'opened_only']);
 const VALID_PARENT_DIRS = new Set(['left', 'top', 'right', 'bottom']);
 const VALID_THEMES = new Set(['auto', 'obsidian', 'warm', 'crystal', 'alabaster', 'soundwave']);
+const VALID_PANEL_SCOPES = new Set(['controls_only', 'full_panel']);
 const VALID_SECTORS = new Set([4, 6, 8]);
 const VALID_DOC_STRATEGIES = new Set(['auto_yield', 'always_plugin', 'manual_only']);
+const VALID_FS_CONTROL_MODES = new Set(['side_strip', 'bottom_bar']);
+const VALID_FS_STRIP_SIDES = new Set(['bottom', 'top', 'left', 'right']);
+const VALID_MEDIA_SEEK_UNITS = new Set(['frames', 'seconds']);
 const LAYOUT_SLOT_KEYS = Object.freeze(['top_left', 'mid_left', 'bottom_left', 'top_right', 'bottom_right']);
 const VALID_MAIN_CHAT_LAYOUT_ACTIONS = new Set([
   'collapse_left',
@@ -181,7 +220,7 @@ const BARE_HOTKEY_KEYS = new Set([
   'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
 ]);
 const EXTRA_COMBO_HOTKEY_KEYS = new Set([
-  'Space', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
+  'Space', 'Enter', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
   'Semicolon', 'Quote', 'Comma', 'Period', 'Slash',
   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
 ]);
@@ -194,6 +233,8 @@ const HOTKEY_KEY_ALIASES = Object.freeze({
   space: 'Space',
   spacebar: 'Space',
   ' ': 'Space',
+  enter: 'Enter',
+  return: 'Enter',
   minus: 'Minus',
   '-': 'Minus',
   equal: 'Equal',
@@ -263,6 +304,60 @@ export function normalizeHotkeySpec(raw) {
   if (!hasMod && !isBareAllowed) return '';
   const orderedMods = ['Ctrl', 'Alt', 'Shift', 'Meta'].filter((m) => mods[m]);
   return orderedMods.length ? `${orderedMods.join('+')}+${mainKey}` : mainKey;
+}
+
+export function normalizeMediaHotkeySpec(raw, { allowBareArrows = false } = {}) {
+  const text = String(raw ?? '').trim();
+  if (!text) return '';
+  if (text.length > 40) return '';
+  const parts = text.split('+').map((p) => p.trim()).filter(Boolean);
+  if (!parts.length || parts.length > 5) return '';
+  const mods = { Ctrl: false, Alt: false, Shift: false, Meta: false };
+  let mainKey = '';
+  for (const part of parts) {
+    const low = part.toLowerCase();
+    if (low === 'ctrl' || low === 'control') {
+      mods.Ctrl = true;
+    } else if (low === 'alt' || low === 'option') {
+      mods.Alt = true;
+    } else if (low === 'shift') {
+      mods.Shift = true;
+    } else if (low === 'meta' || low === 'cmd' || low === 'command' || low === 'win' || low === 'super') {
+      mods.Meta = true;
+    } else if (!mainKey) {
+      if (/^key([a-z])$/i.test(part)) mainKey = part.slice(3).toUpperCase();
+      else if (/^digit([0-9])$/i.test(part)) mainKey = part.slice(5);
+      else if (/^[a-z0-9]$/i.test(part)) mainKey = part.toUpperCase();
+      else if (/^f([1-9]|1[0-2])$/i.test(part)) mainKey = part.toUpperCase();
+      else if (HOTKEY_KEY_ALIASES[low]) mainKey = HOTKEY_KEY_ALIASES[low];
+      else return '';
+    } else {
+      return '';
+    }
+  }
+  if (!mainKey) return '';
+  const isAllowed = BARE_HOTKEY_KEYS.has(mainKey) || EXTRA_COMBO_HOTKEY_KEYS.has(mainKey) || /^[A-Z0-9]$/.test(mainKey);
+  if (!isAllowed) return '';
+  const hasMod = mods.Ctrl || mods.Alt || mods.Shift || mods.Meta;
+  if (!hasMod && mainKey === 'Tab') return '';
+  if (!allowBareArrows && !hasMod && (mainKey === 'ArrowLeft' || mainKey === 'ArrowRight')) return '';
+  const orderedMods = ['Ctrl', 'Alt', 'Shift', 'Meta'].filter((m) => mods[m]);
+  return orderedMods.length ? `${orderedMods.join('+')}+${mainKey}` : mainKey;
+}
+
+export function normalizeMediaSeekKey(raw) {
+  const norm = normalizeMediaHotkeySpec(raw, { allowBareArrows: true });
+  if (!norm || norm.includes('+')) return '';
+  if (norm === 'Tab' || norm === 'Space' || norm === 'Enter') return '';
+  return norm;
+}
+
+function sanitizeMediaStepValue(raw, fallback) {
+  if (raw === '' || raw === null) return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  if (n === 0) return 0;
+  return Math.min(3600, Math.round(n * 100) / 100);
 }
 
 export function sanitizeCategoryRules(rawRules, fallback = DEFAULT_CATEGORY_RULES) {
@@ -364,9 +459,92 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     if (Number.isFinite(ms) && ms >= 0 && ms <= 1500) next.hoverPreviewDelayMs = ms;
   }
   if (typeof src.videoPreviewAnimated === 'boolean') next.videoPreviewAnimated = src.videoPreviewAnimated;
+  if (typeof src.videoWheelZoomEnabled === 'boolean') next.videoWheelZoomEnabled = src.videoWheelZoomEnabled;
+  const hasExplicitFsSide = VALID_FS_STRIP_SIDES.has(src.videoFullscreenStripSide);
+  if (VALID_FS_CONTROL_MODES.has(src.videoFullscreenControlMode)) {
+    next.videoFullscreenControlMode = src.videoFullscreenControlMode;
+  }
+  if (typeof src.videoFullscreenStripPinned === 'boolean') {
+    next.videoFullscreenStripPinned = src.videoFullscreenStripPinned;
+  }
+  if (hasExplicitFsSide) {
+    next.videoFullscreenStripSide = src.videoFullscreenStripSide;
+    if (!VALID_FS_CONTROL_MODES.has(src.videoFullscreenControlMode)) {
+      next.videoFullscreenControlMode =
+        src.videoFullscreenStripSide === 'left' || src.videoFullscreenStripSide === 'right'
+          ? 'side_strip'
+          : 'bottom_bar';
+    }
+  } else if (src.videoFullscreenControlMode === 'bottom_bar') {
+    next.videoFullscreenStripSide = 'bottom';
+  } else if (
+    src.videoFullscreenControlMode === 'side_strip' &&
+    next.videoFullscreenStripSide !== 'left' &&
+    next.videoFullscreenStripSide !== 'right'
+  ) {
+    next.videoFullscreenStripSide = 'right';
+  }
+  if (src.videoFullscreenStripOffset !== undefined) {
+    const off = Number(src.videoFullscreenStripOffset);
+    if (Number.isFinite(off)) {
+      next.videoFullscreenStripOffset = Math.round(Math.max(0.08, Math.min(0.92, off)) * 1000) / 1000;
+    }
+  }
+  if (typeof src.videoFullscreenToolbarCollapsed === 'boolean') {
+    next.videoFullscreenToolbarCollapsed = src.videoFullscreenToolbarCollapsed;
+  }
+  if (src.videoFullscreenStripOpacity !== undefined) {
+    const rawOp = Number(src.videoFullscreenStripOpacity);
+    if (Number.isFinite(rawOp)) {
+      const normOp = rawOp > 1.5 ? rawOp / 100 : rawOp;
+      next.videoFullscreenStripOpacity = Math.round(Math.max(0.35, Math.min(1.0, normOp)) * 100) / 100;
+    }
+  }
+  if (typeof src.mediaShortcutsEnabled === 'boolean') next.mediaShortcutsEnabled = src.mediaShortcutsEnabled;
+  if (src.mediaPlayPauseHotkey !== undefined) {
+    if (String(src.mediaPlayPauseHotkey ?? '').trim() === '') {
+      next.mediaPlayPauseHotkey = '';
+    } else {
+      const cleanMediaHk = normalizeMediaHotkeySpec(src.mediaPlayPauseHotkey);
+      if (cleanMediaHk) next.mediaPlayPauseHotkey = cleanMediaHk;
+    }
+  }
+  if (typeof src.mediaAuxShortcutsEnabled === 'boolean') next.mediaAuxShortcutsEnabled = src.mediaAuxShortcutsEnabled;
+  for (const k of ['mediaSeekBackHotkey', 'mediaSeekFwdHotkey']) {
+    if (src[k] !== undefined) {
+      if (String(src[k] ?? '').trim() === '') next[k] = '';
+      else {
+        const cleanSeek = normalizeMediaSeekKey(src[k]);
+        if (cleanSeek) next[k] = cleanSeek;
+      }
+    }
+  }
+  if (VALID_MEDIA_SEEK_UNITS.has(src.mediaSeekUnit)) next.mediaSeekUnit = src.mediaSeekUnit;
+  if (src.mediaSeekStepBase !== undefined) next.mediaSeekStepBase = sanitizeMediaStepValue(src.mediaSeekStepBase, next.mediaSeekStepBase);
+  if (src.mediaSeekStepShift !== undefined) next.mediaSeekStepShift = sanitizeMediaStepValue(src.mediaSeekStepShift, next.mediaSeekStepShift);
+  if (src.mediaSeekStepCtrl !== undefined) next.mediaSeekStepCtrl = sanitizeMediaStepValue(src.mediaSeekStepCtrl, next.mediaSeekStepCtrl);
+  if (src.mediaSeekStepAlt !== undefined) next.mediaSeekStepAlt = sanitizeMediaStepValue(src.mediaSeekStepAlt, next.mediaSeekStepAlt);
+  for (const k of [
+    'mediaFrameBackHotkey',
+    'mediaFrameFwdHotkey',
+    'mediaFullscreenHotkey',
+    'mediaSpeedDownHotkey',
+    'mediaSpeedUpHotkey',
+    'mediaSpeedResetHotkey',
+  ]) {
+    if (src[k] !== undefined) {
+      if (String(src[k] ?? '').trim() === '') next[k] = '';
+      else {
+        const cleanAuxHk = normalizeMediaHotkeySpec(src[k], { allowBareArrows: true });
+        if (cleanAuxHk) next[k] = cleanAuxHk;
+      }
+    }
+  }
   if (typeof src.richDocPreviewEnabled === 'boolean') next.richDocPreviewEnabled = src.richDocPreviewEnabled;
   if (VALID_DOC_STRATEGIES.has(src.richDocAutoStrategy)) next.richDocAutoStrategy = src.richDocAutoStrategy;
   if (typeof src.richDocPaperMode === 'boolean') next.richDocPaperMode = src.richDocPaperMode;
+  if (typeof src.mediaPreviewEnabled === 'boolean') next.mediaPreviewEnabled = src.mediaPreviewEnabled;
+  if (VALID_DOC_STRATEGIES.has(src.mediaPreviewStrategy)) next.mediaPreviewStrategy = src.mediaPreviewStrategy;
   if (Array.isArray(src.categoryRules)) {
     next.categoryRules = sanitizeCategoryRules(src.categoryRules, next.categoryRules);
   }
@@ -392,6 +570,12 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
     next.ignoredUpdateVersion = /^[0-9A-Za-z._-]{1,32}$/.test(cleanVer) ? cleanVer : '';
   }
   if (VALID_THEMES.has(src.theme)) next.theme = src.theme;
+  if (VALID_PANEL_SCOPES.has(src.explicitThemePanelScope)) {
+    next.explicitThemePanelScope = src.explicitThemePanelScope;
+  } else if (!VALID_PANEL_SCOPES.has(next.explicitThemePanelScope)) {
+    next.explicitThemePanelScope = 'controls_only';
+  }
+  if (typeof src.uiClickMotionEnabled === 'boolean') next.uiClickMotionEnabled = src.uiClickMotionEnabled;
   if (VALID_DYNAMIC_EFFECTS.has(src.wheelDynamicEffect)) {
     next.wheelDynamicEffect = src.wheelDynamicEffect;
   } else if (!VALID_DYNAMIC_EFFECTS.has(next.wheelDynamicEffect)) {
@@ -637,21 +821,30 @@ export function stepHistory(historyState, delta) {
 }
 
 function atomicWriteJson(filePath, data) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
   const payload = JSON.stringify(data, null, 2) + '\n';
-  fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600 });
-  try {
-    fs.renameSync(tmp, filePath);
-  } catch {
-    try { fs.unlinkSync(tmp); } catch {}
-    fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
-  }
+  atomicWriteFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
 }
 
 const MAX_STORED_SESSIONS = 80;
 const SESSION_DEBOUNCE_MS = 250;
+const FORBIDDEN_DICT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function toSafeNullProtoDict(rawObj) {
+  const out = Object.create(null);
+  if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return out;
+  for (const k of Object.keys(rawObj)) {
+    if (!FORBIDDEN_DICT_KEYS.has(k)) {
+      out[k] = rawObj[k];
+    }
+  }
+  return out;
+}
+
+function normalizeSafeConversationId(conversationId) {
+  const cid = String(conversationId || 'default').trim() || 'default';
+  if (FORBIDDEN_DICT_KEYS.has(cid)) return 'default';
+  return cid.slice(0, 128);
+}
 
 export class StateStore {
   constructor(dataDir) {
@@ -659,7 +852,7 @@ export class StateStore {
     this.settingsFile = path.join(dataDir, 'settings.json');
     this.sessionsFile = path.join(dataDir, 'sessions.json');
     this.settings = { ...DEFAULT_SETTINGS };
-    this.sessions = {};
+    this.sessions = Object.create(null);
     this._sessionsDirty = false;
     this._saveTimer = null;
     this.#load();
@@ -705,7 +898,7 @@ export class StateStore {
       if (fs.existsSync(this.sessionsFile)) {
         const raw = JSON.parse(fs.readFileSync(this.sessionsFile, 'utf8'));
         if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-          this.sessions = raw;
+          this.sessions = toSafeNullProtoDict(raw);
         }
       }
     } catch {}
@@ -787,15 +980,15 @@ export class StateStore {
   }
 
   #ensureSession(conversationId) {
-    const cid = String(conversationId || 'default').trim() || 'default';
-    if (!this.sessions[cid] || typeof this.sessions[cid] !== 'object') {
+    const cid = normalizeSafeConversationId(conversationId);
+    if (!Object.prototype.hasOwnProperty.call(this.sessions, cid) || !this.sessions[cid] || typeof this.sessions[cid] !== 'object') {
       this.sessions[cid] = {
         conversationId: cid,
         groups: [],
         activeGroupId: null,
         history: { entries: [], index: -1 },
         recentlyEvicted: [],
-        lineage: { parentByKey: {} },
+        lineage: { parentByKey: Object.create(null) },
         updatedAt: Date.now(),
       };
     }
@@ -803,8 +996,13 @@ export class StateStore {
     if (!Array.isArray(sess.groups)) sess.groups = [];
     if (!sess.history || !Array.isArray(sess.history.entries)) sess.history = { entries: [], index: -1 };
     if (!Array.isArray(sess.recentlyEvicted)) sess.recentlyEvicted = [];
-    if (!sess.lineage || typeof sess.lineage !== 'object') sess.lineage = { parentByKey: {} };
-    if (!sess.lineage.parentByKey || typeof sess.lineage.parentByKey !== 'object') sess.lineage.parentByKey = {};
+    if (!sess.lineage || typeof sess.lineage !== 'object') {
+      sess.lineage = { parentByKey: Object.create(null) };
+    } else if (!sess.lineage.parentByKey || typeof sess.lineage.parentByKey !== 'object') {
+      sess.lineage.parentByKey = Object.create(null);
+    } else if (Object.getPrototypeOf(sess.lineage.parentByKey) !== null) {
+      sess.lineage.parentByKey = toSafeNullProtoDict(sess.lineage.parentByKey);
+    }
     return sess;
   }
 
@@ -852,16 +1050,19 @@ export class StateStore {
     return JSON.parse(JSON.stringify(sess));
   }
 
-  #findGroup(sess, { groupId, anchorPath }) {
+  #findGroup(sess, { groupId, anchorPath, strict = false }) {
     if (groupId) {
       const byId = sess.groups.find((g) => g.id === groupId);
       if (byId) return byId;
+      if (strict) return null;
     }
     if (anchorPath) {
       const ak = canonicalKey(anchorPath);
       const byAnchor = sess.groups.find((g) => canonicalKey(g.anchorPath) === ak);
       if (byAnchor) return byAnchor;
+      if (strict) return null;
     }
+    if (strict) return null;
     if (sess.activeGroupId) {
       const byActive = sess.groups.find((g) => g.id === sess.activeGroupId);
       if (byActive) return byActive;
@@ -923,7 +1124,8 @@ export class StateStore {
 
   unpinGroup(conversationId, groupId) {
     const sess = this.#ensureSession(conversationId);
-    const target = this.#findGroup(sess, { groupId });
+    const hasExplicitId = groupId !== undefined && groupId !== null && String(groupId).trim() !== '';
+    const target = this.#findGroup(sess, { groupId, strict: hasExplicitId });
     if (!target) return this.getSession(conversationId);
     sess.groups = sess.groups.filter((g) => g.id !== target.id);
     if (sess.activeGroupId === target.id) {

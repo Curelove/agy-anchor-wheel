@@ -29,7 +29,20 @@
   const FOOTER_HINTS = Object.freeze({
     modes: '仅当前查看通道所选的模式卡片全亮，悬停其余卡片可预览动态效果',
     categories: '按住分类左侧手柄上下拖动即可调整轮盘扇区顺序，上方图解实时同步',
-    storage: '切换主题配色、轮盘动态样式与强度，或调整标签收纳策略，保存后立即全局生效',
+    preview: '关闭任意预览总开关后，下属细项自动收起不占位；保存后立即全局生效',
+    storage: '切换主题配色、轮盘动态与点击动效，进阶诊断与扩展组件按需展开',
+  });
+
+  const MEDIA_HOTKEY_FIELDS = Object.freeze({
+    mediaPlayPauseHotkey: { label: '播放 / 暂停', def: 'Space', seekBaseOnly: false, allowBareArrows: false, btnId: '#aw-sm-media-play-rec', resetId: '#aw-sm-media-play-reset', clearId: '#aw-sm-media-play-clear' },
+    mediaSeekBackHotkey: { label: '快退', def: 'ArrowLeft', seekBaseOnly: true, allowBareArrows: true, btnId: '#aw-sm-media-seek-back-rec', resetId: '#aw-sm-media-seek-back-reset', clearId: '#aw-sm-media-seek-back-clear' },
+    mediaSeekFwdHotkey: { label: '快进', def: 'ArrowRight', seekBaseOnly: true, allowBareArrows: true, btnId: '#aw-sm-media-seek-fwd-rec', resetId: '#aw-sm-media-seek-fwd-reset', clearId: '#aw-sm-media-seek-fwd-clear' },
+    mediaFrameBackHotkey: { label: '上一帧', def: 'Comma', seekBaseOnly: false, allowBareArrows: true, btnId: '#aw-sm-media-frame-back-rec' },
+    mediaFrameFwdHotkey: { label: '下一帧', def: 'Period', seekBaseOnly: false, allowBareArrows: true, btnId: '#aw-sm-media-frame-fwd-rec' },
+    mediaFullscreenHotkey: { label: '全屏切换', def: '', seekBaseOnly: false, allowBareArrows: true, btnId: '#aw-sm-media-fs-key-rec' },
+    mediaSpeedDownHotkey: { label: '降低倍速', def: '', seekBaseOnly: false, allowBareArrows: true, btnId: '#aw-sm-media-spd-down-rec' },
+    mediaSpeedUpHotkey: { label: '提高倍速', def: '', seekBaseOnly: false, allowBareArrows: true, btnId: '#aw-sm-media-spd-up-rec' },
+    mediaSpeedResetHotkey: { label: '恢复 1.0×', def: '', seekBaseOnly: false, allowBareArrows: true, btnId: '#aw-sm-media-spd-reset-rec' },
   });
 
   const DEFAULT_MAIN_LAYOUT_SLOTS = Object.freeze({
@@ -55,7 +68,31 @@
 
   const VALID_MAIN_LAYOUT_ACTIONS = new Set(MAIN_LAYOUT_ACTION_OPTIONS.map((o) => o.id));
   const NON_SOUNDWAVE_THEMES = Object.freeze(['auto', 'obsidian', 'warm', 'crystal', 'alabaster']);
+  const VALID_FS_SIDES = new Set(['bottom', 'top', 'left', 'right']);
   const LS_SOUNDWAVE_MAP_KEY = 'aw_soundwave_by_theme_v1';
+
+  function normalizeFsSideValue(rawSide, rawMode) {
+    if (VALID_FS_SIDES.has(rawSide)) return rawSide;
+    if (rawMode === 'side_strip') return 'right';
+    return 'bottom';
+  }
+
+  function normalizeFsModeFromSide(side) {
+    return side === 'left' || side === 'right' ? 'side_strip' : 'bottom_bar';
+  }
+
+  function normalizeFsOffsetValue(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return 0.5;
+    return Math.round(Math.max(0.08, Math.min(0.92, n)) * 1000) / 1000;
+  }
+
+  function normalizeFsOpacityValue(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return 0.92;
+    const norm = n > 1.5 ? n / 100 : n;
+    return Math.round(Math.max(0.35, Math.min(1.0, norm)) * 100) / 100;
+  }
 
   function readLocalSoundwaveMap(win) {
     try {
@@ -685,6 +722,18 @@
     let listEl = null;
     let highlight = -1;
     let leavingTimer = 0;
+    let motionToken = 0;
+
+    function isSelectMotionActive() {
+      if (reduced) return false;
+      return Boolean(
+        selectEl.closest?.('[data-aw-click-motion="1"]') ||
+          trigger.closest?.('[data-aw-click-motion="1"]') ||
+          opts.themeHost?.getAttribute?.('data-aw-click-motion') === '1' ||
+          opts.themeHost?.closest?.('[data-aw-click-motion="1"]') ||
+          doc.documentElement?.getAttribute?.('data-aw-click-motion') === '1'
+      );
+    }
 
     function selectedOption() {
       return selectEl.options[selectEl.selectedIndex] || null;
@@ -909,6 +958,7 @@
     function open() {
       if (trigger.disabled || selectEl.disabled || pop) return;
       if (activeCselect && activeCselect !== ctrl) activeCselect.close({ restoreFocus: false });
+      motionToken += 1;
       if (leavingTimer) {
         win.clearTimeout(leavingTimer);
         leavingTimer = 0;
@@ -923,6 +973,10 @@
       const themeHost = selectEl.closest?.('[data-aw-theme]') || opts.themeHost || null;
       const themeVal = themeHost?.getAttribute?.('data-aw-theme') || doc.documentElement?.getAttribute?.('data-aw-theme') || '';
       if (themeVal) pop.setAttribute('data-aw-theme', themeVal);
+      if (isSelectMotionActive()) {
+        pop.setAttribute('data-aw-click-motion', '1');
+        pop.setAttribute('data-aw-pop-open', '1');
+      }
       pop.addEventListener('mousedown', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -934,7 +988,12 @@
       highlight = selectEl.selectedIndex;
       renderItems();
       try { trigger.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
-      (opts.portalRoot || doc.body || doc.documentElement).appendChild(pop);
+      const fsEl = doc.fullscreenElement;
+      const portalHost =
+        fsEl && (fsEl.contains(trigger) || fsEl.contains(selectEl))
+          ? fsEl
+          : opts.portalRoot || doc.body || doc.documentElement;
+      portalHost.appendChild(pop);
       trigger.setAttribute('aria-expanded', 'true');
       trigger.setAttribute('data-open', '1');
       activeCselect = ctrl;
@@ -953,6 +1012,7 @@
       win.removeEventListener('resize', onResize);
       doc.removeEventListener('scroll', onScroll, true);
       const p = pop;
+      const token = ++motionToken;
       pop = null;
       listEl = null;
       highlight = -1;
@@ -960,14 +1020,17 @@
       trigger.removeAttribute('data-open');
       trigger.removeAttribute('aria-activedescendant');
       if (activeCselect === ctrl) activeCselect = null;
-      if (reduced) {
-        p.remove();
+      const animateOut = !reduced && p.getAttribute('data-aw-click-motion') === '1';
+      if (!animateOut) {
+        try { p.remove(); } catch {}
       } else {
+        p.removeAttribute('data-aw-pop-open');
         p.setAttribute('data-leaving', '1');
         leavingTimer = win.setTimeout(() => {
           leavingTimer = 0;
+          if (motionToken !== token) return;
           try { p.remove(); } catch {}
-        }, 120);
+        }, 160);
       }
       if (restoreFocus) {
         try { trigger.focus({ preventScroll: true }); } catch {}
@@ -1042,9 +1105,25 @@
     let editingRules = [];
     let currentCallbacks = null;
     let isRecordingHotkey = false;
+    let isRecordingMediaHotkey = false;
     let hotkeyFeedback = '';
     let hotkeyFeedbackTimer = null;
+    let mediaHotkeyFeedback = '';
+    let mediaHotkeyFeedbackTimer = null;
+    let presetFeedback = '';
+    let presetFeedbackTone = '';
+    let presetFeedbackTimer = null;
+    let ffmpegPollTimer = null;
     let advTriggerExpanded = false;
+    let moreMediaKeysExpanded = false;
+    let mediaAdvExpanded = false;
+    let docAdvExpanded = false;
+    let storageAdvExpanded = false;
+    let ffmpegFoldExpanded = false;
+    let updateFoldExpanded = false;
+    let evictedFoldExpanded = false;
+    let recordingMediaKeyTarget = '';
+    let savedAnnotSummary = null; // { total, missing, pending }
     let previewCtrl = null;
     const lastOnLevelByTheme = {};
 
@@ -1131,15 +1210,62 @@
     }
 
     function stopHotkeyRecording(modalEl) {
-      if (!isRecordingHotkey) return;
-      isRecordingHotkey = false;
-      clearHotkeyFeedback();
-      if (modalEl) updateLiveGuides(modalEl);
+      let changed = false;
+      if (isRecordingHotkey) {
+        isRecordingHotkey = false;
+        clearHotkeyFeedback();
+        changed = true;
+      }
+      if (isRecordingMediaHotkey || recordingMediaKeyTarget) {
+        isRecordingMediaHotkey = false;
+        recordingMediaKeyTarget = '';
+        clearTimeout(mediaHotkeyFeedbackTimer);
+        mediaHotkeyFeedbackTimer = null;
+        mediaHotkeyFeedback = '';
+        changed = true;
+      }
+      if (changed && modalEl) updateLiveGuides(modalEl);
+    }
+
+    function setMediaHotkeyFeedback(msg, modalEl) {
+      clearTimeout(mediaHotkeyFeedbackTimer);
+      mediaHotkeyFeedback = msg;
+      updateLiveGuides(modalEl);
+      if (msg) {
+        mediaHotkeyFeedbackTimer = setTimeout(() => {
+          mediaHotkeyFeedback = '';
+          mediaHotkeyFeedbackTimer = null;
+          if (backdropEl) updateLiveGuides(backdropEl.querySelector('.aw-settings-modal'));
+        }, 2600);
+      }
+    }
+
+    function clearFfmpegPoll() {
+      if (ffmpegPollTimer) {
+        clearTimeout(ffmpegPollTimer);
+        ffmpegPollTimer = null;
+      }
+    }
+
+    function clearPresetFeedback() {
+      if (presetFeedbackTimer) {
+        clearTimeout(presetFeedbackTimer);
+        presetFeedbackTimer = null;
+      }
+      presetFeedback = '';
+      presetFeedbackTone = '';
     }
 
     function close() {
       clearHotkeyFeedback();
+      clearTimeout(mediaHotkeyFeedbackTimer);
+      mediaHotkeyFeedbackTimer = null;
+      mediaHotkeyFeedback = '';
+      clearPresetFeedback();
+      clearFfmpegPoll();
       isRecordingHotkey = false;
+      isRecordingMediaHotkey = false;
+      recordingMediaKeyTarget = '';
       closeAllCustomSelects();
       destroyPreview();
       if (!backdropEl) return;
@@ -1154,6 +1280,54 @@
     function onKeyDown(ev) {
       if (!backdropEl) return;
       const modalEl = backdropEl.querySelector('.aw-settings-modal');
+      if (isRecordingMediaHotkey || recordingMediaKeyTarget) {
+        const targetField = recordingMediaKeyTarget || 'mediaPlayPauseHotkey';
+        const fieldMeta = MEDIA_HOTKEY_FIELDS[targetField] || MEDIA_HOTKEY_FIELDS.mediaPlayPauseHotkey;
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        const res = S.eventToMediaHotkeyString
+          ? S.eventToMediaHotkeyString(ev, {
+              seekBaseOnly: Boolean(fieldMeta.seekBaseOnly),
+              allowBareArrows: Boolean(fieldMeta.allowBareArrows),
+            })
+          : { ok: false, reason: 'unsupported' };
+        if (res.ok && res.hotkey) {
+          const navHk = S.normalizeHotkeyString ? S.normalizeHotkeyString(draft?.tabCustomHotkey || 'Tab') : (draft?.tabCustomHotkey || 'Tab');
+          if (navHk && res.hotkey.toLowerCase() === navHk.toLowerCase()) {
+            setMediaHotkeyFeedback(`与导览快捷键（${navHk}）冲突，请换用其他按键`, modalEl);
+            return;
+          }
+          isRecordingMediaHotkey = false;
+          recordingMediaKeyTarget = '';
+          clearTimeout(mediaHotkeyFeedbackTimer);
+          mediaHotkeyFeedbackTimer = null;
+          mediaHotkeyFeedback = '';
+          if (draft) {
+            draft[targetField] = res.hotkey;
+            draft.mediaShortcutsEnabled = true;
+            if (targetField !== 'mediaPlayPauseHotkey') draft.mediaAuxShortcutsEnabled = true;
+          }
+          const scEn = modalEl?.querySelector('#aw-sm-media-shortcuts');
+          if (scEn) scEn.checked = true;
+          updateLiveGuides(modalEl);
+          return;
+        }
+        if (res.reason === 'cancel') {
+          stopHotkeyRecording(modalEl);
+          return;
+        }
+        if (res.reason === 'modifier_only') {
+          return;
+        }
+        setMediaHotkeyFeedback(
+          fieldMeta.seekBaseOnly
+            ? '快进退主键请按单个方向键、字母或标点键（不含修饰键，修饰键留作下方步进档位）'
+            : '该按键暂不支持绑定（支持空格键 Space、方向键、字母键、功能键或组合键）',
+          modalEl
+        );
+        return;
+      }
       if (isRecordingHotkey) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -1288,10 +1462,53 @@
       if (g('#aw-sm-scope')) draft.childSourceScope = g('#aw-sm-scope').value;
       if (g('#aw-sm-prev-en')) draft.hoverPreviewEnabled = Boolean(g('#aw-sm-prev-en').checked);
       if (g('#aw-sm-prev-delay')) draft.hoverPreviewDelayMs = Number(g('#aw-sm-prev-delay').value);
-      if (g('#aw-sm-prev-anim')) draft.videoPreviewAnimated = Boolean(g('#aw-sm-prev-anim').checked);
+      if (g('#aw-sm-prev-anim') && !g('#aw-sm-prev-anim').disabled) {
+        draft.videoPreviewAnimated = Boolean(g('#aw-sm-prev-anim').checked);
+      }
+      if (g('#aw-sm-video-wheel-zoom')) {
+        draft.videoWheelZoomEnabled = Boolean(g('#aw-sm-video-wheel-zoom').checked);
+      }
+      if (g('#aw-sm-fs-side')) {
+        const nextSide = normalizeFsSideValue(g('#aw-sm-fs-side').value);
+        draft.videoFullscreenStripSide = nextSide;
+        draft.videoFullscreenControlMode = normalizeFsModeFromSide(nextSide);
+      }
+      if (g('#aw-sm-fs-collapsed')) {
+        draft.videoFullscreenToolbarCollapsed = Boolean(g('#aw-sm-fs-collapsed').checked);
+      }
+      if (g('#aw-sm-fs-pin')) {
+        draft.videoFullscreenStripPinned = Boolean(g('#aw-sm-fs-pin').checked);
+      }
+      if (g('#aw-sm-fs-opacity')) {
+        draft.videoFullscreenStripOpacity = normalizeFsOpacityValue(g('#aw-sm-fs-opacity').value);
+      }
+      if (g('#aw-sm-media-shortcuts')) {
+        draft.mediaShortcutsEnabled = Boolean(g('#aw-sm-media-shortcuts').checked);
+      }
+      if (g('#aw-sm-media-aux-keys')) {
+        draft.mediaAuxShortcutsEnabled = Boolean(g('#aw-sm-media-aux-keys').checked);
+      }
+      for (const [sel, key] of [
+        ['#aw-sm-seek-base', 'mediaSeekStepBase'],
+        ['#aw-sm-seek-shift', 'mediaSeekStepShift'],
+        ['#aw-sm-seek-ctrl', 'mediaSeekStepCtrl'],
+        ['#aw-sm-seek-alt', 'mediaSeekStepAlt'],
+      ]) {
+        const inp = g(sel);
+        if (inp) {
+          const rawStr = String(inp.value ?? '').trim();
+          if (rawStr === '') draft[key] = 0;
+          else {
+            const n = Number(rawStr);
+            if (Number.isFinite(n) && n >= 0) draft[key] = Math.min(3600, Math.round(n * 100) / 100);
+          }
+        }
+      }
       if (g('#aw-sm-rich-doc')) draft.richDocPreviewEnabled = Boolean(g('#aw-sm-rich-doc').checked);
       if (g('#aw-sm-rich-strategy')) draft.richDocAutoStrategy = g('#aw-sm-rich-strategy').value;
       if (g('#aw-sm-rich-paper')) draft.richDocPaperMode = Boolean(g('#aw-sm-rich-paper').checked);
+      if (g('#aw-sm-media-en')) draft.mediaPreviewEnabled = Boolean(g('#aw-sm-media-en').checked);
+      if (g('#aw-sm-media-strategy')) draft.mediaPreviewStrategy = g('#aw-sm-media-strategy').value;
       if (g('#aw-sm-sel-menu')) draft.rightPaneSelectionMenuEnabled = Boolean(g('#aw-sm-sel-menu').checked);
 
       const ruleRows = modalEl.querySelectorAll('[data-aw-rule-idx]');
@@ -1480,26 +1697,126 @@
         draft.middleMode === 'classic_wheel' ||
         (draft.tabTriggerEnabled !== false && draft.tabMode === 'classic_wheel');
 
-      // Dim dependent form rows when their parent toggle/channel is disabled
+      // Conditional folding: truly collapse inactive sub-panels instead of leaving grayed walls!
+      const mouseOff = draft.middleMode === 'off' && !draft.mainChatLayoutWheelEnabled;
+      const subMouse = modalEl.querySelector('#aw-sm-sub-mouse');
+      if (subMouse) subMouse.hidden = mouseOff;
       const trigRow = modalEl.querySelector('#aw-sm-row-trigger-btn');
-      if (trigRow) {
-        trigRow.setAttribute('data-dim', draft.middleMode === 'off' && !draft.mainChatLayoutWheelEnabled ? '1' : '0');
-      }
-      modalEl.querySelector('#aw-sm-row-pdir')?.setAttribute('data-dim', bilateralUsed ? '0' : '1');
-      modalEl.querySelector('#aw-sm-row-sectors')?.setAttribute('data-dim', classicUsed ? '0' : '1');
+      if (trigRow) trigRow.setAttribute('data-dim', mouseOff ? '1' : '0');
+      const pdirRow = modalEl.querySelector('#aw-sm-row-pdir');
+      if (pdirRow) pdirRow.hidden = !bilateralUsed;
+      const secRow = modalEl.querySelector('#aw-sm-row-sectors');
+      if (secRow) secRow.hidden = !classicUsed;
 
       const tabOff = draft.tabTriggerEnabled === false;
-      for (const id of ['#aw-sm-row-tab-mode', '#aw-sm-row-tab-key']) {
-        modalEl.querySelector(id)?.setAttribute('data-dim', tabOff ? '1' : '0');
-      }
-      modalEl.querySelector('#aw-sm-row-tab-close')?.setAttribute('data-dim', tabOff || tabHold ? '1' : '0');
+      const subTab = modalEl.querySelector('#aw-sm-sub-tab');
+      if (subTab) subTab.hidden = tabOff;
+      const tabCloseRow = modalEl.querySelector('#aw-sm-row-tab-close');
+      if (tabCloseRow) tabCloseRow.hidden = tabOff || tabHold;
+
       const prevOff = draft.hoverPreviewEnabled === false;
-      for (const id of ['#aw-sm-row-prev-delay', '#aw-sm-row-prev-anim']) {
-        modalEl.querySelector(id)?.setAttribute('data-dim', prevOff ? '1' : '0');
+      const ffmpegMissing = Boolean(currentCallbacks?.ffmpegStatus && currentCallbacks.ffmpegStatus.available === false);
+      const subHover = modalEl.querySelector('#aw-sm-sub-hover');
+      if (subHover) subHover.hidden = prevOff;
+      modalEl.querySelector('#aw-sm-row-prev-delay')?.setAttribute('data-dim', prevOff ? '1' : '0');
+      const prevAnimRow = modalEl.querySelector('#aw-sm-row-prev-anim');
+      const prevAnimInput = modalEl.querySelector('#aw-sm-prev-anim');
+      const prevAnimSub = modalEl.querySelector('#aw-sm-prev-anim-sub');
+      if (prevAnimRow) prevAnimRow.setAttribute('data-dim', prevOff || ffmpegMissing ? '1' : '0');
+      if (prevAnimInput) prevAnimInput.disabled = ffmpegMissing;
+      if (prevAnimSub) {
+        if (ffmpegMissing) {
+          prevAnimSub.innerHTML =
+            '需安装 FFmpeg 扩展组件后可用 <button type="button" class="aw-hotkey-reset" data-aw-jump-ffmpeg="1" style="margin-left:4px;pointer-events:auto">去一键安装</button>';
+          prevAnimSub.querySelector('[data-aw-jump-ffmpeg="1"]')?.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            syncDraftFromDom(modalEl);
+            activeTab = 'storage';
+            ffmpegFoldExpanded = true;
+            render();
+            setTimeout(() => {
+              backdropEl?.querySelector('#aw-sm-ffmpeg-group')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }, 40);
+          });
+        } else {
+          prevAnimSub.textContent = '先秒出非黑帧截图，后台异步缓存压缩动态图';
+        }
       }
+
       const docOff = draft.richDocPreviewEnabled === false;
-      modalEl.querySelector('#aw-sm-row-rich-strategy')?.setAttribute('data-dim', docOff ? '1' : '0');
-      modalEl.querySelector('#aw-sm-row-rich-paper')?.setAttribute('data-dim', docOff ? '1' : '0');
+      const subDoc = modalEl.querySelector('#aw-sm-sub-doc');
+      if (subDoc) subDoc.hidden = docOff;
+
+      const mediaOff = draft.mediaPreviewEnabled === false;
+      const mediaScOff = mediaOff || draft.mediaShortcutsEnabled === false;
+      const mediaAuxOff = mediaScOff || draft.mediaAuxShortcutsEnabled === false;
+      const subMedia = modalEl.querySelector('#aw-sm-sub-media');
+      if (subMedia) subMedia.hidden = mediaOff;
+      const subMediaSc = modalEl.querySelector('#aw-sm-sub-media-shortcuts');
+      if (subMediaSc) subMediaSc.hidden = mediaScOff;
+      const subMediaAux = modalEl.querySelector('#aw-sm-sub-media-aux');
+      if (subMediaAux) subMediaAux.hidden = mediaAuxOff;
+
+      const fsOpVal = modalEl.querySelector('#aw-sm-fs-opacity-val');
+      if (fsOpVal) fsOpVal.textContent = `${Math.round(normalizeFsOpacityValue(draft.videoFullscreenStripOpacity) * 100)}%`;
+
+      // Sync all media hotkey buttons & seek unit badges
+      const seekUnit = draft.mediaSeekUnit === 'seconds' ? 'seconds' : 'frames';
+      const unitTxt = seekUnit === 'seconds' ? '秒' : '帧';
+      modalEl.querySelectorAll('[data-aw-seek-unit]').forEach((btn) => {
+        const active = btn.getAttribute('data-aw-seek-unit') === seekUnit;
+        btn.setAttribute('data-active', active ? '1' : '0');
+      });
+      modalEl.querySelectorAll('.aw-seek-unit-badge').forEach((el) => {
+        el.textContent = unitTxt;
+      });
+      modalEl.querySelectorAll('.aw-seek-step-input').forEach((inp) => {
+        inp.step = seekUnit === 'seconds' ? '0.5' : '1';
+      });
+
+      for (const [field, meta] of Object.entries(MEDIA_HOTKEY_FIELDS)) {
+        const rawVal = typeof draft[field] === 'string' ? draft[field] : meta.def;
+        const disp = S.formatMediaHotkeyLabel
+          ? S.formatMediaHotkeyLabel(rawVal, { allowBareArrows: true })
+          : rawVal || '已禁用';
+        const isRecThis = Boolean((isRecordingMediaHotkey || recordingMediaKeyTarget) && (recordingMediaKeyTarget || 'mediaPlayPauseHotkey') === field);
+        const recEl = modalEl.querySelector(meta.btnId);
+        if (recEl) {
+          recEl.setAttribute('data-recording', isRecThis ? '1' : '0');
+          recEl.textContent = isRecThis ? '请按下按键…' : disp;
+        }
+        if (meta.resetId) {
+          const rstEl = modalEl.querySelector(meta.resetId);
+          if (rstEl) rstEl.hidden = rawVal === meta.def || isRecThis;
+        }
+        if (meta.clearId) {
+          const clrEl = modalEl.querySelector(meta.clearId);
+          if (clrEl) clrEl.hidden = !rawVal || isRecThis;
+        }
+      }
+
+      const mSub = modalEl.querySelector('#aw-sm-media-play-sub');
+      const mediaHkRaw = typeof draft.mediaPlayPauseHotkey === 'string' ? draft.mediaPlayPauseHotkey : 'Space';
+      const activeRecField = isRecordingMediaHotkey || recordingMediaKeyTarget ? recordingMediaKeyTarget || 'mediaPlayPauseHotkey' : '';
+      if (mSub) {
+        if (mediaHotkeyFeedback) {
+          mSub.textContent = mediaHotkeyFeedback;
+          mSub.setAttribute('data-tone', 'warn');
+        } else if (activeRecField) {
+          const fm = MEDIA_HOTKEY_FIELDS[activeRecField];
+          mSub.textContent = fm?.seekBaseOnly
+            ? `正在录入「${fm.label}」主键：请按单个方向键或字母键，按 Esc 取消`
+            : `正在录入「${fm?.label || '快捷键'}」：直接按下按键或组合键，按 Esc 取消`;
+          mSub.setAttribute('data-tone', 'accent');
+        } else if (!mediaHkRaw) {
+          mSub.textContent = '当前已禁用播放/暂停快捷键；点击右侧键帽可重新录入或一键恢复空格';
+          mSub.removeAttribute('data-tone');
+        } else {
+          mSub.textContent = '点击任意键帽可直接按键录入（支持 Space、方向键与组合键），Esc 取消';
+          mSub.removeAttribute('data-tone');
+        }
+      }
 
       modalEl.querySelectorAll('[data-aw-guide-card]').forEach((card) => {
         const key = card.getAttribute('data-aw-guide-card');
@@ -1582,6 +1899,17 @@
                 }).join('')}
               </div>
 
+              <div class="aw-motion-tier-row" id="aw-sm-row-panel-scope" data-dim="${(s.theme || 'auto') === 'auto' ? '1' : '0'}">
+                <div class="aw-motion-tier-text">
+                  <strong>插件预览着色范围</strong>
+                  <span id="aw-sm-panel-scope-sub">手动指定深色或浅色主题时，控制插件预览界面的底色范围；跟随宿主时自动继承</span>
+                </div>
+                <div class="aw-tier-seg aw-tier-seg-2" role="radiogroup" aria-label="插件预览着色范围">
+                  <button type="button" class="aw-tier-btn" role="radio" aria-checked="${(s.explicitThemePanelScope || 'controls_only') === 'controls_only' ? 'true' : 'false'}" data-aw-panel-scope="controls_only" data-active="${(s.explicitThemePanelScope || 'controls_only') === 'controls_only' ? '1' : '0'}" ${(s.theme || 'auto') === 'auto' ? 'disabled' : ''}>仅控件与卡片（默认）</button>
+                  <button type="button" class="aw-tier-btn" role="radio" aria-checked="${s.explicitThemePanelScope === 'full_panel' ? 'true' : 'false'}" data-aw-panel-scope="full_panel" data-active="${s.explicitThemePanelScope === 'full_panel' ? '1' : '0'}" ${(s.theme || 'auto') === 'auto' ? 'disabled' : ''}>整页铺满</button>
+                </div>
+              </div>
+
               <div class="aw-appear-sub"><span>轮盘动态样式</span><em>三种动态共用同一套轮盘造型，只是律动方式不同</em></div>
               <div class="aw-effect-grid" role="radiogroup" aria-label="轮盘动态样式">
                 ${effects.map((e) => `
@@ -1601,6 +1929,17 @@
                 </div>
                 <div class="aw-tier-seg" role="radiogroup" aria-label="动态强度">
                   ${MOTION_LEVELS.map((lv) => `<button type="button" class="aw-tier-btn" role="radio" aria-checked="false" data-aw-motion-tier="${lv}">${MOTION_TIER_META[lv].label}</button>`).join('')}
+                </div>
+              </div>
+
+              <div class="aw-motion-tier-row" id="aw-sm-row-click-motion">
+                <div class="aw-motion-tier-text">
+                  <strong>插件预览点击动效</strong>
+                  <span>仅对插件预览界面生效（不影响 Antigravity 官方界面）；开启后在插件预览中显示更丰富的交互与展开动画，适合性能充裕的设备。</span>
+                </div>
+                <div class="aw-tier-seg aw-tier-seg-2" role="radiogroup" aria-label="插件预览点击动效">
+                  <button type="button" class="aw-tier-btn" role="radio" aria-checked="${!s.uiClickMotionEnabled ? 'true' : 'false'}" data-aw-click-motion-opt="0" data-active="${!s.uiClickMotionEnabled ? '1' : '0'}">关闭</button>
+                  <button type="button" class="aw-tier-btn" role="radio" aria-checked="${s.uiClickMotionEnabled ? 'true' : 'false'}" data-aw-click-motion-opt="1" data-active="${s.uiClickMotionEnabled ? '1' : '0'}">开启</button>
                 </div>
               </div>
             </div>
@@ -1683,6 +2022,37 @@
             ? `${themeMeta.name} · 动态已关闭`
             : `${themeMeta.name} · ${effectMeta.name} · ${MOTION_TIER_META[level].label}`;
       }
+      const isAutoTheme = theme === 'auto';
+      const scopeVal = draft.explicitThemePanelScope === 'full_panel' ? 'full_panel' : 'controls_only';
+      const scopeRow = studio.querySelector('#aw-sm-row-panel-scope');
+      if (scopeRow) scopeRow.setAttribute('data-dim', isAutoTheme ? '1' : '0');
+      const scopeSub = studio.querySelector('#aw-sm-panel-scope-sub');
+      if (scopeSub) {
+        scopeSub.textContent = isAutoTheme
+          ? '当前主题为「跟随宿主」，插件预览界面自动继承宿主明暗底色'
+          : '手动指定深色或浅色主题时，控制插件预览界面的底色范围；跟随宿主时自动继承';
+      }
+      studio.querySelectorAll('[data-aw-panel-scope]').forEach((btn) => {
+        const val = btn.getAttribute('data-aw-panel-scope');
+        const on = val === scopeVal;
+        btn.disabled = isAutoTheme;
+        btn.setAttribute('aria-checked', on ? 'true' : 'false');
+        btn.setAttribute('data-active', on ? '1' : '0');
+      });
+      const clickMotionOn = Boolean(draft.uiClickMotionEnabled);
+      studio.querySelectorAll('[data-aw-click-motion-opt]').forEach((btn) => {
+        const on = (btn.getAttribute('data-aw-click-motion-opt') === '1') === clickMotionOn;
+        btn.setAttribute('aria-checked', on ? 'true' : 'false');
+        btn.setAttribute('data-active', on ? '1' : '0');
+      });
+      if (modalEl) {
+        if (clickMotionOn) modalEl.setAttribute('data-aw-click-motion', '1');
+        else modalEl.removeAttribute('data-aw-click-motion');
+      }
+      if (backdropEl) {
+        if (clickMotionOn) backdropEl.setAttribute('data-aw-click-motion', '1');
+        else backdropEl.removeAttribute('data-aw-click-motion');
+      }
       previewCtrl?.update();
     }
 
@@ -1739,6 +2109,28 @@
       roving('[data-aw-effect-card]', 'data-aw-effect-card', pickEffect);
       roving('[data-aw-motion-tier]', 'data-aw-motion-tier', pickTier);
 
+      studio.querySelectorAll('[data-aw-panel-scope]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (btn.disabled || !draft) return;
+          stopHotkeyRecording(modalEl);
+          syncDraftFromDom(modalEl);
+          const v = btn.getAttribute('data-aw-panel-scope');
+          draft.explicitThemePanelScope = v === 'full_panel' ? 'full_panel' : 'controls_only';
+          updateLiveGuides(modalEl);
+        });
+      });
+      studio.querySelectorAll('[data-aw-click-motion-opt]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (!draft) return;
+          stopHotkeyRecording(modalEl);
+          syncDraftFromDom(modalEl);
+          draft.uiClickMotionEnabled = btn.getAttribute('data-aw-click-motion-opt') === '1';
+          updateLiveGuides(modalEl);
+        });
+      });
+
       destroyPreview();
       previewCtrl = createAppearancePreview(studio.querySelector('.aw-appear-preview'), {
         document: doc,
@@ -1748,6 +2140,102 @@
         getLevel: () => currentThemeLevel(),
       });
       refreshAppearanceStudio(modalEl);
+    }
+
+    function setPresetFeedback(msg, tone, modalEl) {
+      clearPresetFeedback();
+      presetFeedback = String(msg || '');
+      presetFeedbackTone = tone || '';
+      const el = modalEl?.querySelector?.('#aw-sm-preset-feedback');
+      if (el) {
+        el.textContent = presetFeedback;
+        el.hidden = !presetFeedback;
+        if (presetFeedbackTone) el.setAttribute('data-tone', presetFeedbackTone);
+        else el.removeAttribute('data-tone');
+      }
+      if (presetFeedback) {
+        presetFeedbackTimer = setTimeout(() => {
+          presetFeedback = '';
+          presetFeedbackTone = '';
+          presetFeedbackTimer = null;
+          const fb = backdropEl?.querySelector?.('#aw-sm-preset-feedback');
+          if (fb) {
+            fb.textContent = '';
+            fb.hidden = true;
+          }
+        }, 2800);
+      }
+    }
+
+    function buildPresetBarHtml() {
+      const presets = Array.isArray(S.PRESET_CATEGORY_TEMPLATES) ? S.PRESET_CATEGORY_TEMPLATES : [];
+      if (!presets.length) return '';
+      const chips = presets
+        .map((p) => {
+          const st = S.computePresetCategoryStatus
+            ? S.computePresetCategoryStatus(editingRules, p)
+            : { status: 'missing', missingExts: p.extensions || [] };
+          if (st.status === 'complete') {
+            return `<button type="button" class="aw-preset-chip" data-aw-preset-id="${S.esc(p.id)}" data-state="complete" disabled title="已完整包含 ${S.esc(p.label)} 预设扩展名">✓ ${S.esc(p.label)}</button>`;
+          }
+          if (st.status === 'partial') {
+            const missPreview = st.missingExts.slice(0, 8).join(', ') + (st.missingExts.length > 8 ? ` 等 ${st.missingExts.length} 项` : '');
+            return `<button type="button" class="aw-preset-chip" data-aw-preset-id="${S.esc(p.id)}" data-state="partial" title="无损补全缺失扩展名：${S.esc(missPreview)}">${S.esc(p.label)} · 补全</button>`;
+          }
+          const extPreview = (p.extensions || []).slice(0, 8).join(', ');
+          return `<button type="button" class="aw-preset-chip" data-aw-preset-id="${S.esc(p.id)}" data-state="missing" title="一键添加「${S.esc(p.label)}」分类（${S.esc(extPreview)}…）">+ ${S.esc(p.label)}</button>`;
+        })
+        .join('');
+      return `
+        <div class="aw-preset-head">
+          <span class="aw-preset-title">快速添加预设</span>
+          <span class="aw-preset-feedback" id="aw-sm-preset-feedback" ${presetFeedback ? '' : 'hidden'} ${presetFeedbackTone ? `data-tone="${S.esc(presetFeedbackTone)}"` : ''}>${S.esc(presetFeedback)}</span>
+        </div>
+        <div class="aw-preset-list">${chips}</div>
+      `;
+    }
+
+    function bindPresetBarEvents(modalEl) {
+      const bar = modalEl?.querySelector?.('#aw-sm-preset-bar');
+      if (!bar) return;
+      bar.querySelectorAll('[data-aw-preset-id]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (btn.disabled) return;
+          syncDraftFromDom(modalEl);
+          const pid = btn.getAttribute('data-aw-preset-id');
+          if (!pid || !S.applyPresetCategoryToRules) return;
+          const res = S.applyPresetCategoryToRules(editingRules, pid, { maxRules: 8 });
+          if (!res.ok) {
+            if (res.reason === 'max_reached') {
+              setPresetFeedback('已满 8 个自定义分类，请先删减一类后再添加', 'warn', modalEl);
+            }
+            return;
+          }
+          editingRules = res.rules.map((r) => ({
+            id: r.id,
+            label: r.label,
+            extensionsRaw: (r.extensions || []).join(', '),
+          }));
+          const compiled = compileValidRulesFromEditing();
+          if (compiled.length && draft) draft.categoryRules = compiled;
+          const presetObj = (S.PRESET_CATEGORY_TEMPLATES || []).find((p) => p.id === pid);
+          if (res.mode === 'added') {
+            const stripNote = res.strippedCount > 0 ? `，已自动从已有分类剔除 ${res.strippedCount} 个重复扩展名` : '';
+            setPresetFeedback(`已添加「${presetObj?.label || pid}」${stripNote}`, '', modalEl);
+          } else if (res.mode === 'completed') {
+            setPresetFeedback(`已为「${presetObj?.label || pid}」无损补全 ${res.addedExts.length} 个扩展名`, '', modalEl);
+          }
+          renderCategoryRulesDom(modalEl, { focusLast: false });
+        });
+      });
+    }
+
+    function renderPresetBarDom(modalEl) {
+      const bar = modalEl?.querySelector?.('#aw-sm-preset-bar');
+      if (!bar) return;
+      bar.innerHTML = buildPresetBarHtml();
+      bindPresetBarEvents(modalEl);
     }
 
     function buildCategoryRuleRowsHtml() {
@@ -1810,6 +2298,7 @@
       modalEl.querySelectorAll('.aw-rule-list .aw-reactive-ctrl').forEach((ctrl) => {
         ctrl.addEventListener('input', () => {
           syncDraftFromDom(modalEl);
+          renderPresetBarDom(modalEl);
           updateLiveGuides(modalEl);
         });
       });
@@ -1911,6 +2400,7 @@
       if (countBadge) {
         countBadge.textContent = `${editingRules.length}/8 类 + 兜底`;
       }
+      renderPresetBarDom(modalEl);
       updateLiveGuides(modalEl);
       if (bodyEl) {
         bodyEl.scrollTop = prevScroll;
@@ -1923,6 +2413,184 @@
           lastInput.select();
           lastInput.scrollIntoView({ block: 'nearest' });
         }
+      }
+    }
+
+    function renderFfmpegBoxHtml(st) {
+      const info = st && typeof st === 'object' ? st : null;
+      if (!info) {
+        return `
+          <div class="aw-ffmpeg-card">
+            <div class="aw-ffmpeg-head">
+              <strong>组件状态</strong>
+              <span class="aw-ffmpeg-badge" data-tone="missing">暂未获取状态</span>
+            </div>
+            <div class="aw-ffmpeg-desc">当前独立预览环境未连接到组件状态接口。</div>
+          </div>
+        `;
+      }
+      if (info.downloading) {
+        const pct = Math.max(0, Math.min(100, Math.round(Number(info.percent || 0))));
+        const dlText =
+          info.totalBytes > 0
+            ? `${S.formatBytes ? S.formatBytes(info.downloadedBytes) : `${info.downloadedBytes} B`} / ${S.formatBytes ? S.formatBytes(info.totalBytes) : `${info.totalBytes} B`}`
+            : info.downloadedBytes > 0
+            ? (S.formatBytes ? S.formatBytes(info.downloadedBytes) : `${info.downloadedBytes} B`)
+            : '';
+        return `
+          <div class="aw-ffmpeg-card">
+            <div class="aw-ffmpeg-head">
+              <strong>组件状态</strong>
+              <span class="aw-ffmpeg-badge" data-tone="busy">正在下载 ${pct}%</span>
+            </div>
+            <div class="aw-ffmpeg-prog-wrap">
+              <div class="aw-ffmpeg-prog-meta">
+                <span>${S.esc(info.step || '正在下载组件...')}</span>
+                <span>${pct}%${dlText ? ` · ${S.esc(dlText)}` : ''}</span>
+              </div>
+              <div class="aw-ffmpeg-prog-track"><div class="aw-ffmpeg-prog-fill" style="width:${pct}%"></div></div>
+            </div>
+            <div class="aw-ffmpeg-actions">
+              <button type="button" class="aw-ghost-btn" id="aw-sm-ffmpeg-cancel">取消</button>
+            </div>
+          </div>
+        `;
+      }
+      if (info.available && info.source === 'system') {
+        return `
+          <div class="aw-ffmpeg-card">
+            <div class="aw-ffmpeg-head">
+              <strong>组件状态</strong>
+              <span class="aw-ffmpeg-badge" data-tone="ready">已就绪（检测到系统已安装 FFmpeg，无需额外下载）</span>
+            </div>
+            <div class="aw-ffmpeg-desc">ProRes / MKV / AVI 转码、视频进度条缩略图预览与 3 秒动态预览均已自动就绪。</div>
+          </div>
+        `;
+      }
+      if (info.available && info.source === 'managed') {
+        const sizeLabel = info.managedSizeText || '独立组件';
+        return `
+          <div class="aw-ffmpeg-card">
+            <div class="aw-ffmpeg-head">
+              <strong>组件状态</strong>
+              <span class="aw-ffmpeg-badge" data-tone="ready">已安装独立组件（占用 ${S.esc(sizeLabel)}）</span>
+            </div>
+            <div class="aw-ffmpeg-desc">组件保存在插件独立数据目录中，更新插件不会丢失，也可随时卸载回收磁盘空间。</div>
+            <div class="aw-ffmpeg-actions">
+              ${currentCallbacks?.onRemoveFfmpeg ? '<button type="button" class="aw-ghost-btn" id="aw-sm-ffmpeg-remove">卸载并清理空间</button>' : ''}
+            </div>
+          </div>
+        `;
+      }
+      return `
+        <div class="aw-ffmpeg-card">
+          <div class="aw-ffmpeg-head">
+            <strong>组件状态</strong>
+            <span class="aw-ffmpeg-badge" data-tone="missing">未安装</span>
+          </div>
+          <div class="aw-ffmpeg-desc">
+            免安装已可用：常见 MP4 / WebM 视频播放、常规 MP3 / M4A / OGG / WAV 音频播放与波形图、A-B 循环与 200% 音量增益。<br/>
+            安装该独立组件后解锁：ProRes / MKV / AVI / MOV 兼容转码、视频进度条缩略图预览与 3 秒动态预览。
+          </div>
+          ${info.error ? `<div class="aw-ffmpeg-err">${S.esc(info.error)}</div>` : ''}
+          <div class="aw-ffmpeg-actions">
+            ${
+              currentCallbacks?.onDownloadFfmpeg && info.supported !== false
+                ? '<button type="button" class="aw-primary-btn" id="aw-sm-ffmpeg-download">一键下载扩展组件</button>'
+                : info.unsupportedReason
+                ? `<span class="aw-ffmpeg-err">${S.esc(info.unsupportedReason)}</span>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+    }
+
+    function refreshFfmpegCardDom(modalEl) {
+      const box = modalEl?.querySelector?.('#aw-sm-ffmpeg-box');
+      if (box) {
+        box.innerHTML = renderFfmpegBoxHtml(currentCallbacks?.ffmpegStatus || null);
+        bindFfmpegBoxEvents(modalEl);
+      }
+      updateLiveGuides(modalEl);
+    }
+
+    function scheduleFfmpegPoll(modalEl) {
+      clearFfmpegPoll();
+      if (!backdropEl || !currentCallbacks?.onGetFfmpegStatus) return;
+      if (!currentCallbacks?.ffmpegStatus?.downloading) return;
+      ffmpegPollTimer = setTimeout(async () => {
+        ffmpegPollTimer = null;
+        if (!backdropEl || !currentCallbacks?.onGetFfmpegStatus) return;
+        try {
+          const st = await currentCallbacks.onGetFfmpegStatus(false);
+          if (st && st.ok && currentCallbacks) {
+            currentCallbacks.ffmpegStatus = st;
+            const curModal = backdropEl?.querySelector?.('.aw-settings-modal');
+            if (curModal) refreshFfmpegCardDom(curModal);
+            if (st.downloading) scheduleFfmpegPoll(curModal);
+          }
+        } catch {}
+      }, 420);
+    }
+
+    function bindFfmpegBoxEvents(modalEl) {
+      const dlBtn = modalEl?.querySelector?.('#aw-sm-ffmpeg-download');
+      if (dlBtn) {
+        dlBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          if (!currentCallbacks?.onDownloadFfmpeg) return;
+          dlBtn.disabled = true;
+          try {
+            const res = await currentCallbacks.onDownloadFfmpeg();
+            if (res?.status && currentCallbacks) {
+              currentCallbacks.ffmpegStatus = res.status;
+            } else if (res?.ok && currentCallbacks) {
+              currentCallbacks.ffmpegStatus = { ...(currentCallbacks.ffmpegStatus || {}), downloading: true, step: '正在连接下载源...', percent: 2 };
+            }
+            refreshFfmpegCardDom(modalEl);
+            if (currentCallbacks?.ffmpegStatus?.downloading) scheduleFfmpegPoll(modalEl);
+          } catch (err) {
+            if (currentCallbacks) {
+              currentCallbacks.ffmpegStatus = { ...(currentCallbacks.ffmpegStatus || {}), downloading: false, error: String(err?.message || err) };
+            }
+            refreshFfmpegCardDom(modalEl);
+          }
+        });
+      }
+
+      const cancelBtn = modalEl?.querySelector?.('#aw-sm-ffmpeg-cancel');
+      if (cancelBtn) {
+        cancelBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          clearFfmpegPoll();
+          if (!currentCallbacks?.onCancelFfmpegDownload) return;
+          cancelBtn.disabled = true;
+          try {
+            const res = await currentCallbacks.onCancelFfmpegDownload();
+            if (res?.status && currentCallbacks) currentCallbacks.ffmpegStatus = res.status;
+            refreshFfmpegCardDom(modalEl);
+          } catch {}
+        });
+      }
+
+      const removeBtn = modalEl?.querySelector?.('#aw-sm-ffmpeg-remove');
+      if (removeBtn) {
+        removeBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          clearFfmpegPoll();
+          if (!currentCallbacks?.onRemoveFfmpeg) return;
+          removeBtn.disabled = true;
+          try {
+            const res = await currentCallbacks.onRemoveFfmpeg();
+            if (res?.status && currentCallbacks) currentCallbacks.ffmpegStatus = res.status;
+            refreshFfmpegCardDom(modalEl);
+          } catch {}
+        });
+      }
+
+      if (currentCallbacks?.ffmpegStatus?.downloading) {
+        scheduleFfmpegPoll(modalEl);
       }
     }
 
@@ -2097,7 +2765,7 @@
           </div>
 
           <div class="aw-settings-group">
-            <div class="aw-settings-group-title">呼出方式与布局参数</div>
+            <div class="aw-settings-group-title">呼出方式与核心触发</div>
             <div class="aw-form-row">
               <div class="aw-form-label">
                 <strong id="aw-sm-middle-label">按住鼠标中键呼出模式（松手即确认）</strong>
@@ -2109,50 +2777,29 @@
                 <option value="off" ${s.middleMode === 'off' ? 'selected' : ''}>关闭鼠标呼出</option>
               </select>
             </div>
-            <div class="aw-form-row" id="aw-sm-row-trigger-btn">
-              <div class="aw-form-label">
-                <strong>鼠标触发按键</strong>
-                <span id="aw-sm-trigger-btn-sub">默认中键按住呼出（与 Quicker 冲突时，可加修饰键或改用侧键 / 右键 / 下方快捷键）</span>
+            <div class="aw-sub-panel" id="aw-sm-sub-mouse" ${s.middleMode === 'off' && !s.mainChatLayoutWheelEnabled ? 'hidden' : ''}>
+              <div class="aw-form-row" id="aw-sm-row-trigger-btn">
+                <div class="aw-form-label">
+                  <strong>鼠标触发按键</strong>
+                  <span id="aw-sm-trigger-btn-sub">默认中键按住呼出（与 Quicker 冲突时，可加修饰键或改用侧键 / 右键 / 下方快捷键）</span>
+                </div>
+                <div class="aw-combo-ctrl">
+                  <select id="aw-sm-trigger-mod" class="aw-select aw-reactive-ctrl" aria-label="修饰键">
+                    <option value="none" ${(s.wheelTriggerModifier || 'none') === 'none' ? 'selected' : ''}>无修饰</option>
+                    <option value="alt" ${s.wheelTriggerModifier === 'alt' ? 'selected' : ''}>${S.isMacPlatform?.() ? 'Option' : 'Alt'}</option>
+                    <option value="shift" ${s.wheelTriggerModifier === 'shift' ? 'selected' : ''}>Shift</option>
+                    <option value="ctrl" ${s.wheelTriggerModifier === 'ctrl' ? 'selected' : ''}>Ctrl</option>
+                  </select>
+                  <span class="aw-combo-plus" aria-hidden="true">+</span>
+                  <select id="aw-sm-trigger-btn" class="aw-select aw-reactive-ctrl" aria-label="鼠标按键">
+                    <option value="middle" ${(s.wheelTriggerButton || 'middle') === 'middle' ? 'selected' : ''}>鼠标中键</option>
+                    <option value="right" ${s.wheelTriggerButton === 'right' ? 'selected' : ''}>鼠标右键</option>
+                    <option value="side_back" ${s.wheelTriggerButton === 'side_back' ? 'selected' : ''}>侧键 1（后退）</option>
+                    <option value="side_forward" ${s.wheelTriggerButton === 'side_forward' ? 'selected' : ''}>侧键 2（前进）</option>
+                    <option value="left" ${s.wheelTriggerButton === 'left' ? 'selected' : ''}>鼠标左键（空白区）</option>
+                  </select>
+                </div>
               </div>
-              <div class="aw-combo-ctrl">
-                <select id="aw-sm-trigger-mod" class="aw-select aw-reactive-ctrl" aria-label="修饰键">
-                  <option value="none" ${(s.wheelTriggerModifier || 'none') === 'none' ? 'selected' : ''}>无修饰</option>
-                  <option value="alt" ${s.wheelTriggerModifier === 'alt' ? 'selected' : ''}>${S.isMacPlatform?.() ? 'Option' : 'Alt'}</option>
-                  <option value="shift" ${s.wheelTriggerModifier === 'shift' ? 'selected' : ''}>Shift</option>
-                  <option value="ctrl" ${s.wheelTriggerModifier === 'ctrl' ? 'selected' : ''}>Ctrl</option>
-                </select>
-                <span class="aw-combo-plus" aria-hidden="true">+</span>
-                <select id="aw-sm-trigger-btn" class="aw-select aw-reactive-ctrl" aria-label="鼠标按键">
-                  <option value="middle" ${(s.wheelTriggerButton || 'middle') === 'middle' ? 'selected' : ''}>鼠标中键</option>
-                  <option value="right" ${s.wheelTriggerButton === 'right' ? 'selected' : ''}>鼠标右键</option>
-                  <option value="side_back" ${s.wheelTriggerButton === 'side_back' ? 'selected' : ''}>侧键 1（后退）</option>
-                  <option value="side_forward" ${s.wheelTriggerButton === 'side_forward' ? 'selected' : ''}>侧键 2（前进）</option>
-                  <option value="left" ${s.wheelTriggerButton === 'left' ? 'selected' : ''}>鼠标左键（空白区）</option>
-                </select>
-              </div>
-            </div>
-            <div class="aw-form-row" id="aw-sm-row-pdir">
-              <div class="aw-form-label">
-                <strong>双侧轮盘中「母页」所在方向</strong>
-                <span>调节后上方双侧轮盘示意图立即同步旋转</span>
-              </div>
-              <select id="aw-sm-pdir" class="aw-select aw-reactive-ctrl">
-                <option value="left" ${s.parentDirection === 'left' ? 'selected' : ''}>左侧返回母页（右侧展开子页）</option>
-                <option value="right" ${s.parentDirection === 'right' ? 'selected' : ''}>右侧返回母页（左侧展开子页）</option>
-                <option value="top" ${s.parentDirection === 'top' ? 'selected' : ''}>上方返回母页（下方展开子页）</option>
-                <option value="bottom" ${s.parentDirection === 'bottom' ? 'selected' : ''}>下方返回母页（上方展开子页）</option>
-              </select>
-            </div>
-            <div class="aw-form-row" id="aw-sm-row-sectors">
-              <div class="aw-form-label">
-                <strong>母页分组轮盘每页扇区数</strong>
-                <span>仅在启用「母页分组轮盘」时生效，上方右侧卡片实时同步</span>
-              </div>
-              <select id="aw-sm-sectors" class="aw-select aw-reactive-ctrl">
-                <option value="4" ${Number(s.wheelSectors) === 4 ? 'selected' : ''}>4 扇区</option>
-                <option value="6" ${Number(s.wheelSectors) === 6 ? 'selected' : ''}>6 扇区</option>
-                <option value="8" ${Number(s.wheelSectors || 8) === 8 ? 'selected' : ''}>8 扇区</option>
-              </select>
             </div>
             <div class="aw-form-row">
               <div class="aw-form-label">
@@ -2161,41 +2808,66 @@
               </div>
               <input type="checkbox" id="aw-sm-tab-en" class="aw-reactive-ctrl" ${s.tabTriggerEnabled !== false ? 'checked' : ''} />
             </div>
-            <div class="aw-form-row" id="aw-sm-row-tab-mode">
-              <div class="aw-form-label">
-                <strong>快捷键呼出的视图样式</strong>
-                <span>可配合下方「按住松手」实现零鼠标冲突轮盘划选</span>
+            <div class="aw-sub-panel" id="aw-sm-sub-tab" ${s.tabTriggerEnabled === false ? 'hidden' : ''}>
+              <div class="aw-form-row" id="aw-sm-row-tab-mode">
+                <div class="aw-form-label">
+                  <strong>快捷键呼出的视图样式</strong>
+                  <span>可配合下方「按住松手」实现零鼠标冲突轮盘划选</span>
+                </div>
+                <select id="aw-sm-tab-mode" class="aw-select aw-reactive-ctrl">
+                  <option value="ae_tree" ${s.tabMode === 'ae_tree' ? 'selected' : ''}>竖向层级树</option>
+                  <option value="bilateral_wheel" ${s.tabMode === 'bilateral_wheel' ? 'selected' : ''}>双侧分类轮盘</option>
+                  <option value="classic_wheel" ${s.tabMode === 'classic_wheel' ? 'selected' : ''}>母页分组轮盘</option>
+                </select>
               </div>
-              <select id="aw-sm-tab-mode" class="aw-select aw-reactive-ctrl">
-                <option value="ae_tree" ${s.tabMode === 'ae_tree' ? 'selected' : ''}>竖向层级树</option>
-                <option value="bilateral_wheel" ${s.tabMode === 'bilateral_wheel' ? 'selected' : ''}>双侧分类轮盘</option>
-                <option value="classic_wheel" ${s.tabMode === 'classic_wheel' ? 'selected' : ''}>母页分组轮盘</option>
-              </select>
-            </div>
-            <div class="aw-form-row" id="aw-sm-row-tab-key">
-              <div class="aw-form-label">
-                <strong>快捷键与呼出方式</strong>
-                <span id="aw-sm-hotkey-sub">点击右侧键帽直接按键录入（支持 Tab / \` / F1-F12 或修饰组合键）</span>
-              </div>
-              <div class="aw-hotkey-ctrl">
-                <button type="button" id="aw-sm-hotkey-rec" class="aw-hotkey-btn" data-recording="0" title="点击后直接按下新快捷键，Esc 取消">${S.esc(S.formatHotkeyLabel ? S.formatHotkeyLabel(s.tabCustomHotkey || 'Tab') : (s.tabCustomHotkey || 'Tab'))}</button>
-                <button type="button" id="aw-sm-hotkey-reset" class="aw-hotkey-reset" title="恢复为默认 Tab 键" ${(s.tabCustomHotkey || 'Tab') === 'Tab' ? 'hidden' : ''}>恢复</button>
-                <div class="aw-tray" role="group" aria-label="快捷键呼出方式">
-                  <button type="button" class="aw-tray-btn" data-aw-tab-action="toggle" data-active="${s.tabTriggerAction !== 'hold' ? '1' : '0'}">按一下开关</button>
-                  <button type="button" class="aw-tray-btn" data-aw-tab-action="hold" data-active="${s.tabTriggerAction === 'hold' ? '1' : '0'}">按住松手</button>
+              <div class="aw-form-row" id="aw-sm-row-tab-key">
+                <div class="aw-form-label">
+                  <strong>快捷键与呼出方式</strong>
+                  <span id="aw-sm-hotkey-sub">点击右侧键帽直接按键录入（支持 Tab / \` / F1-F12 或修饰组合键）</span>
+                </div>
+                <div class="aw-hotkey-ctrl">
+                  <button type="button" id="aw-sm-hotkey-rec" class="aw-hotkey-btn" data-recording="0" title="点击后直接按下新快捷键，Esc 取消">${S.esc(S.formatHotkeyLabel ? S.formatHotkeyLabel(s.tabCustomHotkey || 'Tab') : (s.tabCustomHotkey || 'Tab'))}</button>
+                  <button type="button" id="aw-sm-hotkey-reset" class="aw-hotkey-reset" title="恢复为默认 Tab 键" ${(s.tabCustomHotkey || 'Tab') === 'Tab' ? 'hidden' : ''}>恢复</button>
+                  <div class="aw-tray" role="group" aria-label="快捷键呼出方式">
+                    <button type="button" class="aw-tray-btn" data-aw-tab-action="toggle" data-active="${s.tabTriggerAction !== 'hold' ? '1' : '0'}">按一下开关</button>
+                    <button type="button" class="aw-tray-btn" data-aw-tab-action="hold" data-active="${s.tabTriggerAction === 'hold' ? '1' : '0'}">按住松手</button>
+                  </div>
                 </div>
               </div>
-            </div>
-            <div class="aw-form-row" id="aw-sm-row-tab-close">
-              <div class="aw-form-label">
-                <strong>点选跳转后自动收起浮层</strong>
-                <span>关闭时可连续点选多个文档对比，直到再按快捷键关闭</span>
+              <div class="aw-form-row" id="aw-sm-row-tab-close">
+                <div class="aw-form-label">
+                  <strong>点选跳转后自动收起浮层</strong>
+                  <span>关闭时可连续点选多个文档对比，直到再按快捷键关闭</span>
+                </div>
+                <input type="checkbox" id="aw-sm-tab-close" class="aw-reactive-ctrl" ${s.tabCloseOnSelect ? 'checked' : ''} />
               </div>
-              <input type="checkbox" id="aw-sm-tab-close" class="aw-reactive-ctrl" ${s.tabCloseOnSelect ? 'checked' : ''} />
             </div>
             <details class="aw-settings-fold" id="aw-sm-adv-trigger" ${advTriggerExpanded ? 'open' : ''}>
-              <summary id="aw-sm-adv-trigger-summary">进阶手势、防冲突与主对话布局轮盘（灵敏度：均衡）</summary>
+              <summary id="aw-sm-adv-trigger-summary">轮盘方向、扇区数、灵敏度与主对话布局轮盘（默认折叠）</summary>
               <div class="aw-settings-fold-body">
+                <div class="aw-form-row" id="aw-sm-row-pdir">
+                  <div class="aw-form-label">
+                    <strong>双侧轮盘中「母页」所在方向</strong>
+                    <span>调节后上方双侧轮盘示意图立即同步旋转</span>
+                  </div>
+                  <select id="aw-sm-pdir" class="aw-select aw-reactive-ctrl">
+                    <option value="left" ${s.parentDirection === 'left' ? 'selected' : ''}>左侧返回母页（右侧展开子页）</option>
+                    <option value="right" ${s.parentDirection === 'right' ? 'selected' : ''}>右侧返回母页（左侧展开子页）</option>
+                    <option value="top" ${s.parentDirection === 'top' ? 'selected' : ''}>上方返回母页（下方展开子页）</option>
+                    <option value="bottom" ${s.parentDirection === 'bottom' ? 'selected' : ''}>下方返回母页（上方展开子页）</option>
+                  </select>
+                </div>
+                <div class="aw-form-row" id="aw-sm-row-sectors">
+                  <div class="aw-form-label">
+                    <strong>母页分组轮盘每页扇区数</strong>
+                    <span>仅在启用「母页分组轮盘」时生效，上方右侧卡片实时同步</span>
+                  </div>
+                  <select id="aw-sm-sectors" class="aw-select aw-reactive-ctrl">
+                    <option value="4" ${Number(s.wheelSectors) === 4 ? 'selected' : ''}>4 扇区</option>
+                    <option value="6" ${Number(s.wheelSectors) === 6 ? 'selected' : ''}>6 扇区</option>
+                    <option value="8" ${Number(s.wheelSectors || 8) === 8 ? 'selected' : ''}>8 扇区</option>
+                  </select>
+                </div>
                 <div class="aw-form-row">
                   <div class="aw-form-label">
                     <strong>鼠标按住触发灵敏度</strong>
@@ -2239,7 +2911,7 @@
       } else if (activeTab === 'categories') {
         tabBody = `
           <div class="aw-mini-preview-narrow-bar">
-            <span class="aw-focus-hint">分类与预览实时示意图</span>
+            <span class="aw-focus-hint">分类实时示意图</span>
             <div class="aw-tray">
               <button type="button" class="aw-tray-btn" data-aw-cat-prev="bilateral" data-active="${activeCatPreview === 'bilateral' ? '1' : '0'}">双侧轮盘</button>
               <button type="button" class="aw-tray-btn" data-aw-cat-prev="tree" data-active="${activeCatPreview === 'tree' ? '1' : '0'}">层级树</button>
@@ -2257,13 +2929,17 @@
                 <span class="aw-focus-hint">按住每行左侧 ⋮⋮ 手柄上下拖动即可调整扇区顺序</span>
                 <span class="aw-link-row-badge" id="aw-sm-rule-count">${editingRules.length}/8 类 + 兜底</span>
               </div>
-              <button type="button" class="aw-ghost-btn" id="aw-sm-add-rule" ${editingRules.length >= 8 ? 'disabled' : ''}>${S.ICONS.plus} 新增分类</button>
+              <div class="aw-rule-header-actions">
+                <button type="button" class="aw-ghost-btn" id="aw-sm-reset-rules" title="将草稿重置为默认的 图片 / 视频 / 音频 / 文档 四分类（点底部保存才生效）">恢复默认四分类</button>
+                <button type="button" class="aw-ghost-btn" id="aw-sm-add-rule" ${editingRules.length >= 8 ? 'disabled' : ''}>${S.ICONS.plus} 自定义分类</button>
+              </div>
             </div>
+            <div class="aw-preset-bar" id="aw-sm-preset-bar">${buildPresetBarHtml()}</div>
             <div class="aw-rule-list">${buildCategoryRuleRowsHtml()}</div>
           </div>
 
           <div class="aw-settings-group">
-            <div class="aw-settings-group-title">子页范围、内容预览与右键菜单</div>
+            <div class="aw-settings-group-title">子页展示范围</div>
             <div class="aw-form-row">
               <div class="aw-form-label">
                 <strong>默认展示的子页范围</strong>
@@ -2274,82 +2950,340 @@
                 <option value="opened_only" ${s.childSourceScope === 'opened_only' ? 'selected' : ''}>仅显示已打开或归入分组的子标签</option>
               </select>
             </div>
-            <div class="aw-form-row">
-              <div class="aw-form-label">
-                <strong>右侧栏选中文字时启用快捷右键菜单</strong>
-                <span>提供复制、引用选中片段到对话框、进入侧栏编辑并定位（不影响左侧聊天与文件胶囊右键菜单）</span>
-              </div>
-              <input type="checkbox" id="aw-sm-sel-menu" class="aw-reactive-ctrl" ${s.rightPaneSelectionMenuEnabled !== false ? 'checked' : ''} />
-            </div>
+          </div>
+        `;
+      } else if (activeTab === 'preview') {
+        const fmtHk = (k, def) => {
+          const val = typeof s[k] === 'string' ? s[k] : def;
+          return S.esc(S.formatMediaHotkeyLabel ? S.formatMediaHotkeyLabel(val, { allowBareArrows: true }) : val || '已禁用');
+        };
+        const seekUnit = s.mediaSeekUnit === 'seconds' ? 'seconds' : 'frames';
+        const unitLabel = seekUnit === 'seconds' ? '秒' : '帧';
+        const annotSummaryText = savedAnnotSummary
+          ? savedAnnotSummary.total > 0
+            ? `已保存 ${savedAnnotSummary.total} 个文件（其中 ${savedAnnotSummary.pending} 个含待发批注${savedAnnotSummary.missing > 0 ? ` · ${savedAnnotSummary.missing} 个原文件已移除` : ''}）`
+            : '当前暂无本地批注存档'
+          : '批注自动保存在本地，支持文件改名后指纹无感恢复';
+        tabBody = `
+          <div class="aw-settings-group">
+            <div class="aw-settings-group-title">悬停内容快览</div>
             <div class="aw-form-row">
               <div class="aw-form-label">
                 <strong>开启光标悬停内容预览</strong>
-                <span>显示文档开头摘要、图片缩略图与视频开头画面</span>
+                <span>仅在轮盘与层级树浮层生效；显示文档开头摘要、图片缩略图与视频画面</span>
               </div>
               <input type="checkbox" id="aw-sm-prev-en" class="aw-reactive-ctrl" ${s.hoverPreviewEnabled !== false ? 'checked' : ''} />
             </div>
-            <div class="aw-form-row" id="aw-sm-row-prev-delay">
-              <div class="aw-form-label">
-                <strong>悬停触发延迟</strong>
-                <span>减少快速扫过时的干扰</span>
+            <div class="aw-sub-panel" id="aw-sm-sub-hover" ${s.hoverPreviewEnabled === false ? 'hidden' : ''}>
+              <div class="aw-form-row" id="aw-sm-row-prev-delay">
+                <div class="aw-form-label">
+                  <strong>悬停触发延迟</strong>
+                  <span>减少快速扫过时的干扰</span>
+                </div>
+                <select id="aw-sm-prev-delay" class="aw-select aw-reactive-ctrl">
+                  <option value="120" ${Number(s.hoverPreviewDelayMs) <= 150 ? 'selected' : ''}>120 毫秒（灵敏）</option>
+                  <option value="250" ${Number(s.hoverPreviewDelayMs) > 150 && Number(s.hoverPreviewDelayMs) <= 320 ? 'selected' : ''}>250 毫秒（推荐）</option>
+                  <option value="450" ${Number(s.hoverPreviewDelayMs) > 320 ? 'selected' : ''}>450 毫秒（稳重）</option>
+                </select>
               </div>
-              <select id="aw-sm-prev-delay" class="aw-select aw-reactive-ctrl">
-                <option value="120" ${Number(s.hoverPreviewDelayMs) <= 150 ? 'selected' : ''}>120 毫秒（灵敏）</option>
-                <option value="250" ${Number(s.hoverPreviewDelayMs) > 150 && Number(s.hoverPreviewDelayMs) <= 320 ? 'selected' : ''}>250 毫秒（推荐）</option>
-                <option value="450" ${Number(s.hoverPreviewDelayMs) > 320 ? 'selected' : ''}>450 毫秒（稳重）</option>
-              </select>
-            </div>
-            <div class="aw-form-row" id="aw-sm-row-prev-anim">
-              <div class="aw-form-label">
-                <strong>视频跳过黑帧生成 3 秒动态预览</strong>
-                <span>先秒出非黑帧截图，后台异步缓存压缩动态图</span>
+              <div class="aw-form-row" id="aw-sm-row-prev-anim">
+                <div class="aw-form-label">
+                  <strong>视频跳过黑帧生成 3 秒动态预览</strong>
+                  <span id="aw-sm-prev-anim-sub">${currentCallbacks?.ffmpegStatus && currentCallbacks.ffmpegStatus.available === false ? '需安装 FFmpeg 扩展组件后可用（可在「外观与高级」页一键下载）' : '先秒出非黑帧截图，后台异步缓存压缩动态图'}</span>
+                </div>
+                <input type="checkbox" id="aw-sm-prev-anim" class="aw-reactive-ctrl" ${s.videoPreviewAnimated !== false ? 'checked' : ''} ${currentCallbacks?.ffmpegStatus && currentCallbacks.ffmpegStatus.available === false ? 'disabled' : ''} />
               </div>
-              <input type="checkbox" id="aw-sm-prev-anim" class="aw-reactive-ctrl" ${s.videoPreviewAnimated !== false ? 'checked' : ''} />
             </div>
+          </div>
+
+          <div class="aw-settings-group">
+            <div class="aw-settings-group-title">文档与工程文件预览</div>
             <div class="aw-form-row">
               <div class="aw-form-label">
-                <strong>启用右侧栏多格式文件与视频预览</strong>
-                <span>支持 MOV / MKV / AVI 等多格式视频、Word / Excel / PPT 真实画布、Notebook、SQLite、三维模型与压缩包</span>
+                <strong>启用右侧栏文档与工程文件预览</strong>
+                <span>支持 Word / Excel / PPT 真实画布、Adobe 工程、Notebook、SQLite、三维模型与压缩包</span>
               </div>
               <input type="checkbox" id="aw-sm-rich-doc" class="aw-reactive-ctrl" ${s.richDocPreviewEnabled !== false ? 'checked' : ''} />
             </div>
-            <div class="aw-form-row" id="aw-sm-row-rich-strategy">
-              <div class="aw-form-label">
-                <strong>与 Antigravity 官方视图的优先关系</strong>
-                <span>官方优先模式下，文本代码等默认保持官方页面，仅在官方无法预览该格式时接管</span>
+            <div class="aw-sub-panel" id="aw-sm-sub-doc" ${s.richDocPreviewEnabled === false ? 'hidden' : ''}>
+              <div class="aw-form-row" id="aw-sm-row-rich-strategy">
+                <div class="aw-form-label">
+                  <strong>文档插件预览与官方预览的优先关系</strong>
+                  <span>官方优先模式下，文本代码等默认保持官方预览，仅在官方无法预览该格式时接管</span>
+                </div>
+                <select id="aw-sm-rich-strategy" class="aw-select aw-reactive-ctrl">
+                  <option value="auto_yield" ${(s.richDocAutoStrategy || 'auto_yield') === 'auto_yield' ? 'selected' : ''}>官方优先（推荐：仅在官方无法预览时接管）</option>
+                  <option value="always_plugin" ${s.richDocAutoStrategy === 'always_plugin' ? 'selected' : ''}>始终默认进入插件预览</option>
+                  <option value="manual_only" ${s.richDocAutoStrategy === 'manual_only' ? 'selected' : ''}>仅手动点击时开启</option>
+                </select>
               </div>
-              <select id="aw-sm-rich-strategy" class="aw-select aw-reactive-ctrl">
-                <option value="auto_yield" ${(s.richDocAutoStrategy || 'auto_yield') === 'auto_yield' ? 'selected' : ''}>官方优先（推荐：仅在官方无法预览时接管）</option>
-                <option value="always_plugin" ${s.richDocAutoStrategy === 'always_plugin' ? 'selected' : ''}>始终使用插件预览</option>
-                <option value="manual_only" ${s.richDocAutoStrategy === 'manual_only' ? 'selected' : ''}>仅手动点击时开启</option>
-              </select>
+              <details class="aw-settings-fold" id="aw-sm-doc-adv-fold" ${docAdvExpanded ? 'open' : ''}>
+                <summary>文档外观与划词右键菜单（进阶）</summary>
+                <div class="aw-settings-fold-body">
+                  <div class="aw-form-row" id="aw-sm-row-rich-paper">
+                    <div class="aw-form-label">
+                      <strong>Word 等文稿默认采用纸面原稿外观</strong>
+                      <span>关闭时与 Antigravity 官方平铺底色一致；开启则显示白纸黑字页框</span>
+                    </div>
+                    <input type="checkbox" id="aw-sm-rich-paper" class="aw-reactive-ctrl" ${s.richDocPaperMode ? 'checked' : ''} />
+                  </div>
+                  <div class="aw-form-row">
+                    <div class="aw-form-label">
+                      <strong>右侧栏选中文字时启用快捷右键菜单</strong>
+                      <span>提供复制、引用选中片段到对话框、进入侧栏编辑并定位（不影响左侧聊天右键菜单）</span>
+                    </div>
+                    <input type="checkbox" id="aw-sm-sel-menu" class="aw-reactive-ctrl" ${s.rightPaneSelectionMenuEnabled !== false ? 'checked' : ''} />
+                  </div>
+                </div>
+              </details>
             </div>
-            <div class="aw-form-row" id="aw-sm-row-rich-paper">
+          </div>
+
+          <div class="aw-settings-group">
+            <div class="aw-settings-group-title">音视频插件预览与快捷键</div>
+            <div class="aw-form-row">
               <div class="aw-form-label">
-                <strong>Word 等文稿默认采用纸面原稿外观</strong>
-                <span>关闭时与 Antigravity 官方平铺底色一致；开启则显示白纸黑字页框</span>
+                <strong>启用音视频插件预览</strong>
+                <span>仅对插件预览界面生效；支持波形、A-B 循环、增益、视频逐帧与持久化画面圈选批注</span>
               </div>
-              <input type="checkbox" id="aw-sm-rich-paper" class="aw-reactive-ctrl" ${s.richDocPaperMode ? 'checked' : ''} />
+              <input type="checkbox" id="aw-sm-media-en" class="aw-reactive-ctrl" ${s.mediaPreviewEnabled !== false ? 'checked' : ''} />
+            </div>
+            <div class="aw-sub-panel" id="aw-sm-sub-media" ${s.mediaPreviewEnabled === false ? 'hidden' : ''}>
+              <div class="aw-form-row" id="aw-sm-row-media-strategy">
+                <div class="aw-form-label">
+                  <strong>音视频插件预览策略</strong>
+                  <span>与文档策略独立，可单独设定音视频何时自动进入插件预览</span>
+                </div>
+                <select id="aw-sm-media-strategy" class="aw-select aw-reactive-ctrl">
+                  <option value="auto_yield" ${(s.mediaPreviewStrategy || 'auto_yield') === 'auto_yield' ? 'selected' : ''}>官方优先（推荐：无法解码、需转码或大音频时接管）</option>
+                  <option value="always_plugin" ${s.mediaPreviewStrategy === 'always_plugin' ? 'selected' : ''}>始终默认进入插件预览</option>
+                  <option value="manual_only" ${s.mediaPreviewStrategy === 'manual_only' ? 'selected' : ''}>仅手动点击顶栏按钮开启</option>
+                </select>
+              </div>
+              <div class="aw-form-row" id="aw-sm-row-fs-side">
+                <div class="aw-form-label">
+                  <strong>全屏工具条默认停靠边</strong>
+                  <span>全屏时可按住把手拖动吸附到四边任意位置；底边与顶边为紧凑横条，左右两侧为窄竖条</span>
+                </div>
+                <select id="aw-sm-fs-side" class="aw-select aw-reactive-ctrl">
+                  <option value="bottom" ${normalizeFsSideValue(s.videoFullscreenStripSide, s.videoFullscreenControlMode) === 'bottom' ? 'selected' : ''}>底边（默认）</option>
+                  <option value="right" ${normalizeFsSideValue(s.videoFullscreenStripSide, s.videoFullscreenControlMode) === 'right' ? 'selected' : ''}>右侧</option>
+                  <option value="left" ${normalizeFsSideValue(s.videoFullscreenStripSide, s.videoFullscreenControlMode) === 'left' ? 'selected' : ''}>左侧</option>
+                  <option value="top" ${normalizeFsSideValue(s.videoFullscreenStripSide, s.videoFullscreenControlMode) === 'top' ? 'selected' : ''}>顶边</option>
+                </select>
+              </div>
+              <div class="aw-form-row" id="aw-sm-row-media-shortcuts">
+                <div class="aw-form-label">
+                  <strong>启用音视频插件预览快捷键</strong>
+                  <span>仅在插件预览的音视频区域内生效，输入文字时自动放行；关闭时自动收起下属键位配置</span>
+                </div>
+                <input type="checkbox" id="aw-sm-media-shortcuts" class="aw-reactive-ctrl" ${s.mediaShortcutsEnabled !== false ? 'checked' : ''} />
+              </div>
+
+              <div class="aw-sub-panel aw-sub-panel-nested" id="aw-sm-sub-media-shortcuts" ${s.mediaShortcutsEnabled === false ? 'hidden' : ''}>
+                <div class="aw-form-row" id="aw-sm-row-media-play-key">
+                  <div class="aw-form-label">
+                    <strong>播放 / 暂停快捷键</strong>
+                    <span id="aw-sm-media-play-sub">点击任意键帽可直接按键录入（支持 Space、方向键与组合键），Esc 取消</span>
+                  </div>
+                  <div class="aw-hotkey-ctrl">
+                    <button type="button" id="aw-sm-media-play-rec" class="aw-hotkey-btn" data-aw-mhk-field="mediaPlayPauseHotkey" data-recording="0" title="点击后直接按下播放/暂停快捷键，Esc 取消">${fmtHk('mediaPlayPauseHotkey', 'Space')}</button>
+                    <button type="button" id="aw-sm-media-play-reset" class="aw-hotkey-reset" data-aw-mhk-reset="mediaPlayPauseHotkey" title="恢复为空格键 Space" ${(typeof s.mediaPlayPauseHotkey === 'string' ? s.mediaPlayPauseHotkey : 'Space') === 'Space' ? 'hidden' : ''}>恢复空格</button>
+                    <button type="button" id="aw-sm-media-play-clear" class="aw-hotkey-reset" data-aw-mhk-clear="mediaPlayPauseHotkey" title="清空并禁用播放/暂停快捷键" ${!(typeof s.mediaPlayPauseHotkey === 'string' ? s.mediaPlayPauseHotkey : 'Space') ? 'hidden' : ''}>清空禁用</button>
+                  </div>
+                </div>
+                <div class="aw-form-row" id="aw-sm-row-media-aux-keys">
+                  <div class="aw-form-label">
+                    <strong>启用快进退与辅助快捷键</strong>
+                    <span>开启后可自定义快进退按键、单按及修饰键步进量，以及逐帧/倍速/全屏键</span>
+                  </div>
+                  <input type="checkbox" id="aw-sm-media-aux-keys" class="aw-reactive-ctrl" ${s.mediaAuxShortcutsEnabled !== false ? 'checked' : ''} />
+                </div>
+
+                <div class="aw-seek-config-card" id="aw-sm-sub-media-aux" ${s.mediaAuxShortcutsEnabled === false ? 'hidden' : ''}>
+                  <div class="aw-seek-config-top">
+                    <div class="aw-seek-keys-pair">
+                      <span class="aw-seek-lbl">快退键</span>
+                      <button type="button" id="aw-sm-media-seek-back-rec" class="aw-hotkey-btn" data-aw-mhk-field="mediaSeekBackHotkey" data-recording="0" title="点击录入快退主键（默认 ←）">${fmtHk('mediaSeekBackHotkey', 'ArrowLeft')}</button>
+                      <span class="aw-seek-lbl">快进键</span>
+                      <button type="button" id="aw-sm-media-seek-fwd-rec" class="aw-hotkey-btn" data-aw-mhk-field="mediaSeekFwdHotkey" data-recording="0" title="点击录入快进主键（默认 →）">${fmtHk('mediaSeekFwdHotkey', 'ArrowRight')}</button>
+                    </div>
+                    <div class="aw-seek-unit-bar">
+                      <div class="aw-tray" role="group" aria-label="快进退步进单位">
+                        <button type="button" class="aw-tray-btn" data-aw-seek-unit="frames" data-active="${seekUnit === 'frames' ? '1' : '0'}">按帧</button>
+                        <button type="button" class="aw-tray-btn" data-aw-seek-unit="seconds" data-active="${seekUnit === 'seconds' ? '1' : '0'}">按秒</button>
+                      </div>
+                      <button type="button" class="aw-seek-preset-btn" id="aw-sm-seek-preset-frame" title="填入剪辑逐帧默认：5 / 1 / 30 / 150 帧">逐帧预设</button>
+                      <button type="button" class="aw-seek-preset-btn" id="aw-sm-seek-preset-pot" title="填入 PotPlayer 看片默认：5 / 1 / 30 / 60 秒">PotPlayer 预设</button>
+                    </div>
+                  </div>
+                  <div class="aw-seek-step-grid">
+                    <label class="aw-seek-step-cell">
+                      <span>单按快进退</span>
+                      <div class="aw-seek-input-wrap">
+                        <input type="number" id="aw-sm-seek-base" class="aw-input aw-reactive-ctrl aw-seek-step-input" min="0" max="3600" step="${seekUnit === 'seconds' ? '0.5' : '1'}" value="${s.mediaSeekStepBase ?? 5}" />
+                        <span class="aw-seek-unit-badge">${unitLabel}</span>
+                      </div>
+                    </label>
+                    <label class="aw-seek-step-cell">
+                      <span>Shift + 键</span>
+                      <div class="aw-seek-input-wrap">
+                        <input type="number" id="aw-sm-seek-shift" class="aw-input aw-reactive-ctrl aw-seek-step-input" min="0" max="3600" step="${seekUnit === 'seconds' ? '0.5' : '1'}" value="${s.mediaSeekStepShift ?? 1}" />
+                        <span class="aw-seek-unit-badge">${unitLabel}</span>
+                      </div>
+                    </label>
+                    <label class="aw-seek-step-cell">
+                      <span>Ctrl + 键</span>
+                      <div class="aw-seek-input-wrap">
+                        <input type="number" id="aw-sm-seek-ctrl" class="aw-input aw-reactive-ctrl aw-seek-step-input" min="0" max="3600" step="${seekUnit === 'seconds' ? '0.5' : '1'}" value="${s.mediaSeekStepCtrl ?? 30}" />
+                        <span class="aw-seek-unit-badge">${unitLabel}</span>
+                      </div>
+                    </label>
+                    <label class="aw-seek-step-cell">
+                      <span>Alt + 键</span>
+                      <div class="aw-seek-input-wrap">
+                        <input type="number" id="aw-sm-seek-alt" class="aw-input aw-reactive-ctrl aw-seek-step-input" min="0" max="3600" step="${seekUnit === 'seconds' ? '0.5' : '1'}" value="${s.mediaSeekStepAlt ?? 150}" />
+                        <span class="aw-seek-unit-badge">${unitLabel}</span>
+                      </div>
+                    </label>
+                  </div>
+                  <div class="aw-seek-step-hint">任一档位填 0 即停用该修饰键组合；按帧模式在纯音频文件下自动按 30fps 等效换算。</div>
+
+                  <details class="aw-settings-fold aw-settings-fold-inner" id="aw-sm-more-media-keys" ${moreMediaKeysExpanded ? 'open' : ''}>
+                    <summary>更多音视频快捷键（逐帧步进 / 全屏 / 倍速，按需展开）</summary>
+                    <div class="aw-settings-fold-body">
+                      <div class="aw-aux-keys-grid">
+                        <div class="aw-aux-key-item">
+                          <span>上一帧</span>
+                          <div class="aw-hotkey-ctrl">
+                            <button type="button" id="aw-sm-media-frame-back-rec" class="aw-hotkey-btn" data-aw-mhk-field="mediaFrameBackHotkey" data-recording="0">${fmtHk('mediaFrameBackHotkey', 'Comma')}</button>
+                            <button type="button" class="aw-hotkey-reset" data-aw-mhk-clear="mediaFrameBackHotkey" title="清空禁用">清空</button>
+                          </div>
+                        </div>
+                        <div class="aw-aux-key-item">
+                          <span>下一帧</span>
+                          <div class="aw-hotkey-ctrl">
+                            <button type="button" id="aw-sm-media-frame-fwd-rec" class="aw-hotkey-btn" data-aw-mhk-field="mediaFrameFwdHotkey" data-recording="0">${fmtHk('mediaFrameFwdHotkey', 'Period')}</button>
+                            <button type="button" class="aw-hotkey-reset" data-aw-mhk-clear="mediaFrameFwdHotkey" title="清空禁用">清空</button>
+                          </div>
+                        </div>
+                        <div class="aw-aux-key-item">
+                          <span>切换全屏</span>
+                          <div class="aw-hotkey-ctrl">
+                            <button type="button" id="aw-sm-media-fs-key-rec" class="aw-hotkey-btn" data-aw-mhk-field="mediaFullscreenHotkey" data-recording="0">${fmtHk('mediaFullscreenHotkey', '')}</button>
+                            <button type="button" class="aw-hotkey-reset" data-aw-mhk-clear="mediaFullscreenHotkey" title="清空禁用">清空</button>
+                          </div>
+                        </div>
+                        <div class="aw-aux-key-item">
+                          <span>降低倍速</span>
+                          <div class="aw-hotkey-ctrl">
+                            <button type="button" id="aw-sm-media-spd-down-rec" class="aw-hotkey-btn" data-aw-mhk-field="mediaSpeedDownHotkey" data-recording="0">${fmtHk('mediaSpeedDownHotkey', '')}</button>
+                            <button type="button" class="aw-hotkey-reset" data-aw-mhk-clear="mediaSpeedDownHotkey" title="清空禁用">清空</button>
+                          </div>
+                        </div>
+                        <div class="aw-aux-key-item">
+                          <span>提高倍速</span>
+                          <div class="aw-hotkey-ctrl">
+                            <button type="button" id="aw-sm-media-spd-up-rec" class="aw-hotkey-btn" data-aw-mhk-field="mediaSpeedUpHotkey" data-recording="0">${fmtHk('mediaSpeedUpHotkey', '')}</button>
+                            <button type="button" class="aw-hotkey-reset" data-aw-mhk-clear="mediaSpeedUpHotkey" title="清空禁用">清空</button>
+                          </div>
+                        </div>
+                        <div class="aw-aux-key-item">
+                          <span>恢复 1.0×</span>
+                          <div class="aw-hotkey-ctrl">
+                            <button type="button" id="aw-sm-media-spd-reset-rec" class="aw-hotkey-btn" data-aw-mhk-field="mediaSpeedResetHotkey" data-recording="0">${fmtHk('mediaSpeedResetHotkey', '')}</button>
+                            <button type="button" class="aw-hotkey-reset" data-aw-mhk-clear="mediaSpeedResetHotkey" title="清空禁用">清空</button>
+                          </div>
+                        </div>
+                      </div>
+                      <div style="display:flex;justify-content:flex-end;margin-top:4px">
+                        <button type="button" class="aw-hotkey-reset" id="aw-sm-media-keys-reset-all">恢复全部音视频快捷键默认</button>
+                      </div>
+                    </div>
+                  </details>
+                </div>
+              </div>
+
+              <details class="aw-settings-fold" id="aw-sm-media-adv-fold" ${mediaAdvExpanded ? 'open' : ''}>
+                <summary>视频画布缩放、全屏工具条外观与批注存档（进阶）</summary>
+                <div class="aw-settings-fold-body">
+                  <div class="aw-form-row" id="aw-sm-row-video-wheel-zoom">
+                    <div class="aw-form-label">
+                      <strong>在视频画面上用鼠标滚轮直接缩放</strong>
+                      <span>默认开启，以光标位置为中心无级放大 1×～5×；关闭后仅按住 Ctrl+滚轮时缩放</span>
+                    </div>
+                    <input type="checkbox" id="aw-sm-video-wheel-zoom" class="aw-reactive-ctrl" ${s.videoWheelZoomEnabled !== false ? 'checked' : ''} />
+                  </div>
+                  <div id="aw-sm-fs-strip-adv">
+                    <div class="aw-form-row">
+                      <div class="aw-form-label">
+                        <strong>进入全屏时收起为贴边细条</strong>
+                        <span>默认展开为紧凑全屏工具条；开启后进入全屏先收起为贴边细条，点击再展开</span>
+                      </div>
+                      <input type="checkbox" id="aw-sm-fs-collapsed" class="aw-reactive-ctrl" ${s.videoFullscreenToolbarCollapsed ? 'checked' : ''} />
+                    </div>
+                    <div class="aw-form-row">
+                      <div class="aw-form-label">
+                        <strong>固定全屏工具条</strong>
+                        <span>开启后播放空闲时不降低全屏工具条不透明度；关闭时闲置自动变淡减少干扰</span>
+                      </div>
+                      <input type="checkbox" id="aw-sm-fs-pin" class="aw-reactive-ctrl" ${s.videoFullscreenStripPinned ? 'checked' : ''} />
+                    </div>
+                    <div class="aw-form-row">
+                      <div class="aw-form-label">
+                        <strong>全屏工具条不透明度</strong>
+                        <span>调节展开态全屏工具条的表面不透明度（35%～100%）</span>
+                      </div>
+                      <div class="aw-range-ctrl">
+                        <input type="range" id="aw-sm-fs-opacity" class="aw-reactive-ctrl" min="0.35" max="1" step="0.01" value="${normalizeFsOpacityValue(s.videoFullscreenStripOpacity)}" />
+                        <span class="aw-range-val" id="aw-sm-fs-opacity-val">${Math.round(normalizeFsOpacityValue(s.videoFullscreenStripOpacity) * 100)}%</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="aw-form-row">
+                    <div class="aw-form-label">
+                      <strong>本地音视频批注存档</strong>
+                      <span id="aw-sm-annot-summary">${S.esc(annotSummaryText)}</span>
+                    </div>
+                    ${
+                      currentCallbacks?.onPruneMissingAnnotations
+                        ? '<button type="button" class="aw-ghost-btn" id="aw-sm-prune-missing-annot">清理已删除文件的失效存档</button>'
+                        : '<span class="aw-link-row-badge">自动持久化</span>'
+                    }
+                  </div>
+                </div>
+              </details>
             </div>
           </div>
         `;
       } else {
+        const ffStatus = currentCallbacks?.ffmpegStatus || null;
+        const ffBadge = ffStatus?.downloading
+          ? `下载中 ${Math.round(ffStatus.percent || 0)}%`
+          : ffStatus?.available
+          ? '已就绪'
+          : '未安装';
+        const pluginVerBadge = currentCallbacks?.versionInfo?.version ? `v${currentCallbacks.versionInfo.version}` : '';
+        const hasNewUpdate = Boolean(
+          currentCallbacks?.updateInfo?.ok &&
+            (S.computeUpdateStateClient
+              ? S.computeUpdateStateClient(currentCallbacks.updateInfo, s.ignoredUpdateVersion || '').updateAvailable &&
+                !S.computeUpdateStateClient(currentCallbacks.updateInfo, s.ignoredUpdateVersion || '').isIgnored
+              : currentCallbacks.updateInfo.updateAvailable)
+        );
+        const shouldOpenUpdate = updateFoldExpanded || hasNewUpdate;
+        const shouldOpenFfmpeg = ffmpegFoldExpanded || Boolean(ffStatus?.downloading || (ffStatus && ffStatus.available === false));
         tabBody = `
           ${buildAppearanceStudioHtml(s)}
 
           <div class="aw-settings-group">
-            <div class="aw-settings-group-title">标签组收纳与扫描目录</div>
-            ${
-              cdp !== null
-                ? `<div class="aw-form-row">
-                    <div class="aw-form-label"><strong>原生侧栏连接状态</strong><span>${cdp.connected ? `已连接主窗口（端口 ${cdp.port}）` : '当前未连接调试端口'}</span></div>
-                    ${!cdp.connected && currentCallbacks?.onGenerateLauncher ? '<button type="button" id="aw-sm-launcher" class="aw-ghost-btn">生成调试启动器</button>' : `<span class="aw-link-row-badge">${cdp.connected ? '已在线' : '离线'}</span>`}
-                  </div>`
-                : ''
-            }
+            <div class="aw-settings-group-title">全局文件检索与常用标签收纳</div>
             <div class="aw-form-row">
-              <div class="aw-form-label"><strong>每组保留子文件上限</strong><span>超出后自动清理最早未读且未加锁项</span></div>
-              <input type="number" id="aw-sm-max" class="aw-input" style="width:72px" min="1" max="30" value="${s.maxChildrenPerGroup ?? 6}" />
+              <div class="aw-form-label">
+                <strong>全局文件检索</strong>
+                <span>按文件格式、关键词、工作区与时间范围，跨全部历史对话查找曾经打开或生成的本地文件</span>
+              </div>
+              <button type="button" id="aw-sm-open-file-finder" class="aw-ghost-btn">${S.ICONS.search || ''}<span>打开全局文件检索</span></button>
             </div>
             <div class="aw-form-row">
               <div class="aw-form-label"><strong>原生顶栏自动折叠子标签</strong><span>把子文件收入母页数字徽章，腾出标签栏空间</span></div>
@@ -2359,18 +3293,43 @@
               <div class="aw-form-label"><strong>点击对话文件时不覆盖当前标签页</strong><span>自动保留右侧栏临时预览标签，连续打开多个文件时逐个并列打开</span></div>
               <input type="checkbox" id="aw-sm-preserve-tabs" ${s.preventPreviewTabOverwrite !== false ? 'checked' : ''} />
             </div>
-            <div class="aw-form-row">
-              <div class="aw-form-label"><strong>汇总型文档自动设为母页</strong><span>含 3 个以上本地链接的 Markdown 文档自动建立分组</span></div>
-              <input type="checkbox" id="aw-sm-auto" ${s.autoAnchorSummaryMd ? 'checked' : ''} />
-            </div>
-            <div class="aw-form-row" style="flex-direction:column;align-items:stretch;gap:6px">
-              <div class="aw-form-label"><strong>额外扫描目录（逗号分隔）</strong><span>纳入工作区外的 Obsidian 库等双向链接索引</span></div>
-              <input type="text" id="aw-sm-extra" class="aw-input" value="${S.esc((s.extraScanDirs || []).join(', '))}" placeholder="例如 C:\\Users\\...\\Obsidian 或 /Users/.../Obsidian" />
-            </div>
+            <details class="aw-settings-fold" id="aw-sm-storage-adv-fold" ${storageAdvExpanded ? 'open' : ''}>
+              <summary>子文件上限、母页识别与额外扫描目录（进阶）</summary>
+              <div class="aw-settings-fold-body">
+                ${
+                  cdp !== null
+                    ? `<div class="aw-form-row">
+                        <div class="aw-form-label"><strong>原生侧栏连接状态</strong><span>${cdp.connected ? `已连接主窗口（端口 ${cdp.port}）` : '当前未连接调试端口'}</span></div>
+                        ${!cdp.connected && currentCallbacks?.onGenerateLauncher ? '<button type="button" id="aw-sm-launcher" class="aw-ghost-btn">生成调试启动器</button>' : `<span class="aw-link-row-badge">${cdp.connected ? '已在线' : '离线'}</span>`}
+                      </div>`
+                    : ''
+                }
+                <div class="aw-form-row">
+                  <div class="aw-form-label"><strong>每组保留子文件上限</strong><span>超出后自动清理最早未读且未加锁项</span></div>
+                  <input type="number" id="aw-sm-max" class="aw-input" style="width:72px" min="1" max="30" value="${s.maxChildrenPerGroup ?? 6}" />
+                </div>
+                <div class="aw-form-row">
+                  <div class="aw-form-label"><strong>汇总型文档自动设为母页</strong><span>含 3 个以上本地链接的 Markdown 文档自动建立分组</span></div>
+                  <input type="checkbox" id="aw-sm-auto" ${s.autoAnchorSummaryMd ? 'checked' : ''} />
+                </div>
+                <div class="aw-form-row" style="flex-direction:column;align-items:stretch;gap:6px">
+                  <div class="aw-form-label"><strong>额外扫描目录（逗号分隔）</strong><span>纳入工作区外的 Obsidian 库等双向链接索引</span></div>
+                  <input type="text" id="aw-sm-extra" class="aw-input" value="${S.esc((s.extraScanDirs || []).join(', '))}" placeholder="例如 C:\\Users\\...\\Obsidian 或 /Users/.../Obsidian" />
+                </div>
+              </div>
+            </details>
           </div>
 
-          <div class="aw-settings-group">
-            <div class="aw-settings-group-title">版本更新与 Antigravity 适配</div>
+          <details class="aw-settings-fold aw-settings-group-fold" id="aw-sm-ffmpeg-group" ${shouldOpenFfmpeg ? 'open' : ''}>
+            <summary><span>音视频解码扩展（FFmpeg）</span><span class="aw-link-row-badge">${S.esc(ffBadge)}</span></summary>
+            <div class="aw-settings-fold-body">
+              <div id="aw-sm-ffmpeg-box">${renderFfmpegBoxHtml(currentCallbacks?.ffmpegStatus || null)}</div>
+            </div>
+          </details>
+
+          <details class="aw-settings-fold aw-settings-group-fold" id="aw-sm-update-fold" ${shouldOpenUpdate ? 'open' : ''}>
+            <summary><span>版本更新与 Antigravity 适配</span><span class="aw-link-row-badge">${S.esc(hasNewUpdate ? `发现新版本 v${currentCallbacks.updateInfo.latestVersion}` : pluginVerBadge || '检查更新')}</span></summary>
+            <div class="aw-settings-fold-body">
             ${(() => {
               const pluginVer = currentCallbacks?.versionInfo?.version || '';
               const fallbackRel = currentCallbacks?.versionInfo?.releasesUrl || 'https://github.com/Curelove/agy-anchor-wheel/releases';
@@ -2438,10 +3397,12 @@
                 </div>
               `;
             })()}
-          </div>
+            </div>
+          </details>
 
-          <div class="aw-settings-group">
-            <div class="aw-settings-group-title">最近自动清理的文件（点击恢复）</div>
+          <details class="aw-settings-fold aw-settings-group-fold" id="aw-sm-evicted-fold" ${evictedFoldExpanded ? 'open' : ''}>
+            <summary><span>最近自动清理的文件（点击恢复）</span><span class="aw-link-row-badge">${evicted.length} 项</span></summary>
+            <div class="aw-settings-fold-body">
             ${
               evicted.length
                 ? evicted
@@ -2458,7 +3419,8 @@
                     .join('')
                 : '<div class="aw-link-row-snippet">暂无被自动清理的文件。</div>'
             }
-          </div>
+            </div>
+          </details>
         `;
       }
 
@@ -2466,16 +3428,17 @@
 
       modal.innerHTML = `
         <div class="aw-settings-head">
-          <div style="display:flex;align-items:center;gap:8px;min-width:0">
+          <div class="aw-settings-head-title">
             ${S.ICONS.wheel}
             <span class="aw-popover-title">锚点轮盘设置与交互图解</span>
           </div>
-          <div class="aw-tray" style="flex-wrap:wrap">
+          <div class="aw-tray aw-settings-head-tabs">
             <button type="button" class="aw-tray-btn" data-aw-sm-tab="modes" data-active="${activeTab === 'modes' ? '1' : '0'}">交互模式与图解</button>
-            <button type="button" class="aw-tray-btn" data-aw-sm-tab="categories" data-active="${activeTab === 'categories' ? '1' : '0'}">分类与预览</button>
-            <button type="button" class="aw-tray-btn" data-aw-sm-tab="storage" data-active="${activeTab === 'storage' ? '1' : '0'}">收纳与高级</button>
+            <button type="button" class="aw-tray-btn" data-aw-sm-tab="categories" data-active="${activeTab === 'categories' ? '1' : '0'}">轮盘分类</button>
+            <button type="button" class="aw-tray-btn" data-aw-sm-tab="preview" data-active="${activeTab === 'preview' ? '1' : '0'}">内容预览</button>
+            <button type="button" class="aw-tray-btn" data-aw-sm-tab="storage" data-active="${activeTab === 'storage' ? '1' : '0'}">外观与高级</button>
           </div>
-          <button type="button" class="aw-tray-btn" id="aw-sm-close" title="关闭">${S.ICONS.close}</button>
+          <button type="button" class="aw-tray-btn aw-settings-close-btn" id="aw-sm-close" title="关闭">${S.ICONS.close}</button>
         </div>
         <div class="aw-settings-body">${tabBody}</div>
         <div class="aw-settings-foot">
@@ -2520,7 +3483,10 @@
 
       modal.querySelectorAll('.aw-reactive-ctrl').forEach((ctrl) => {
         if (ctrl.closest('.aw-rule-list')) return; // bound by bindRuleRowEvents
-        const evtName = ctrl.tagName === 'INPUT' && (ctrl.type === 'text' || ctrl.type === 'number') ? 'input' : 'change';
+        const evtName =
+          ctrl.tagName === 'INPUT' && (ctrl.type === 'text' || ctrl.type === 'number' || ctrl.type === 'range')
+            ? 'input'
+            : 'change';
         ctrl.addEventListener(evtName, () => {
           stopHotkeyRecording(modal);
           syncDraftFromDom(modal);
@@ -2551,6 +3517,167 @@
         updateLiveGuides(modal);
       });
 
+      // Generalized media hotkey recorders (Play/Pause, Seek Back/Fwd, Frame Back/Fwd, Fullscreen, Speed)
+      modal.querySelectorAll('[data-aw-mhk-field]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          syncDraftFromDom(modal);
+          const field = btn.getAttribute('data-aw-mhk-field') || 'mediaPlayPauseHotkey';
+          if (isRecordingMediaHotkey && recordingMediaKeyTarget === field) {
+            stopHotkeyRecording(modal);
+          } else {
+            stopHotkeyRecording(modal);
+            isRecordingMediaHotkey = true;
+            recordingMediaKeyTarget = field;
+            updateLiveGuides(modal);
+          }
+        });
+      });
+
+      modal.querySelectorAll('[data-aw-mhk-reset]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          stopHotkeyRecording(modal);
+          const field = btn.getAttribute('data-aw-mhk-reset');
+          const fm = field ? MEDIA_HOTKEY_FIELDS[field] : null;
+          if (draft && fm) draft[field] = fm.def;
+          updateLiveGuides(modal);
+        });
+      });
+
+      modal.querySelectorAll('[data-aw-mhk-clear]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          stopHotkeyRecording(modal);
+          const field = btn.getAttribute('data-aw-mhk-clear');
+          if (draft && field && MEDIA_HOTKEY_FIELDS[field]) draft[field] = '';
+          updateLiveGuides(modal);
+        });
+      });
+
+      const syncSeekInputsFromDraft = () => {
+        if (!draft) return;
+        const map = {
+          '#aw-sm-seek-base': draft.mediaSeekStepBase,
+          '#aw-sm-seek-shift': draft.mediaSeekStepShift,
+          '#aw-sm-seek-ctrl': draft.mediaSeekStepCtrl,
+          '#aw-sm-seek-alt': draft.mediaSeekStepAlt,
+        };
+        for (const [sel, v] of Object.entries(map)) {
+          const inp = modal.querySelector(sel);
+          if (inp) inp.value = String(v ?? 0);
+        }
+      };
+
+      modal.querySelectorAll('[data-aw-seek-unit]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          stopHotkeyRecording(modal);
+          syncDraftFromDom(modal);
+          const unit = btn.getAttribute('data-aw-seek-unit') === 'seconds' ? 'seconds' : 'frames';
+          if (draft && draft.mediaSeekUnit !== unit) {
+            draft.mediaSeekUnit = unit;
+            // Smart default suggestion when switching between frames & seconds if still at previous preset values
+            if (unit === 'seconds' && draft.mediaSeekStepBase === 5 && draft.mediaSeekStepAlt === 150) {
+              draft.mediaSeekStepBase = 5;
+              draft.mediaSeekStepShift = 1;
+              draft.mediaSeekStepCtrl = 30;
+              draft.mediaSeekStepAlt = 60;
+              syncSeekInputsFromDraft();
+            } else if (unit === 'frames' && draft.mediaSeekStepBase === 5 && draft.mediaSeekStepAlt === 60) {
+              draft.mediaSeekStepBase = 5;
+              draft.mediaSeekStepShift = 1;
+              draft.mediaSeekStepCtrl = 30;
+              draft.mediaSeekStepAlt = 150;
+              syncSeekInputsFromDraft();
+            }
+          }
+          updateLiveGuides(modal);
+        });
+      });
+
+      modal.querySelector('#aw-sm-seek-preset-frame')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        stopHotkeyRecording(modal);
+        if (!draft) return;
+        draft.mediaSeekUnit = 'frames';
+        draft.mediaSeekBackHotkey = 'ArrowLeft';
+        draft.mediaSeekFwdHotkey = 'ArrowRight';
+        draft.mediaSeekStepBase = 5;
+        draft.mediaSeekStepShift = 1;
+        draft.mediaSeekStepCtrl = 30;
+        draft.mediaSeekStepAlt = 150;
+        syncSeekInputsFromDraft();
+        updateLiveGuides(modal);
+      });
+
+      modal.querySelector('#aw-sm-seek-preset-pot')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        stopHotkeyRecording(modal);
+        if (!draft) return;
+        draft.mediaSeekUnit = 'seconds';
+        draft.mediaSeekBackHotkey = 'ArrowLeft';
+        draft.mediaSeekFwdHotkey = 'ArrowRight';
+        draft.mediaSeekStepBase = 5;
+        draft.mediaSeekStepShift = 1;
+        draft.mediaSeekStepCtrl = 30;
+        draft.mediaSeekStepAlt = 60;
+        draft.mediaFrameBackHotkey = 'D';
+        draft.mediaFrameFwdHotkey = 'F';
+        syncSeekInputsFromDraft();
+        updateLiveGuides(modal);
+      });
+
+      modal.querySelector('#aw-sm-media-keys-reset-all')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        stopHotkeyRecording(modal);
+        if (!draft) return;
+        for (const [k, fm] of Object.entries(MEDIA_HOTKEY_FIELDS)) {
+          draft[k] = fm.def;
+        }
+        draft.mediaSeekUnit = 'frames';
+        draft.mediaSeekStepBase = 5;
+        draft.mediaSeekStepShift = 1;
+        draft.mediaSeekStepCtrl = 30;
+        draft.mediaSeekStepAlt = 150;
+        syncSeekInputsFromDraft();
+        updateLiveGuides(modal);
+      });
+
+      modal.querySelector('#aw-sm-prune-missing-annot')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!currentCallbacks?.onPruneMissingAnnotations) return;
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const res = await currentCallbacks.onPruneMissingAnnotations();
+          const removed = Number(res?.removedCount || 0);
+          const sumEl = modal.querySelector('#aw-sm-annot-summary');
+          if (sumEl) {
+            sumEl.textContent = removed > 0 ? `已清理 ${removed} 份已删除文件的失效存档` : '当前没有需要清理的失效存档';
+          }
+          if (currentCallbacks?.onListAnnotations) {
+            const listRes = await currentCallbacks.onListAnnotations().catch(() => null);
+            if (listRes?.ok && Array.isArray(listRes.records)) {
+              savedAnnotSummary = {
+                total: listRes.records.length,
+                pending: listRes.records.filter((r) => r.pendingCount > 0).length,
+                missing: listRes.records.filter((r) => !r.fileExists).length,
+              };
+            }
+          }
+        } catch {} finally {
+          btn.disabled = false;
+        }
+      });
+
+      modal.querySelector('#aw-sm-open-file-finder')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const cb = currentCallbacks?.onOpenFileFinder;
+        close();
+        cb?.();
+      });
+
       modal.querySelectorAll('[data-aw-tab-action]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -2576,6 +3703,27 @@
 
       modal.querySelector('#aw-sm-adv-trigger')?.addEventListener('toggle', (e) => {
         advTriggerExpanded = Boolean(e.currentTarget?.open);
+      });
+      modal.querySelector('#aw-sm-more-media-keys')?.addEventListener('toggle', (e) => {
+        moreMediaKeysExpanded = Boolean(e.currentTarget?.open);
+      });
+      modal.querySelector('#aw-sm-media-adv-fold')?.addEventListener('toggle', (e) => {
+        mediaAdvExpanded = Boolean(e.currentTarget?.open);
+      });
+      modal.querySelector('#aw-sm-doc-adv-fold')?.addEventListener('toggle', (e) => {
+        docAdvExpanded = Boolean(e.currentTarget?.open);
+      });
+      modal.querySelector('#aw-sm-storage-adv-fold')?.addEventListener('toggle', (e) => {
+        storageAdvExpanded = Boolean(e.currentTarget?.open);
+      });
+      modal.querySelector('#aw-sm-ffmpeg-group')?.addEventListener('toggle', (e) => {
+        ffmpegFoldExpanded = Boolean(e.currentTarget?.open);
+      });
+      modal.querySelector('#aw-sm-update-fold')?.addEventListener('toggle', (e) => {
+        updateFoldExpanded = Boolean(e.currentTarget?.open);
+      });
+      modal.querySelector('#aw-sm-evicted-fold')?.addEventListener('toggle', (e) => {
+        evictedFoldExpanded = Boolean(e.currentTarget?.open);
       });
 
       modal.querySelectorAll('.aw-layout-slot-sel[data-aw-layout-slot]').forEach((sel) => {
@@ -2618,7 +3766,23 @@
 
       if (activeTab === 'categories') {
         bindRuleRowEvents(modal);
+        bindPresetBarEvents(modal);
       }
+
+      modal.querySelector('#aw-sm-reset-rules')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        syncDraftFromDom(modal);
+        const defs = Array.isArray(S.DEFAULT_CATEGORY_RULES) ? S.DEFAULT_CATEGORY_RULES : [];
+        editingRules = defs.map((r) => ({
+          id: r.id,
+          label: r.label,
+          extensionsRaw: (r.extensions || []).join(', '),
+        }));
+        const compiled = compileValidRulesFromEditing();
+        if (compiled.length && draft) draft.categoryRules = compiled;
+        setPresetFeedback('已重置为默认四分类草稿，点底部「保存并应用」生效', '', modal);
+        renderCategoryRulesDom(modal, { focusLast: false });
+      });
 
       modal.querySelectorAll('[data-aw-sm-tab]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
@@ -2705,6 +3869,33 @@
         const payload = {
           ...draft,
           theme: draft.theme || 'auto',
+          explicitThemePanelScope: draft.explicitThemePanelScope === 'full_panel' ? 'full_panel' : 'controls_only',
+          videoWheelZoomEnabled: draft.videoWheelZoomEnabled !== false,
+          videoFullscreenStripSide: normalizeFsSideValue(draft.videoFullscreenStripSide, draft.videoFullscreenControlMode),
+          videoFullscreenControlMode: normalizeFsModeFromSide(
+            normalizeFsSideValue(draft.videoFullscreenStripSide, draft.videoFullscreenControlMode)
+          ),
+          videoFullscreenStripOffset: normalizeFsOffsetValue(draft.videoFullscreenStripOffset),
+          videoFullscreenToolbarCollapsed: Boolean(draft.videoFullscreenToolbarCollapsed),
+          videoFullscreenStripPinned: Boolean(draft.videoFullscreenStripPinned),
+          videoFullscreenStripOpacity: normalizeFsOpacityValue(draft.videoFullscreenStripOpacity),
+          mediaShortcutsEnabled: draft.mediaShortcutsEnabled !== false,
+          mediaPlayPauseHotkey: typeof draft.mediaPlayPauseHotkey === 'string' ? draft.mediaPlayPauseHotkey : 'Space',
+          mediaAuxShortcutsEnabled: draft.mediaAuxShortcutsEnabled !== false,
+          mediaSeekBackHotkey: typeof draft.mediaSeekBackHotkey === 'string' ? draft.mediaSeekBackHotkey : 'ArrowLeft',
+          mediaSeekFwdHotkey: typeof draft.mediaSeekFwdHotkey === 'string' ? draft.mediaSeekFwdHotkey : 'ArrowRight',
+          mediaSeekUnit: draft.mediaSeekUnit === 'seconds' ? 'seconds' : 'frames',
+          mediaSeekStepBase: Math.max(0, Number(draft.mediaSeekStepBase ?? 5) || 0),
+          mediaSeekStepShift: Math.max(0, Number(draft.mediaSeekStepShift ?? 1) || 0),
+          mediaSeekStepCtrl: Math.max(0, Number(draft.mediaSeekStepCtrl ?? 30) || 0),
+          mediaSeekStepAlt: Math.max(0, Number(draft.mediaSeekStepAlt ?? 150) || 0),
+          mediaFrameBackHotkey: typeof draft.mediaFrameBackHotkey === 'string' ? draft.mediaFrameBackHotkey : 'Comma',
+          mediaFrameFwdHotkey: typeof draft.mediaFrameFwdHotkey === 'string' ? draft.mediaFrameFwdHotkey : 'Period',
+          mediaFullscreenHotkey: typeof draft.mediaFullscreenHotkey === 'string' ? draft.mediaFullscreenHotkey : '',
+          mediaSpeedDownHotkey: typeof draft.mediaSpeedDownHotkey === 'string' ? draft.mediaSpeedDownHotkey : '',
+          mediaSpeedUpHotkey: typeof draft.mediaSpeedUpHotkey === 'string' ? draft.mediaSpeedUpHotkey : '',
+          mediaSpeedResetHotkey: typeof draft.mediaSpeedResetHotkey === 'string' ? draft.mediaSpeedResetHotkey : '',
+          uiClickMotionEnabled: Boolean(draft.uiClickMotionEnabled),
           wheelDynamicEffect: draft.wheelDynamicEffect,
           wheelMotionLevelByTheme: { ...draft.wheelMotionLevelByTheme },
           wheelMotionLevel: currentThemeLevel(draft),
@@ -2718,6 +3909,14 @@
 
       if (activeTab === 'storage') {
         bindAppearanceStudio(modal);
+        bindFfmpegBoxEvents(modal);
+      }
+      if (draft?.uiClickMotionEnabled) {
+        modal.setAttribute('data-aw-click-motion', '1');
+        backdropEl?.setAttribute?.('data-aw-click-motion', '1');
+      } else {
+        modal.removeAttribute('data-aw-click-motion');
+        backdropEl?.removeAttribute?.('data-aw-click-motion');
       }
       enhanceSelects(modal, { themeHost: backdropEl });
     }
@@ -2730,6 +3929,7 @@
       compatInfo = null,
       hostDiag = null,
       updateInfo = null,
+      ffmpegStatus = null,
       initialTab = 'modes',
       initialFocusChannel = 'middle',
       focusUpdateSection = false,
@@ -2739,14 +3939,32 @@
       onGenerateLauncher,
       onCheckUpdate,
       onIgnoreUpdate,
+      onGetFfmpegStatus,
+      onDownloadFfmpeg,
+      onCancelFfmpegDownload,
+      onRemoveFfmpeg,
+      onOpenFileFinder,
+      onListAnnotations,
+      onPruneMissingAnnotations,
     }) {
       close();
       activeTab = initialTab || 'modes';
       activeCatPreview = 'bilateral';
       focusChannel = initialFocusChannel === 'tab' ? 'tab' : 'middle';
       advTriggerExpanded = false;
+      moreMediaKeysExpanded = false;
+      mediaAdvExpanded = false;
+      docAdvExpanded = false;
+      storageAdvExpanded = false;
+      ffmpegFoldExpanded = false;
+      updateFoldExpanded = Boolean(focusUpdateSection);
+      evictedFoldExpanded = false;
+      savedAnnotSummary = null;
       isRecordingHotkey = false;
+      isRecordingMediaHotkey = false;
+      recordingMediaKeyTarget = '';
       clearHotkeyFeedback();
+      clearPresetFeedback();
       initialSavedTheme = settings?.theme || options.theme || 'auto';
       const sanitizedRules = S.sanitizeRulesClient(settings?.categoryRules).map((r) => ({ ...r, extensions: [...r.extensions] }));
       editingRules = sanitizedRules.map((r) => ({
@@ -2757,6 +3975,33 @@
       const soundwaveByTheme = normalizeDraftSoundwaveByTheme(settings, doc.defaultView);
       draft = {
         ...settings,
+        explicitThemePanelScope: settings?.explicitThemePanelScope === 'full_panel' ? 'full_panel' : 'controls_only',
+        videoWheelZoomEnabled: settings?.videoWheelZoomEnabled !== false,
+        videoFullscreenStripSide: normalizeFsSideValue(settings?.videoFullscreenStripSide, settings?.videoFullscreenControlMode),
+        videoFullscreenControlMode: normalizeFsModeFromSide(
+          normalizeFsSideValue(settings?.videoFullscreenStripSide, settings?.videoFullscreenControlMode)
+        ),
+        videoFullscreenStripOffset: normalizeFsOffsetValue(settings?.videoFullscreenStripOffset),
+        videoFullscreenToolbarCollapsed: Boolean(settings?.videoFullscreenToolbarCollapsed),
+        videoFullscreenStripPinned: Boolean(settings?.videoFullscreenStripPinned),
+        videoFullscreenStripOpacity: normalizeFsOpacityValue(settings?.videoFullscreenStripOpacity),
+        mediaShortcutsEnabled: settings?.mediaShortcutsEnabled !== false,
+        mediaPlayPauseHotkey: typeof settings?.mediaPlayPauseHotkey === 'string' ? settings.mediaPlayPauseHotkey : 'Space',
+        mediaAuxShortcutsEnabled: settings?.mediaAuxShortcutsEnabled !== false,
+        mediaSeekBackHotkey: typeof settings?.mediaSeekBackHotkey === 'string' ? settings.mediaSeekBackHotkey : 'ArrowLeft',
+        mediaSeekFwdHotkey: typeof settings?.mediaSeekFwdHotkey === 'string' ? settings.mediaSeekFwdHotkey : 'ArrowRight',
+        mediaSeekUnit: settings?.mediaSeekUnit === 'seconds' ? 'seconds' : 'frames',
+        mediaSeekStepBase: settings?.mediaSeekStepBase !== undefined ? Math.max(0, Number(settings.mediaSeekStepBase) || 0) : 5,
+        mediaSeekStepShift: settings?.mediaSeekStepShift !== undefined ? Math.max(0, Number(settings.mediaSeekStepShift) || 0) : 1,
+        mediaSeekStepCtrl: settings?.mediaSeekStepCtrl !== undefined ? Math.max(0, Number(settings.mediaSeekStepCtrl) || 0) : 30,
+        mediaSeekStepAlt: settings?.mediaSeekStepAlt !== undefined ? Math.max(0, Number(settings.mediaSeekStepAlt) || 0) : 150,
+        mediaFrameBackHotkey: typeof settings?.mediaFrameBackHotkey === 'string' ? settings.mediaFrameBackHotkey : 'Comma',
+        mediaFrameFwdHotkey: typeof settings?.mediaFrameFwdHotkey === 'string' ? settings.mediaFrameFwdHotkey : 'Period',
+        mediaFullscreenHotkey: typeof settings?.mediaFullscreenHotkey === 'string' ? settings.mediaFullscreenHotkey : '',
+        mediaSpeedDownHotkey: typeof settings?.mediaSpeedDownHotkey === 'string' ? settings.mediaSpeedDownHotkey : '',
+        mediaSpeedUpHotkey: typeof settings?.mediaSpeedUpHotkey === 'string' ? settings.mediaSpeedUpHotkey : '',
+        mediaSpeedResetHotkey: typeof settings?.mediaSpeedResetHotkey === 'string' ? settings.mediaSpeedResetHotkey : '',
+        uiClickMotionEnabled: Boolean(settings?.uiClickMotionEnabled),
         categoryRules: sanitizedRules,
         extraScanDirs: [...(settings?.extraScanDirs || [])],
         mainChatLayoutSlots: normalizeDraftLayoutSlots(settings?.mainChatLayoutSlots),
@@ -2773,13 +4018,41 @@
         compatInfo,
         hostDiag,
         updateInfo,
+        ffmpegStatus,
         resolveHostTheme,
         onSave,
         onRestoreEvicted,
         onGenerateLauncher,
         onCheckUpdate,
         onIgnoreUpdate,
+        onGetFfmpegStatus,
+        onDownloadFfmpeg,
+        onCancelFfmpegDownload,
+        onRemoveFfmpeg,
+        onOpenFileFinder,
+        onListAnnotations,
+        onPruneMissingAnnotations,
       };
+
+      if (typeof onListAnnotations === 'function') {
+        void Promise.resolve(onListAnnotations())
+          .then((res) => {
+            if (!backdropEl || !res?.ok || !Array.isArray(res.records)) return;
+            savedAnnotSummary = {
+              total: res.records.length,
+              pending: res.records.filter((r) => r.pendingCount > 0).length,
+              missing: res.records.filter((r) => !r.fileExists).length,
+            };
+            const sumEl = backdropEl.querySelector('#aw-sm-annot-summary');
+            if (sumEl) {
+              sumEl.textContent =
+                savedAnnotSummary.total > 0
+                  ? `已保存 ${savedAnnotSummary.total} 个文件（其中 ${savedAnnotSummary.pending} 个含待发批注${savedAnnotSummary.missing > 0 ? ` · ${savedAnnotSummary.missing} 个原文件已移除` : ''}）`
+                  : '当前暂无本地批注存档';
+            }
+          })
+          .catch(() => {});
+      }
 
       backdropEl = S.markNode(doc.createElement('div'));
       backdropEl.className = 'aw-settings-backdrop';
@@ -2792,7 +4065,7 @@
       modal.className = 'aw-settings-modal';
       modal.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (isRecordingHotkey && !e.target?.closest?.('#aw-sm-hotkey-rec')) {
+        if ((isRecordingHotkey || isRecordingMediaHotkey || recordingMediaKeyTarget) && !e.target?.closest?.('.aw-hotkey-btn')) {
           stopHotkeyRecording(modal);
         }
       });
@@ -2812,6 +4085,12 @@
       open,
       close,
       isOpen: () => Boolean(backdropEl),
+      updateFfmpegStatus(nextSt) {
+        if (!backdropEl || !currentCallbacks || !nextSt) return;
+        currentCallbacks.ffmpegStatus = nextSt;
+        const modal = backdropEl.querySelector('.aw-settings-modal');
+        if (modal) refreshFfmpegCardDom(modal);
+      },
     };
   }
 

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFileSync } from './atomic_fs.mjs';
 import { resolveSafeReadPath, resolveSafeWritePath } from './security.mjs';
 
 export const SUPPORTED_ENCODINGS = Object.freeze([
@@ -249,7 +250,8 @@ export function decodeBuffer(rawBuffer, overrideEncoding = '', { truncated = fal
   }
 
   let decodeTarget = buf;
-  if (requested === 'utf-8-bom' || (requested === 'utf-8' && buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf)) {
+  const hasUtf8BomBytes = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+  if (hasUtf8BomBytes && (requested === 'utf-8-bom' || requested === 'utf-8')) {
     decodeTarget = buf.subarray(3);
   }
   if (truncated && (requested === 'utf-8' || requested === 'utf-8-bom')) {
@@ -291,7 +293,7 @@ export function inspectFileEncoding(rawPath, { maxBytes = 4 * 1024 * 1024, overr
       const fd = fs.openSync(safe.filePath, 'r');
       try {
         const headLen = Math.min(safe.stat.size, 256 * 1024);
-        const headBuf = Buffer.allocUnsafe(headLen);
+        const headBuf = Buffer.alloc(headLen);
         const bytesRead = fs.readSync(fd, headBuf, 0, headLen, 0);
         const decoded = decodeBuffer(headBuf.subarray(0, bytesRead), overrideEncoding, { truncated: true });
         return {
@@ -337,30 +339,29 @@ export function convertFileToUtf8(rawPath, sourceEncoding = '') {
 
   const backupPath = `${safe.filePath}.bak.encoding`;
   try {
-    if (!fs.existsSync(backupPath)) {
-      fs.writeFileSync(backupPath, rawBuf);
+    let existingBakStat = null;
+    try {
+      existingBakStat = fs.lstatSync(backupPath);
+    } catch (statErr) {
+      if (statErr?.code !== 'ENOENT') throw statErr;
+    }
+    if (existingBakStat) {
+      if (existingBakStat.isSymbolicLink() || !existingBakStat.isFile()) {
+        return { ok: false, error: 'Refusing to use symlink or non-regular encoding backup target' };
+      }
+    } else {
+      // Exclusive creation (`wx`) prevents following dangling symlinks or racing symlink replacement.
+      fs.writeFileSync(backupPath, rawBuf, { flag: 'wx', mode: 0o600 });
     }
   } catch (err) {
     return { ok: false, error: `Failed to write encoding backup: ${err?.message || err}` };
   }
 
-  const dir = path.dirname(safe.filePath);
-  const base = path.basename(safe.filePath);
-  const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(5).toString('hex')}.tmp`);
+  const existingMode = process.platform === 'win32' ? 0o666 : (safe.stat.mode & 0o777) || 0o644;
   try {
-    fs.writeFileSync(tmpPath, decoded.text, 'utf8');
-    fs.renameSync(tmpPath, safe.filePath);
+    atomicWriteFileSync(safe.filePath, decoded.text, { encoding: 'utf8', mode: existingMode });
   } catch (err) {
-    try { fs.unlinkSync(tmpPath); } catch {}
-    if (process.platform === 'win32') {
-      try {
-        fs.writeFileSync(safe.filePath, decoded.text, 'utf8');
-      } catch (winErr) {
-        return { ok: false, error: String(winErr?.message || winErr) };
-      }
-    } else {
-      return { ok: false, error: String(err?.message || err) };
-    }
+    return { ok: false, error: `原子写入 UTF-8 失败（原文件已保留未损坏）：${String(err?.message || err)}` };
   }
 
   return {

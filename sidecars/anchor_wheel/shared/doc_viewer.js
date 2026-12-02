@@ -35,17 +35,23 @@
       '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>',
     speed:
       '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
+    pin:
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
     up:
       '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>',
     down:
       '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
     close:
       '<svg class="aw-icon" style="width:13px;height:13px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    check:
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
   });
 
   const COMPOUND_ARCHIVE_RE = /\.(?:tar\.gz|tar\.xz|tar\.bz2|tar\.zst)$/i;
   const VIDEO_MEDIA_EXT_RE =
     /\.(?:mp4|m4v|mov|qt|mkv|webm|avi|flv|f4v|wmv|asf|ts|mts|m2ts|mpg|mpeg|m2v|ogv|3gp|3g2|rmvb|rm|vob|mxf|divx)$/i;
+  const AUDIO_MEDIA_EXT_RE =
+    /\.(?:mp3|wav|ogg|m4a|flac|aac|opus|wma|aiff|aif)$/i;
   const AUTO_BINARY_EXT_RE =
     /\.(?:docx|docm|dotx|doc|xlsx|xlsm|xltx|xls|pptx|ppsx|potx|ppt|odt|ods|odp|rtf|epub|sqlite|sqlite3|db|zip|tar|tgz|7z|rar|glb|ttf|otf|woff|woff2|pdf|psd|psb|aep|prproj|ai|mogrt|indd)$/i;
   const PREFER_WHEN_RAW_EXT_RE = /\.(?:ipynb|eml|stl|obj|aepx|prtextstyle|sesx)$/i;
@@ -74,6 +80,19 @@
         ext,
         badge: ext.toUpperCase(),
         isVideo: true,
+        isMedia: true,
+        autoRender: true,
+        preferWhenRawCode: false,
+        optionalTable: false,
+        isBinaryDoc: true,
+      };
+    }
+    if (AUDIO_MEDIA_EXT_RE.test(p)) {
+      return {
+        ext,
+        badge: ext.toUpperCase(),
+        isAudio: true,
+        isMedia: true,
         autoRender: true,
         preferWhenRawCode: false,
         optionalTable: false,
@@ -204,10 +223,10 @@
   }
 
   // ── Zero-WebGL 60fps Studio Clay 3D Mesh Canvas ────────────────────────────
-  function mountInteractive3dCanvas(hostEl, meshData, doc) {
+  function mountInteractive3dCanvas(hostEl, meshData, doc, { isMotionEnabled = null } = {}) {
     if (!hostEl || !meshData?.positions?.length || !meshData?.indices?.length) {
       hostEl.innerHTML = '<p class="aw-doc-empty-msg">三维网格为空。</p>';
-      return { destroy() {}, resetView() {}, toggleWireframe() { return false; } };
+      return { destroy() {}, resetView() {}, toggleWireframe() { return false; }, getCameraState: () => ({ yaw: 0.62, pitch: 0.38, zoom: 1.0, resetting: false }) };
     }
     const win = doc.defaultView || window;
     const wrap = mark(doc.createElement('div'));
@@ -254,9 +273,60 @@
     let zoom = 1.0;
     let wireframe = false;
     let rafId = 0;
+    let resetRafId = 0;
     let dragging = false;
     let lastX = 0;
     let lastY = 0;
+
+    const cancelResetAnim = () => {
+      if (resetRafId) {
+        try { (win.cancelAnimationFrame || clearTimeout)(resetRafId); } catch {}
+        resetRafId = 0;
+      }
+    };
+
+    const runResetView = ({ animated = false } = {}) => {
+      cancelResetAnim();
+      const targetYaw = 0.62;
+      const targetPitch = 0.38;
+      const targetZoom = 1.0;
+      const delta = Math.abs(yaw - targetYaw) + Math.abs(pitch - targetPitch) + Math.abs(zoom - targetZoom);
+      if (!animated || delta < 0.002 || typeof win.requestAnimationFrame !== 'function') {
+        yaw = targetYaw;
+        pitch = targetPitch;
+        zoom = targetZoom;
+        scheduleDraw();
+        return;
+      }
+      const sYaw = yaw;
+      const sPitch = pitch;
+      const sZoom = zoom;
+      const nowFn = () => (win.performance?.now ? win.performance.now() : Date.now());
+      const startMs = nowFn();
+      const durMs = 320;
+      const tick = () => {
+        if (!canvas.isConnected) {
+          resetRafId = 0;
+          return;
+        }
+        const p = Math.min(1, Math.max(0, (nowFn() - startMs) / durMs));
+        const ease = 1 - Math.pow(1 - p, 3);
+        yaw = sYaw + (targetYaw - sYaw) * ease;
+        pitch = sPitch + (targetPitch - sPitch) * ease;
+        zoom = sZoom + (targetZoom - sZoom) * ease;
+        draw();
+        if (p < 1) {
+          resetRafId = win.requestAnimationFrame(tick);
+        } else {
+          resetRafId = 0;
+          yaw = targetYaw;
+          pitch = targetPitch;
+          zoom = targetZoom;
+          draw();
+        }
+      };
+      resetRafId = win.requestAnimationFrame(tick);
+    };
 
     const scheduleDraw = () => {
       if (rafId) return;
@@ -377,6 +447,7 @@
 
     canvas.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
+      cancelResetAnim();
       dragging = true;
       lastX = e.clientX;
       lastY = e.clientY;
@@ -396,11 +467,11 @@
     canvas.addEventListener('pointerup', endDrag);
     canvas.addEventListener('pointercancel', endDrag);
     canvas.addEventListener('dblclick', () => {
-      yaw = 0.62; pitch = 0.38; zoom = 1.0;
-      scheduleDraw();
+      runResetView({ animated: typeof isMotionEnabled === 'function' ? Boolean(isMotionEnabled()) : false });
     });
     canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
+      cancelResetAnim();
       zoom = Math.max(0.35, Math.min(4.2, zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
       scheduleDraw();
     }, { passive: false });
@@ -413,16 +484,19 @@
     scheduleDraw();
 
     return {
-      resetView() {
-        yaw = 0.62; pitch = 0.38; zoom = 1.0;
-        scheduleDraw();
+      resetView(resetOpts) {
+        runResetView(resetOpts || {});
       },
       toggleWireframe() {
         wireframe = !wireframe;
         scheduleDraw();
         return wireframe;
       },
+      getCameraState() {
+        return { yaw, pitch, zoom, resetting: Boolean(resetRafId) };
+      },
       destroy() {
+        cancelResetAnim();
         if (rafId && win.cancelAnimationFrame) win.cancelAnimationFrame(rafId);
         ro?.disconnect?.();
       },
@@ -477,246 +551,24 @@
     };
   }
 
-  // ── Universal Side-Pane Video Player (`format === 'video'`) ────────────────
-  function formatTimeClock(sec) {
-    const n = Number(sec || 0);
-    if (!Number.isFinite(n) || n < 0) return '0:00';
-    const total = Math.floor(n);
-    const h = Math.floor(total / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    const pad = (v) => String(v).padStart(2, '0');
-    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
-  }
-
-  function mountVideoPlayerView(hostEl, initialData, doc, opts, ownedBlobUrls) {
-    let curData = initialData;
-    let pollTimer = null;
-    let disposed = false;
-    let triedBlobFallback = false;
-    let playbackRate = 1;
-    let loopOn = false;
-    let videoEl = null;
-
-    const clearPoll = () => {
-      if (pollTimer) {
-        clearTimeout(pollTimer);
-        pollTimer = null;
-      }
-    };
-
-    const renderMetaBar = (d) => {
-      const vm = d?.videoMeta || {};
-      const chips = [];
-      if (vm.width && vm.height) chips.push(`${vm.width} × ${vm.height}`);
-      if (vm.durationText) chips.push(vm.durationText);
-      if (vm.fps) chips.push(`${vm.fps} fps`);
-      if (vm.videoCodec) chips.push(`视频 ${vm.videoCodec.toUpperCase()}${vm.pixFmt ? ` (${vm.pixFmt})` : ''}`);
-      if (vm.audioCodec) chips.push(`音频 ${vm.audioCodec.toUpperCase()}`);
-      if (d?.strategyReason) chips.push(d.strategyReason);
-      return chips.length
-        ? `<div class="aw-video-meta-strip">${chips.map((c) => `<span>${esc(c)}</span>`).join('<span class="aw-video-meta-dot">·</span>')}</div>`
-        : '';
-    };
-
-    const renderFallbackCard = (reasonText) => {
-      const posterHtml = curData?.posterDataUrl
-        ? `<img class="aw-video-poster-img" src="${curData.posterDataUrl}" alt="${esc(curData.title || '')}" />`
-        : '';
-      hostEl.innerHTML = `
-        <div class="aw-video-stage">
-          <div class="aw-video-fallback">
-            ${posterHtml}
-            <div class="aw-video-fallback-title">无法在内置播放器中直接解码此视频</div>
-            <div class="aw-video-fallback-msg">${esc(reasonText || '该视频编码暂不受内置浏览器解码器支持。')}</div>
-            <div class="aw-video-fallback-actions">
-              ${opts.onOpenExternal ? '<button type="button" class="aw-primary-btn" data-aw-vid-ext="1">使用系统播放器打开</button>' : ''}
-              ${opts.onPollVideoReady ? '<button type="button" class="aw-ghost-btn" data-aw-vid-retry="1">重新检测</button>' : ''}
-            </div>
-          </div>
-          ${renderMetaBar(curData)}
-        </div>
-      `;
-      hostEl.querySelector('[data-aw-vid-ext]')?.addEventListener('click', () => opts.onOpenExternal?.(curData.path));
-      hostEl.querySelector('[data-aw-vid-retry]')?.addEventListener('click', () => {
-        triedBlobFallback = false;
-        void pollOnce();
-      });
-    };
-
-    const tryBlobFallbackOrError = async (errMsg) => {
-      if (disposed) return;
-      if (!triedBlobFallback && curData?.canInlineBlob && typeof opts.onReadMediaBlob === 'function') {
-        triedBlobFallback = true;
-        try {
-          const blobRes = await opts.onReadMediaBlob(curData.path, curData.strategy);
-          if (disposed) return;
-          if (blobRes?.ok && blobRes.base64) {
-            const url = base64ToBlobUrl(doc, blobRes.base64, blobRes.mime || 'video/mp4');
-            if (url && videoEl) {
-              ownedBlobUrls.push(url);
-              videoEl.src = url;
-              videoEl.load();
-              return;
-            }
-          }
-        } catch {}
-      }
-      renderFallbackCard(errMsg);
-    };
-
-    const renderReadyPlayer = (d, startOffsetSec = 0) => {
-      curData = d;
-      const isLive = d.strategy === 'transcode_live';
-      const baseSrc = d.streamUrl || d.relStreamUrl || '';
-      const src =
-        isLive && startOffsetSec > 0
-          ? `${baseSrc}${baseSrc.includes('?') ? '&' : '?'}start=${encodeURIComponent(String(Math.floor(startOffsetSec)))}`
-          : baseSrc;
-      const dur = Number(d.videoMeta?.duration || 0);
-
-      hostEl.innerHTML = `
-        <div class="aw-video-stage">
-          <div class="aw-video-frame" data-aw-wheel-passthrough="1">
-            <video class="aw-video-el" controls playsinline preload="metadata" ${d.posterDataUrl ? `poster="${d.posterDataUrl}"` : ''}></video>
-          </div>
-          ${
-            isLive && dur > 0
-              ? `<div class="aw-video-live-seek">
-                  <span class="aw-video-live-label">长视频流定位</span>
-                  <input type="range" class="aw-video-seek-range" min="0" max="${Math.floor(dur)}" value="${Math.floor(startOffsetSec)}" step="5" />
-                  <span class="aw-video-live-time">${formatTimeClock(startOffsetSec)} / ${formatTimeClock(dur)}</span>
-                </div>`
-              : ''
-          }
-          ${renderMetaBar(d)}
-        </div>
-      `;
-
-      videoEl = hostEl.querySelector('video.aw-video-el');
-      if (videoEl) {
-        videoEl.playbackRate = playbackRate;
-        videoEl.loop = loopOn;
-        if (src) videoEl.src = src;
-
-        videoEl.addEventListener('error', () => {
-          const code = videoEl?.error?.code;
-          const hint =
-            !d.ffmpegAvailable
-              ? '本机未检测到 ffmpeg，无法自动转码该编码格式；可安装 ffmpeg 或使用系统播放器打开。'
-              : code === 4
-              ? '当前视频编码或容器不受内置解码器支持，请使用系统播放器打开。'
-              : '视频流加载失败，请重试或使用系统播放器打开。';
-          void tryBlobFallbackOrError(hint);
-        });
-
-        videoEl.addEventListener('loadedmetadata', () => {
-          if (disposed || !videoEl) return;
-          // Audio-only black screen detection (e.g., HEVC/ProRes inside direct fallback when ffmpeg missing)
-          if (videoEl.videoWidth === 0 && videoEl.videoHeight === 0 && d.videoMeta?.width > 0) {
-            const hint = d.ffmpegAvailable
-              ? '内置解码器未能解出视频画面，请点击下方使用系统播放器打开。'
-              : '视频音轨可识别但画面编码不受浏览器原生支持（例如 HEVC / ProRes）；安装本机 ffmpeg 后可自动转码播放。';
-            void tryBlobFallbackOrError(hint);
-          }
-        });
-      }
-
-      const rangeEl = hostEl.querySelector('.aw-video-seek-range');
-      const timeEl = hostEl.querySelector('.aw-video-live-time');
-      if (rangeEl && timeEl) {
-        rangeEl.addEventListener('input', () => {
-          timeEl.textContent = `${formatTimeClock(Number(rangeEl.value))} / ${formatTimeClock(dur)}`;
-        });
-        rangeEl.addEventListener('change', () => {
-          const sec = Number(rangeEl.value || 0);
-          renderReadyPlayer(curData, sec);
-        });
-      }
-    };
-
-    const renderPreparingView = (d) => {
-      curData = d;
-      const posterHtml = d.posterDataUrl
-        ? `<img class="aw-video-poster-img" src="${d.posterDataUrl}" alt="${esc(d.title || '')}" />`
-        : '';
-      hostEl.innerHTML = `
-        <div class="aw-video-stage">
-          <div class="aw-video-preparing">
-            ${posterHtml}
-            <div class="aw-video-prep-pill">
-              <span class="aw-video-spinner" aria-hidden="true"></span>
-              <span>正在${esc(d.strategyReason || '准备侧边栏兼容视频流')}...</span>
-            </div>
-          </div>
-          ${renderMetaBar(d)}
-        </div>
-      `;
-    };
-
-    const pollOnce = async () => {
-      if (disposed || typeof opts.onPollVideoReady !== 'function') return;
-      try {
-        const next = await opts.onPollVideoReady(curData.path);
-        if (disposed) return;
-        if (!next || !next.ok) {
-          renderFallbackCard(next?.error || '视频准备失败');
-          return;
-        }
-        if (next.failedError) {
-          renderFallbackCard(`转码准备失败：${next.failedError}`);
-          return;
-        }
-        if (next.ready) {
-          renderReadyPlayer(next, 0);
-          return;
-        }
-        renderPreparingView(next);
-        pollTimer = setTimeout(() => void pollOnce(), 550);
-      } catch (err) {
-        if (!disposed) renderFallbackCard(String(err?.message || err));
-      }
-    };
-
-    if (curData?.failedError) {
-      renderFallbackCard(`转码准备失败：${curData.failedError}`);
-    } else if (curData?.preparing && !curData?.ready) {
-      renderPreparingView(curData);
-      pollTimer = setTimeout(() => void pollOnce(), 500);
-    } else {
-      renderReadyPlayer(curData, 0);
+  function resolveMediaStudio() {
+    if (typeof globalThis !== 'undefined' && globalThis.AnchorWheelMediaStudio) {
+      return globalThis.AnchorWheelMediaStudio;
     }
-
-    return {
-      setRate(nextRate) {
-        playbackRate = nextRate;
-        if (videoEl) videoEl.playbackRate = playbackRate;
-      },
-      setLoop(nextLoop) {
-        loopOn = Boolean(nextLoop);
-        if (videoEl) videoEl.loop = loopOn;
-      },
-      destroy() {
-        disposed = true;
-        clearPoll();
-        if (videoEl) {
-          try {
-            videoEl.pause();
-            videoEl.removeAttribute('src');
-            videoEl.load();
-          } catch {}
-          videoEl = null;
-        }
-      },
-    };
+    if (typeof module !== 'undefined' && module.exports) {
+      try {
+        return require('./media_studio.js');
+      } catch {}
+    }
+    return null;
   }
 
   /**
    * Mounts a complete native-aligned document viewer into `mountEl`.
-   * Returns `{ destroy(), getScrollEl(), setPaperMode() }`.
+   * Returns `{ destroy(), getScrollEl(), setPaperMode(), getMediaController() }`.
    */
   function mountDocumentViewer(mountEl, docData, opts = {}) {
-    if (!mountEl || !docData) return { destroy() {}, getScrollEl: () => null };
+    if (!mountEl || !docData) return { destroy() {}, getScrollEl: () => null, getMediaController: () => null };
     const doc = mountEl.ownerDocument || document;
     const win = doc.defaultView || window;
     const format = String(docData.format || '');
@@ -728,6 +580,8 @@
     const isModel3d = format === 'model3d';
     const isFont = format === 'font';
     const isVideo = format === 'video';
+    const isAudio = format === 'audio';
+    const isMedia = isVideo || isAudio;
     const hasSections = Array.isArray(docData.sections) && docData.sections.length > 0;
     const outline = Array.isArray(docData.outline) ? docData.outline : [];
     const warnings = Array.isArray(docData.warnings) ? docData.warnings : [];
@@ -736,6 +590,7 @@
     const compactChrome = Boolean(opts.compactChrome);
 
     let paperMode = supportsPaper && Boolean(opts.paperMode);
+    let mediaAlwaysPlugin = Boolean(opts.mediaAlwaysPlugin);
     let hiresActive = false;
     let hiresLoading = false;
     let hiresCache = null;
@@ -748,10 +603,7 @@
     const ownedBlobUrls = [];
     let meshController = null;
     let fontController = null;
-    let videoController = null;
-    const SPEED_STEPS = [1, 1.25, 1.5, 2, 0.5];
-    let speedStepIdx = 0;
-    let videoLoopEnabled = false;
+    let mediaController = null;
 
     mountEl.innerHTML = '';
 
@@ -762,9 +614,10 @@
 
     const statsLabel = esc(docData.meta?.statsLabel || '');
     const titleStr = esc(docData.title || '');
-    const canOutline = outline.length > 0 && !isSpreadsheet && !isEpub && !isVideo;
-    const canCopy = Boolean(docData.plainText) && !isModel3d && !isFont && !isPdf && !isVideo;
-    const canFind = !isPdf && !isModel3d && !isFont && !isVideo;
+    const canOutline = outline.length > 0 && !isSpreadsheet && !isEpub && !isMedia;
+    const canCopy = Boolean(docData.plainText) && !isModel3d && !isFont && !isPdf && !isMedia;
+    const canFind = !isPdf && !isModel3d && !isFont && !isMedia;
+    const canToggleMediaAlways = isMedia && typeof opts.onToggleMediaAlwaysPlugin === 'function';
 
     // Official Antigravity Chrome: flat hairline bar, zero colored pills, inline sheet tabs when applicable
     const leftMetaHtml = isSpreadsheet && hasSections
@@ -804,10 +657,10 @@
           ${supportsPaper ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="paper" data-active="${paperMode ? '1' : '0'}" title="切换平铺底色或 A4 白纸外观">${VIEWER_ICONS.paper}<span class="aw-doc-btn-txt">纸面</span></button>` : ''}
           ${supportsHiRes ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="hires" data-active="0" title="调用本机演示引擎在后台无窗生成 1:1 幻灯片画面">${VIEWER_ICONS.hires}<span class="aw-doc-btn-txt">本机精绘</span></button>` : ''}
           ${isModel3d ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="wire" data-active="0" title="切换实体光影或网格线框">${VIEWER_ICONS.wire}<span class="aw-doc-btn-txt">线框</span></button><button type="button" class="aw-doc-act-btn" data-aw-doc-act="reset3d" title="重置相机视角">${VIEWER_ICONS.reset}<span class="aw-doc-btn-txt">归位</span></button>` : ''}
-          ${isVideo ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="vspeed" title="循环切换倍速播放">${VIEWER_ICONS.speed}<span class="aw-doc-btn-txt aw-vspeed-txt">1.0×</span></button><button type="button" class="aw-doc-act-btn" data-aw-doc-act="vloop" data-active="0" title="开启或关闭循环播放">${VIEWER_ICONS.loop}<span class="aw-doc-btn-txt">循环</span></button>` : ''}
+          ${canToggleMediaAlways ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="media-always" data-active="${mediaAlwaysPlugin ? '1' : '0'}" title="开启后以后打开音频或视频始终默认进入插件预览">${VIEWER_ICONS.pin}<span class="aw-doc-btn-txt">${mediaAlwaysPlugin ? '已默认插件预览' : '默认插件预览'}</span></button>` : ''}
           ${canCopy ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="copy" title="复制纯文本内容">${VIEWER_ICONS.copy}<span class="aw-doc-btn-txt">复制</span></button>` : ''}
           ${opts.onOpenExternal ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="external" title="使用系统默认应用打开">${VIEWER_ICONS.external}<span class="aw-doc-btn-txt">打开</span></button>` : ''}
-          ${opts.onSwitchToRaw ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="raw" title="${esc(opts.rawLabel || '切换至原生视图')}">${VIEWER_ICONS.code}<span class="aw-doc-btn-txt">${esc(opts.rawLabel || '原生视图')}</span></button>` : ''}
+          ${opts.onSwitchToRaw ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="raw" title="${esc(opts.rawLabel || '切换至官方预览')}">${VIEWER_ICONS.code}<span class="aw-doc-btn-txt">${esc(opts.rawLabel || '官方预览')}</span></button>` : ''}
         </div>
       </div>
 
@@ -862,6 +715,71 @@
     const sheetFilterEl = shell.querySelector('.aw-doc-sheet-filter');
     const epubSelectEl = shell.querySelector('.aw-doc-epub-select');
 
+    let outlineAnimToken = 0;
+    let findAnimToken = 0;
+    let copyResetTimer = null;
+
+    function isClickMotionActive() {
+      try {
+        if (win?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return false;
+      } catch {}
+      return Boolean(
+        shell.closest?.('[data-aw-click-motion="1"]') ||
+          doc.documentElement?.getAttribute?.('data-aw-click-motion') === '1' ||
+          doc.body?.getAttribute?.('data-aw-click-motion') === '1'
+      );
+    }
+
+    function triggerShortFx(el, attrName, attrVal = '1', durationMs = 280) {
+      if (!el || !isClickMotionActive()) return;
+      el.removeAttribute(attrName);
+      try { void el.offsetWidth; } catch {}
+      el.setAttribute(attrName, attrVal);
+      if (el.__awFxTimers && el.__awFxTimers[attrName]) {
+        clearTimeout(el.__awFxTimers[attrName]);
+      }
+      el.__awFxTimers = el.__awFxTimers || {};
+      el.__awFxTimers[attrName] = setTimeout(() => {
+        try { el.removeAttribute(attrName); } catch {}
+      }, durationMs);
+    }
+
+    function copyPlainTextReliable(text) {
+      if (win?.navigator?.clipboard?.writeText) {
+        return win.navigator.clipboard.writeText(text).then(
+          () => true,
+          () => {
+            try {
+              const ta = doc.createElement('textarea');
+              ta.value = text;
+              ta.setAttribute('readonly', 'readonly');
+              ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+              doc.body.appendChild(ta);
+              ta.select();
+              const ok = doc.execCommand?.('copy') !== false;
+              ta.remove();
+              return ok;
+            } catch {
+              return false;
+            }
+          }
+        );
+      }
+      try {
+        const ta = doc.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', 'readonly');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+        doc.body.appendChild(ta);
+        ta.select();
+        const ok = doc.execCommand?.('copy') !== false;
+        ta.remove();
+        return Promise.resolve(ok);
+      } catch {
+        return Promise.resolve(false);
+      }
+    }
+
     function resolvePdfFrameSrc() {
       if (docData.pdfBase64) {
         const blobUrl = base64ToBlobUrl(doc, docData.pdfBase64, 'application/pdf');
@@ -879,12 +797,19 @@
       meshController = null;
       fontController?.destroy?.();
       fontController = null;
-      videoController?.destroy?.();
-      videoController = null;
+      mediaController?.destroy?.();
+      mediaController = null;
 
-      if (isVideo) {
-        canvasEl.className = 'aw-doc-canvas aw-doc-canvas-video';
-        videoController = mountVideoPlayerView(canvasEl, docData, doc, opts, ownedBlobUrls);
+      if (isMedia) {
+        canvasEl.className = isAudio
+          ? 'aw-doc-canvas aw-doc-canvas-media aw-doc-canvas-audio'
+          : 'aw-doc-canvas aw-doc-canvas-media aw-doc-canvas-video';
+        const MediaStudio = resolveMediaStudio();
+        if (MediaStudio?.mountMediaStudio) {
+          mediaController = MediaStudio.mountMediaStudio(canvasEl, docData, doc, opts, ownedBlobUrls);
+        } else {
+          canvasEl.innerHTML = '<p class="aw-doc-empty-msg">影音预览模块已完成本地更新，请在左侧插件管理面板将「锚点轮盘」关闭再开启一次即可生效。</p>';
+        }
         return;
       }
 
@@ -899,7 +824,9 @@
 
       if (isModel3d) {
         canvasEl.className = 'aw-doc-canvas aw-doc-canvas-3d';
-        meshController = mountInteractive3dCanvas(canvasEl, docData.meshData, doc);
+        meshController = mountInteractive3dCanvas(canvasEl, docData.meshData, doc, {
+          isMotionEnabled: isClickMotionActive,
+        });
         return;
       }
 
@@ -1008,6 +935,7 @@
       findIdx = ((nextIndex % findHits.length) + findHits.length) % findHits.length;
       const curHit = findHits[findIdx];
       curHit.setAttribute('data-current', '1');
+      triggerShortFx(curHit, 'data-aw-hit-pulse', '1', 360);
       curHit.scrollIntoView({ behavior: 'smooth', block: 'center' });
       updateFindStatus();
     }
@@ -1025,9 +953,16 @@
     function toggleFindBar(forceState) {
       if (!findBarEl) return;
       findOpen = typeof forceState === 'boolean' ? forceState : !findOpen;
-      findBarEl.hidden = !findOpen;
+      const myToken = ++findAnimToken;
       shell.querySelector('[data-aw-doc-act="find"]')?.setAttribute('data-active', findOpen ? '1' : '0');
       if (findOpen) {
+        findBarEl.removeAttribute('data-aw-bar-out');
+        findBarEl.hidden = false;
+        if (isClickMotionActive()) {
+          findBarEl.removeAttribute('data-aw-bar-in');
+          try { void findBarEl.offsetWidth; } catch {}
+          findBarEl.setAttribute('data-aw-bar-in', '1');
+        }
         findInputEl?.focus();
         findInputEl?.select();
       } else {
@@ -1035,14 +970,52 @@
         findHits = [];
         findIdx = -1;
         updateFindStatus();
+        if (isClickMotionActive() && !findBarEl.hidden) {
+          findBarEl.removeAttribute('data-aw-bar-in');
+          findBarEl.removeAttribute('data-aw-bar-out');
+          try { void findBarEl.offsetWidth; } catch {}
+          findBarEl.setAttribute('data-aw-bar-out', '1');
+          setTimeout(() => {
+            if (findAnimToken !== myToken || findOpen) return;
+            findBarEl.removeAttribute('data-aw-bar-out');
+            findBarEl.hidden = true;
+          }, 170);
+        } else {
+          findBarEl.removeAttribute('data-aw-bar-in');
+          findBarEl.removeAttribute('data-aw-bar-out');
+          findBarEl.hidden = true;
+        }
       }
     }
 
     function toggleOutline(forceState) {
       if (!outlineEl) return;
       outlineOpen = typeof forceState === 'boolean' ? forceState : !outlineOpen;
-      outlineEl.hidden = !outlineOpen;
+      const myToken = ++outlineAnimToken;
       shell.querySelector('[data-aw-doc-act="outline"]')?.setAttribute('data-active', outlineOpen ? '1' : '0');
+      if (outlineOpen) {
+        outlineEl.removeAttribute('data-aw-slide-out');
+        outlineEl.hidden = false;
+        if (isClickMotionActive()) {
+          outlineEl.removeAttribute('data-aw-slide-in');
+          try { void outlineEl.offsetWidth; } catch {}
+          outlineEl.setAttribute('data-aw-slide-in', '1');
+        }
+      } else if (isClickMotionActive() && !outlineEl.hidden) {
+        outlineEl.removeAttribute('data-aw-slide-in');
+        outlineEl.removeAttribute('data-aw-slide-out');
+        try { void outlineEl.offsetWidth; } catch {}
+        outlineEl.setAttribute('data-aw-slide-out', '1');
+        setTimeout(() => {
+          if (outlineAnimToken !== myToken || outlineOpen) return;
+          outlineEl.removeAttribute('data-aw-slide-out');
+          outlineEl.hidden = true;
+        }, 190);
+      } else {
+        outlineEl.removeAttribute('data-aw-slide-in');
+        outlineEl.removeAttribute('data-aw-slide-out');
+        outlineEl.hidden = true;
+      }
     }
 
     // Toolbar actions
@@ -1064,6 +1037,7 @@
       shell.setAttribute('data-aw-paper', paperMode ? '1' : '0');
       const btn = e.currentTarget;
       btn.setAttribute('data-active', paperMode ? '1' : '0');
+      triggerShortFx(canvasEl, 'data-aw-paper-fx', paperMode ? 'on' : 'off', 260);
       opts.onTogglePaperMode?.(paperMode);
     });
     shell.querySelector('[data-aw-doc-act="hires"]')?.addEventListener('click', async (e) => {
@@ -1076,6 +1050,7 @@
         btn.setAttribute('data-active', '0');
         if (lbl) lbl.textContent = '本机精绘';
         renderActiveBody();
+        triggerShortFx(canvasEl, 'data-aw-hires-fade', '1', 260);
         return;
       }
       if (hiresCache) {
@@ -1083,6 +1058,7 @@
         btn.setAttribute('data-active', '1');
         if (lbl) lbl.textContent = '矢量画布';
         renderActiveBody();
+        triggerShortFx(canvasEl, 'data-aw-hires-fade', '1', 260);
         return;
       }
       hiresLoading = true;
@@ -1096,6 +1072,7 @@
           btn.setAttribute('data-active', '1');
           if (lbl) lbl.textContent = '矢量画布';
           renderActiveBody();
+          triggerShortFx(canvasEl, 'data-aw-hires-fade', '1', 260);
         } else {
           if (lbl) lbl.textContent = '本机精绘';
           opts.onNotify?.(res?.error || '本机未检测到可用演示引擎');
@@ -1110,37 +1087,41 @@
       if (!meshController) return;
       const nextWire = meshController.toggleWireframe();
       e.currentTarget.setAttribute('data-active', nextWire ? '1' : '0');
+      triggerShortFx(e.currentTarget, 'data-aw-wire-fx', '1', 260);
+      triggerShortFx(canvasEl?.querySelector?.('.aw-3d-stage'), 'data-aw-wire-fx', '1', 280);
     });
     shell.querySelector('[data-aw-doc-act="reset3d"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      meshController?.resetView?.();
+      triggerShortFx(e.currentTarget, 'data-aw-spin-fx', '1', 340);
+      meshController?.resetView?.({ animated: isClickMotionActive() });
     });
-    shell.querySelector('[data-aw-doc-act="vspeed"]')?.addEventListener('click', (e) => {
+    shell.querySelector('[data-aw-doc-act="media-always"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      speedStepIdx = (speedStepIdx + 1) % SPEED_STEPS.length;
-      const rate = SPEED_STEPS[speedStepIdx];
-      videoController?.setRate?.(rate);
-      const lbl = e.currentTarget.querySelector('.aw-vspeed-txt');
-      if (lbl) lbl.textContent = `${rate.toFixed(rate % 1 === 0 ? 1 : rate === 1.25 ? 2 : 1)}×`;
-      e.currentTarget.setAttribute('data-active', rate !== 1 ? '1' : '0');
-    });
-    shell.querySelector('[data-aw-doc-act="vloop"]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      videoLoopEnabled = !videoLoopEnabled;
-      videoController?.setLoop?.(videoLoopEnabled);
-      e.currentTarget.setAttribute('data-active', videoLoopEnabled ? '1' : '0');
+      mediaAlwaysPlugin = !mediaAlwaysPlugin;
+      const btn = e.currentTarget;
+      btn.setAttribute('data-active', mediaAlwaysPlugin ? '1' : '0');
+      triggerShortFx(btn, 'data-aw-pin-fx', mediaAlwaysPlugin ? 'on' : 'off', 260);
+      const lbl = btn.querySelector('.aw-doc-btn-txt');
+      if (lbl) lbl.textContent = mediaAlwaysPlugin ? '已默认插件预览' : '默认插件预览';
+      opts.onToggleMediaAlwaysPlugin?.(mediaAlwaysPlugin);
     });
     shell.querySelector('[data-aw-doc-act="copy"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       const btn = e.currentTarget;
-      const lbl = btn.querySelector('.aw-doc-btn-txt');
       const text = docData.plainText || '';
-      if (text && win?.navigator?.clipboard?.writeText) {
-        void win.navigator.clipboard.writeText(text).then(() => {
-          if (lbl) lbl.textContent = '已复制';
-          setTimeout(() => { if (lbl) lbl.textContent = '复制'; }, 1400);
-        });
-      }
+      if (!text) return;
+      void copyPlainTextReliable(text).then((ok) => {
+        if (!ok || !btn.isConnected) return;
+        clearTimeout(copyResetTimer);
+        if (!btn.dataset.awOrigHtml) btn.dataset.awOrigHtml = btn.innerHTML;
+        btn.innerHTML = `${VIEWER_ICONS.check}<span class="aw-doc-btn-txt">已复制</span>`;
+        triggerShortFx(btn, 'data-aw-checked-fx', '1', 360);
+        copyResetTimer = setTimeout(() => {
+          copyResetTimer = null;
+          if (!btn.isConnected) return;
+          if (btn.dataset.awOrigHtml) btn.innerHTML = btn.dataset.awOrigHtml;
+        }, 1400);
+      });
     });
     shell.querySelector('[data-aw-doc-act="external"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1177,6 +1158,7 @@
           t2.setAttribute('data-active', Number(t2.getAttribute('data-aw-sec-idx')) === activeSectionIdx ? '1' : '0');
         }
         renderActiveBody();
+        triggerShortFx(canvasEl, 'data-aw-sheet-in', '1', 240);
         if (scrollEl) scrollEl.scrollTop = 0;
       });
     }
@@ -1214,6 +1196,7 @@
           activeSectionIdx = nextIdx;
           updateEpubControls();
           renderActiveBody();
+          triggerShortFx(canvasEl, 'data-aw-page-turn', delta > 0 ? 'next' : 'prev', 260);
           if (scrollEl) scrollEl.scrollTop = 0;
         }
       });
@@ -1221,9 +1204,11 @@
     epubSelectEl?.addEventListener('change', (e) => {
       const nextIdx = Number(e.currentTarget.value);
       if (Number.isFinite(nextIdx) && nextIdx !== activeSectionIdx) {
+        const dir = nextIdx > activeSectionIdx ? 'next' : 'prev';
         activeSectionIdx = nextIdx;
         updateEpubControls();
         renderActiveBody();
+        triggerShortFx(canvasEl, 'data-aw-page-turn', dir, 260);
         if (scrollEl) scrollEl.scrollTop = 0;
       }
     });
@@ -1244,8 +1229,14 @@
         toggleFindBar(false);
       }
     });
-    shell.querySelector('[data-aw-find-nav="prev"]')?.addEventListener('click', () => focusFindHit(findIdx - 1));
-    shell.querySelector('[data-aw-find-nav="next"]')?.addEventListener('click', () => focusFindHit(findIdx + 1));
+    shell.querySelector('[data-aw-find-nav="prev"]')?.addEventListener('click', (e) => {
+      triggerShortFx(e.currentTarget, 'data-aw-v-nudge', 'up', 220);
+      focusFindHit(findIdx - 1);
+    });
+    shell.querySelector('[data-aw-find-nav="next"]')?.addEventListener('click', (e) => {
+      triggerShortFx(e.currentTarget, 'data-aw-v-nudge', 'down', 220);
+      focusFindHit(findIdx + 1);
+    });
     shell.querySelector('[data-aw-find-nav="close"]')?.addEventListener('click', () => toggleFindBar(false));
 
     renderActiveBody();
@@ -1253,6 +1244,8 @@
 
     return {
       getScrollEl: () => scrollEl,
+      getMediaController: () => mediaController,
+      getMeshController: () => meshController,
       setPaperMode: (next) => {
         if (!supportsPaper) return;
         paperMode = Boolean(next);
@@ -1262,10 +1255,11 @@
       },
       destroy() {
         clearTimeout(findTimer);
+        clearTimeout(copyResetTimer);
         epubCustomSelect?.destroy?.();
         meshController?.destroy?.();
         fontController?.destroy?.();
-        videoController?.destroy?.();
+        mediaController?.destroy?.();
         for (const u of ownedBlobUrls) {
           try { win?.URL?.revokeObjectURL?.(u); } catch {}
         }

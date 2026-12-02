@@ -2,6 +2,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import zlib from 'node:zlib';
 import { startServer } from '../sidecars/anchor_wheel/main.mjs';
 import { detectMediaBinaries } from '../sidecars/anchor_wheel/backend/video_service.mjs';
@@ -99,7 +101,8 @@ class AuditCdp {
     ws.addEventListener('message', (ev) => {
       const msg = JSON.parse(ev.data);
       if (msg.method === 'Runtime.exceptionThrown') {
-        this.errors.push(msg.params?.exceptionDetails?.text || 'Uncaught exception');
+        const d = msg.params?.exceptionDetails;
+        this.errors.push(d?.exception?.description || d?.text || 'Uncaught exception');
       } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
         this.errors.push(msg.params.args?.map((a) => a.value || a.description).join(' ') || 'console.error');
       }
@@ -358,22 +361,58 @@ async function runAudit() {
     'utf8'
   );
 
-  // Real .mov clip for v0.10.0 video player visual audit (generated via local ffmpeg when present)
+  // Real .wav & .mov & portrait .mp4 clips for Media Studio visual audit (generated via local ffmpeg when present)
   let sampleMov = null;
+  let samplePortraitMp4 = null;
+  let sampleWav = null;
   const mediaBins = detectMediaBinaries();
   if (mediaBins.ffmpegBin) {
+    sampleWav = path.join(wsDir, '对话配音采样.wav');
+    // Organic stereo voice-like waveform: dynamic modulated phrasing + 0.75s breath pause + stereo crescendo + peak
+    execFileSync(
+      mediaBins.ffmpegBin,
+      [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', "aevalsrc='0.78*sin(2*PI*330*t)*(0.5+0.5*sin(2*PI*3.1*t))*exp(-0.22*t)|0.52*sin(2*PI*495*t)*(0.5+0.5*cos(2*PI*2.4*t))*exp(-0.18*t)':s=48000:d=2.2",
+        '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo:d=0.78',
+        '-f', 'lavfi', '-i', "aevalsrc='0.96*sin(2*PI*260*t)*(0.55+0.45*sin(2*PI*4.5*t))|0.82*sin(2*PI*390*t)*(0.5+0.5*sin(2*PI*3.2*t))':s=48000:d=2.4",
+        '-f', 'lavfi', '-i', "aevalsrc='0.44*sin(2*PI*440*t)*exp(-1.4*t)|0.64*sin(2*PI*554*t)*exp(-1.2*t)':s=48000:d=1.2",
+        '-filter_complex', '[0:a][1:a][2:a][3:a]concat=n=4:v=0:a=1[out]',
+        '-map', '[out]', '-c:a', 'pcm_s16le',
+        sampleWav,
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 15000 }
+    );
+
     sampleMov = path.join(wsDir, '分镜预览样片_prores.mov');
     execFileSync(
       mediaBins.ffmpegBin,
       [
-        '-y',
-        '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=24:duration=2',
-        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=24:duration=3.2',
+        '-i', sampleWav,
+        '-shortest',
         '-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le',
         '-c:a', 'pcm_s16le',
         sampleMov,
       ],
-      { stdio: 'ignore', windowsHide: true, timeout: 15000 }
+      { stdio: 'ignore', windowsHide: true, timeout: 20000 }
+    );
+
+    samplePortraitMp4 = path.join(wsDir, '竖屏镜头样片_1080x1920.mp4');
+    execFileSync(
+      mediaBins.ffmpegBin,
+      [
+        '-y', '-hide_banner', '-loglevel', 'error',
+        '-f', 'lavfi', '-i', 'testsrc2=size=1080x1920:rate=30:duration=2.6',
+        '-i', sampleWav,
+        '-shortest',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart',
+        '-c:a', 'aac', '-b:a', '96k',
+        samplePortraitMp4,
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 25000 }
     );
   }
 
@@ -397,6 +436,8 @@ async function runAudit() {
       `| 架构设计 | [architecture_notes.md](${archMd}) | 模块职责拆分 |`,
       `| 声画规范 | [audio_sync.md](${notesMd}) | 节拍对齐检查 |`,
       `| 历史日志 | [legacy_log_gbk.txt](${gbkFile}) | GBK 编码日志样本 |`,
+      ...(sampleWav ? [`| 配音采样 | [对话配音采样.wav](${sampleWav}) | 声学波形台与悬停微波形 |`] : []),
+      ...(sampleMov ? [`| 分镜样片 | [分镜预览样片_prores.mov](${sampleMov}) | ProRes Alpha 监看样片 |`] : []),
       `| 预览图0 | [preview_card.svg](${svgFile}) | 矢量预览样本 |`,
       ...extraPngs.map((ep, i) => `| 分镜${i + 1} | [frame_0${i + 1}.svg](${ep}) | 序列帧 ${i + 1} |`),
       `| 已删除项 | [ghost_missing.md](${path.join(wsDir, 'ghost_missing.md')}) | 测试失效链接标红 |`,
@@ -408,6 +449,60 @@ async function runAudit() {
     'utf8'
   );
 
+  // Build fixture SQLite DB for Global File Finder visual audit
+  const auditDbPath = path.join(tmpRoot, 'audit_conversation_summaries.db');
+  const auditDb = new DatabaseSync(auditDbPath);
+  auditDb.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      title TEXT,
+      preview TEXT,
+      step_count INTEGER,
+      last_modified_time TEXT,
+      workspace_uris TEXT
+    );
+    CREATE TABLE conversations_fts (
+      conversation_id TEXT,
+      chunk_index INTEGER,
+      last_modified_time INTEGER,
+      last_step_created_at INTEGER,
+      title TEXT,
+      workspace TEXT,
+      project TEXT,
+      user_body TEXT,
+      agent_body TEXT
+    );
+  `);
+  const wsUriArr = JSON.stringify([pathToFileURL(wsDir).href]);
+  const insS = auditDb.prepare(
+    'INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris) VALUES (?, ?, ?, ?, ?, ?)'
+  );
+  insS.run(
+    'aaaa1111-2222-3333-4444-555566667777',
+    '三期视频批注与无遮挡预览验收',
+    [samplePortraitMp4, sampleMov, sampleWav].filter(Boolean).join(' '),
+    18,
+    new Date(Date.now() - 18 * 60 * 1000).toISOString(),
+    wsUriArr
+  );
+  insS.run(
+    'bbbb1111-2222-3333-4444-555566667777',
+    '课堂汇报演示与三维白模检查',
+    `${samplePptx} ${sampleObj} ${svgFile}`,
+    11,
+    new Date(Date.now() - 5 * 3600 * 1000).toISOString(),
+    wsUriArr
+  );
+  insS.run(
+    'cccc1111-2222-3333-4444-555566667777',
+    '渲染脚本与历史编码修复',
+    `${pyFile} ${archMd} ${gbkFile}`,
+    9,
+    new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString(),
+    wsUriArr
+  );
+  auditDb.close();
+
   const inst = await startServer({
     standalone: true,
     noCdp: true,
@@ -416,6 +511,7 @@ async function runAudit() {
     dataDir,
     workspaceRoots: [wsDir],
     brainDir,
+    fileSearchOptions: { dbPath: auditDbPath, brainDir },
   });
 
   let browserProc = null;
@@ -428,8 +524,13 @@ async function runAudit() {
       [
         '--headless=new',
         '--disable-gpu',
+        '--disable-extensions',
+        '--disable-component-extensions-with-background-pages',
+        '--disable-sync',
         '--no-first-run',
         '--no-default-browser-check',
+        '--disable-default-apps',
+        `--explicitly-allowed-ports=${inst.port}`,
         '--remote-debugging-port=0',
         `--user-data-dir=${profileDir}`,
         'about:blank',
@@ -666,13 +767,68 @@ async function runAudit() {
     const overflowIpynb = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
     await cdp.screenshot(path.join(outDir, '19_1100_alabaster_ipynb.png'));
 
-    // 11. v0.10.0 MOV ProRes Video Preview (1100px Obsidian + 390px Crystal) & Floating Update Push Card
+    // 11. Media Studio Visual Audit (Audio Waveform Deck + Video Director Monitor + Hover Audio Preview + Settings)
     let overflowMovWide = 0;
     let overflowMovNarrow = 0;
+    let overflowAudioWide = 0;
+    let overflowAudioNarrow = 0;
     let movVideoWidth = 0;
-    if (sampleMov) {
-      await cdp.setViewport(1100, 860);
+
+    if (sampleWav) {
+      // 11a. 1440px Obsidian Audio Waveform Deck (Mirror + A-B loop chip + markers + mid playhead)
+      await cdp.setViewport(1440, 940);
       await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'obsidian')`);
+      await cdp.evalAsync(`window.__awWorkbench.openFile(${JSON.stringify(sampleWav)}, { inNewTab: true })`);
+      await new Promise((r) => setTimeout(r, 450));
+      await cdp.evalAsync(`(() => {
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        const aud = document.querySelector('audio.aw-audio-el');
+        if (aud) { try { aud.currentTime = 2.65; } catch {} }
+        mc?.setLoopRange?.(1.15, 4.35);
+        document.querySelector('[data-aw-media-act="marker"]')?.click();
+        if (aud) { try { aud.currentTime = 4.95; } catch {} }
+        document.querySelector('[data-aw-media-act="marker"]')?.click();
+        if (aud) { try { aud.currentTime = 3.2; } catch {} }
+      })()`);
+      await new Promise((r) => setTimeout(r, 260));
+      overflowAudioWide = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+      await cdp.screenshot(path.join(outDir, '24_1440_obsidian_audio_deck_ab.png'));
+
+      // 11b. 1100px Soundwave Audio Deck (Dual-Channel L/R + 200% Gain Popover open at 165%)
+      await cdp.setViewport(1100, 860);
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'soundwave')`);
+      await cdp.evalAsync(`(() => {
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        mc?.setWaveMode?.('dual');
+        mc?.setGain?.(1.65);
+        mc?.openVolumePopover?.();
+      })()`);
+      await new Promise((r) => setTimeout(r, 260));
+      await cdp.screenshot(path.join(outDir, '25_1100_soundwave_audio_dual_gain.png'));
+
+      // 11c. 1100px Alabaster Light Theme Audio Deck (Mirror)
+      await cdp.evalAsync(`(() => {
+        document.body.click();
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        mc?.setWaveMode?.('mirror');
+        mc?.setGain?.(1.0);
+        document.documentElement.setAttribute('data-aw-theme', 'alabaster');
+      })()`);
+      await new Promise((r) => setTimeout(r, 220));
+      await cdp.screenshot(path.join(outDir, '26_1100_alabaster_audio_light.png'));
+
+      // 11d. 390px Crystal Narrow Side-Pane Audio Deck (zero horizontal overflow!)
+      await cdp.setViewport(390, 844);
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'crystal')`);
+      await new Promise((r) => setTimeout(r, 260));
+      overflowAudioNarrow = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+      await cdp.screenshot(path.join(outDir, '27_390_crystal_audio_narrow.png'));
+    }
+
+    if (sampleMov) {
+      await cdp.setViewport(1440, 940);
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'obsidian')`);
+      await cdp.evalAsync(`try { localStorage.removeItem('aw_video_wave_pref_v1'); } catch {}`);
       await cdp.evalAsync(`window.__awWorkbench.openFile(${JSON.stringify(sampleMov)}, { inNewTab: true })`);
       movVideoWidth = await cdp.evalAsync(`(async () => {
         const deadline = Date.now() + 9000;
@@ -683,16 +839,79 @@ async function runAudit() {
         }
         return document.querySelector('video.aw-video-el')?.videoWidth || 0;
       })()`);
-      await new Promise((r) => setTimeout(r, 200));
+      // Wait briefly for sprite sheet & bottom synced waveform to arrive
+      await new Promise((r) => setTimeout(r, 900));
+      await cdp.evalAsync(`(() => {
+        const v = document.querySelector('video.aw-video-el');
+        if (v) { try { v.currentTime = 1.25; } catch {} }
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        mc?.setLoopRange?.(0.6, 2.3);
+        // Trigger hover sprite preview on scrub rail
+        const scrub = document.querySelector('.aw-media-scrub');
+        if (scrub) {
+          const r = scrub.getBoundingClientRect();
+          scrub.dispatchEvent(new PointerEvent('pointermove', { clientX: r.left + r.width * 0.62, clientY: r.top + r.height / 2, bubbles: true }));
+        }
+      })()`);
+      await new Promise((r) => setTimeout(r, 260));
       overflowMovWide = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+      await cdp.screenshot(path.join(outDir, '28_1440_obsidian_video_monitor_sprite.png'));
       await cdp.screenshot(path.join(outDir, '20_1100_obsidian_mov_player.png'));
 
+      // 11e. 1100px Warm Theme Video Monitor (Dark backdrop + SMPTE frame counter)
+      await cdp.setViewport(1100, 860);
+      await cdp.evalAsync(`(() => {
+        document.documentElement.setAttribute('data-aw-theme', 'warm');
+        const scrub = document.querySelector('.aw-media-scrub');
+        scrub?.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true }));
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        mc?.toggleBackdrop?.();
+        document.querySelector('[data-aw-media-act="time-toggle"]')?.click();
+      })()`);
+      await new Promise((r) => setTimeout(r, 240));
+      await cdp.screenshot(path.join(outDir, '29_1100_warm_video_monitor_smpte.png'));
+
+      // 11f. 390px Narrow Video Monitor (Obsidian + Crystal)
       await cdp.setViewport(390, 844);
-      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'crystal')`);
-      await new Promise((r) => setTimeout(r, 220));
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'obsidian')`);
+      await new Promise((r) => setTimeout(r, 240));
       overflowMovNarrow = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+      await cdp.screenshot(path.join(outDir, '30_390_obsidian_video_narrow.png'));
+
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'crystal')`);
+      await new Promise((r) => setTimeout(r, 200));
       await cdp.screenshot(path.join(outDir, '21_390_crystal_mov_player.png'));
     }
+
+    // 11g. 1100px Obsidian AE Tree 0.25s Hover Micro-Waveform Preview on WAV
+    if (sampleWav) {
+      await cdp.setViewport(1100, 860);
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'obsidian')`);
+      await cdp.evalAsync(`window.__awWorkbench.openFile(${JSON.stringify(summaryMd)}, { skipHistory: true })`);
+      await new Promise((r) => setTimeout(r, 260));
+      await cdp.evalAsync(`window.__awWorkbench.openAeTree({ fromTabMode: true })`);
+      await new Promise((r) => setTimeout(r, 240));
+      await cdp.evalAsync(`(() => {
+        const items = Array.from(document.querySelectorAll('.aw-tree-child'));
+        const wavItem = items.find((el) => (el.textContent || '').includes('对话配音采样.wav'));
+        wavItem?.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+      })()`);
+      await new Promise((r) => setTimeout(r, 520));
+      await cdp.screenshot(path.join(outDir, '31_1100_obsidian_audio_hover_preview.png'));
+    }
+
+    // 11h. 1100px Alabaster Light Settings Modal showing decoupled Media Strategy on Preview tab
+    await cdp.setViewport(1100, 860);
+    await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'alabaster')`);
+    await cdp.evalAsync(`window.__awWorkbench.openSettingsModal('preview')`);
+    await new Promise((r) => setTimeout(r, 260));
+    await cdp.evalAsync(`(() => {
+      const el = document.getElementById('aw-sm-media-en');
+      el?.scrollIntoView({ block: 'center' });
+    })()`);
+    await new Promise((r) => setTimeout(r, 200));
+    await cdp.screenshot(path.join(outDir, '32_1100_alabaster_settings_media.png'));
+    await cdp.evalAsync(`document.getElementById('aw-sm-close')?.click()`);
 
     // 12. Preview real non-blocking update push card + topbar pill + Settings update ignore box at 1100px Obsidian
     await cdp.setViewport(1100, 860);
@@ -723,11 +942,588 @@ async function runAudit() {
     })()`);
     await new Promise((r) => setTimeout(r, 320));
     await cdp.screenshot(path.join(outDir, '23_1100_obsidian_settings_update_ignore.png'));
+    await cdp.evalAsync(`document.getElementById('aw-sm-close')?.click()`);
 
-    console.log(JSON.stringify({
-      ok: true,
-      outDir,
-      hiddenCheckHome,
+    // 13. Round 2 Visual Audit: Cross-Polarity Theme Isolation, Portrait 1080x1920 Video, Multi-Frame Annotation & Settings Panels
+    let overflowPortraitWide = 0;
+    let overflowPortraitNarrow = 0;
+    let overflowSettingsR2Narrow = 0;
+    let portraitVideoRect = null;
+    let soundwaveSegAudit = null;
+    let buzzwordHits = [];
+
+    if (sampleWav) {
+      // 13a. Light host CSS variables x Dark soundwave theme (controls_only vs full_panel)
+      await cdp.setViewport(1100, 860);
+      await cdp.evalAsync(`window.__awWorkbench.openFile(${JSON.stringify(sampleWav)}, { skipHistory: true })`);
+      await new Promise((r) => setTimeout(r, 420));
+      await cdp.evalAsync(`(() => {
+        let st = document.getElementById('aw-audit-host-vars');
+        if (!st) {
+          st = document.createElement('style');
+          st.id = 'aw-audit-host-vars';
+          document.head.appendChild(st);
+        }
+        st.textContent = ':root { --background:#ffffff; --content:#faf9f5; --card:#ffffff; --popover:#ffffff; --foreground:#1c1b18; --muted-foreground:#5c5c5c; --border:rgba(28,27,24,0.12); --card-border:rgba(28,27,24,0.15); --secondary:rgba(28,27,24,0.06); --primary:#2563eb; --primary-foreground:#ffffff; }';
+        document.documentElement.setAttribute('data-aw-theme', 'soundwave');
+        document.documentElement.removeAttribute('data-aw-panel-scope');
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        mc?.setWaveMode?.('mirror');
+        mc?.setLoopRange?.(1.1, 4.2);
+      })()`);
+      await new Promise((r) => setTimeout(r, 260));
+      soundwaveSegAudit = await cdp.evalAsync(`(() => {
+        const seg = document.querySelector('.aw-media-seg');
+        const activeBtn = document.querySelector('.aw-media-seg-btn[data-active="1"]');
+        const inactiveBtn = document.querySelector('.aw-media-seg-btn[data-active="0"]');
+        const viewer = document.querySelector('.aw-doc-viewer');
+        return {
+          viewerBg: viewer ? getComputedStyle(viewer).backgroundColor : '',
+          segBg: seg ? getComputedStyle(seg).backgroundColor : '',
+          activeBg: activeBtn ? getComputedStyle(activeBtn).backgroundColor : '',
+          activeColor: activeBtn ? getComputedStyle(activeBtn).color : '',
+          inactiveColor: inactiveBtn ? getComputedStyle(inactiveBtn).color : '',
+        };
+      })()`);
+      await cdp.screenshot(path.join(outDir, '33_1100_lighthost_soundwave_controls_only.png'));
+
+      // 13b. Light host CSS variables x Dark soundwave theme (full_panel)
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-panel-scope', 'full_panel')`);
+      await new Promise((r) => setTimeout(r, 240));
+      await cdp.screenshot(path.join(outDir, '34_1100_lighthost_soundwave_full_panel.png'));
+
+      // 13c. Dark host CSS variables x Light alabaster theme (controls_only)
+      await cdp.evalAsync(`(() => {
+        const st = document.getElementById('aw-audit-host-vars');
+        if (st) {
+          st.textContent = ':root { --background:#0b0b0e; --content:#0e0e11; --card:#141418; --popover:#16171e; --foreground:#f2f2f5; --muted-foreground:#9296a6; --border:rgba(255,255,255,0.08); --card-border:rgba(255,255,255,0.12); --secondary:rgba(255,255,255,0.06); --primary:#669df6; --primary-foreground:#ffffff; }';
+        }
+        document.documentElement.setAttribute('data-aw-theme', 'alabaster');
+        document.documentElement.removeAttribute('data-aw-panel-scope');
+      })()`);
+      await new Promise((r) => setTimeout(r, 240));
+      await cdp.screenshot(path.join(outDir, '35_1100_darkhost_alabaster_controls_only.png'));
+
+      // Clean up simulated host stylesheet
+      await cdp.evalAsync(`(() => {
+        document.getElementById('aw-audit-host-vars')?.remove();
+        document.documentElement.removeAttribute('data-aw-panel-scope');
+      })()`);
+    }
+
+    if (samplePortraitMp4) {
+      // 13d. Portrait 1080x1920 Video Monitor (1440x940 Obsidian)
+      await cdp.setViewport(1440, 940);
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'obsidian')`);
+      await cdp.evalAsync(`try { localStorage.removeItem('aw_video_wave_pref_v1'); } catch {}`);
+      await cdp.evalAsync(`window.__awWorkbench.openFile(${JSON.stringify(samplePortraitMp4)}, { inNewTab: true })`);
+      await cdp.evalAsync(`(async () => {
+        const deadline = Date.now() + 9000;
+        while (Date.now() < deadline) {
+          const v = document.querySelector('video.aw-video-el');
+          if (v && v.videoWidth > 0 && v.videoHeight > 0) return true;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        return false;
+      })()`);
+      await new Promise((r) => setTimeout(r, 500));
+      await cdp.evalAsync(`(() => {
+        const v = document.querySelector('video.aw-video-el');
+        if (v) { try { v.currentTime = 0.85; } catch {} }
+      })()`);
+      await new Promise((r) => setTimeout(r, 220));
+      portraitVideoRect = await cdp.evalAsync(`(() => {
+        const v = document.querySelector('video.aw-video-el');
+        const r = v?.getBoundingClientRect();
+        return r ? { w: Math.round(r.width), h: Math.round(r.height), vw: v.videoWidth, vh: v.videoHeight } : null;
+      })()`);
+      overflowPortraitWide = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+      await cdp.screenshot(path.join(outDir, '36_1440_obsidian_portrait_video_wide.png'));
+
+      // 13e. Portrait video zoomed via default mouse wheel + 1:1 复原 pill + Tools popover menu open
+      await cdp.evalAsync(`(() => {
+        const frame = document.querySelector('.aw-video-frame');
+        if (frame) {
+          const fr = frame.getBoundingClientRect();
+          for (let i = 0; i < 3; i++) {
+            frame.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, ctrlKey: false, clientX: fr.left + fr.width * 0.5, clientY: fr.top + fr.height * 0.45, bubbles: true, cancelable: true }));
+          }
+        }
+        document.querySelector('[data-aw-vid-act="tools-menu"]')?.click();
+      })()`);
+      await new Promise((r) => setTimeout(r, 220));
+      await cdp.screenshot(path.join(outDir, '37_1440_obsidian_portrait_video_tools_zoom.png'));
+
+      // Reset zoom & close tools menu, then check narrow 390px Crystal portrait video
+      await cdp.evalAsync(`(() => {
+        document.querySelector('[data-aw-vid-zoom-reset="1"]')?.click();
+        document.body.click();
+      })()`);
+      await cdp.setViewport(390, 844);
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'crystal')`);
+      await new Promise((r) => setTimeout(r, 240));
+      overflowPortraitNarrow = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+      await cdp.screenshot(path.join(outDir, '38_390_crystal_portrait_video_narrow.png'));
+    }
+
+    let overflowFinderWide = 0;
+    let overflowFinderNarrow = 0;
+    let overflowAnnotNarrow = 0;
+    let videoFloatingBtnCount = -1;
+
+    if (sampleMov) {
+      // 13f. Round 3 Unified 2-Layer Video Annotation (multiple annotations, same-frame [1-A]/[2-A] in different colors, context menu, sent history, fullscreen)
+      await cdp.setViewport(1440, 940);
+      await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'obsidian')`);
+      await cdp.evalAsync(`window.__awWorkbench.openFile(${JSON.stringify(sampleMov)}, { inNewTab: true })`);
+      await cdp.evalAsync(`(async () => {
+        const deadline = Date.now() + 9000;
+        while (Date.now() < deadline) {
+          const v = document.querySelector('video.aw-video-el');
+          if (v && v.videoWidth > 0) return true;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        return false;
+      })()`);
+      await new Promise((r) => setTimeout(r, 400));
+
+      videoFloatingBtnCount = await cdp.evalAsync(`document.querySelectorAll('.aw-video-frame .aw-video-dock, .aw-video-frame button').length`);
+
+      await cdp.evalAsync(`(async () => {
+        const v = document.querySelector('video.aw-video-el');
+        if (v) { try { v.currentTime = 0.7; } catch {} }
+        await new Promise((r) => setTimeout(r, 120));
+        document.querySelector('[data-aw-vid-act="annotate-toggle"]')?.click();
+        await new Promise((r) => setTimeout(r, 100));
+        const canvas = document.querySelector('.aw-video-annot-canvas');
+        if (!canvas) return;
+        const getCr = () => canvas.getBoundingClientRect();
+
+        // Annotation #1 (Coral Red): rect [1-A] on 0.7s + lasso [1-B] on 1.9s
+        document.querySelector('[data-aw-annot-tool="rect"]')?.click();
+        let cr = getCr();
+        canvas.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 11, button: 0, clientX: cr.left + cr.width * 0.20, clientY: cr.top + cr.height * 0.22, bubbles: true }));
+        canvas.dispatchEvent(new PointerEvent('pointermove', { pointerId: 11, button: 0, clientX: cr.left + cr.width * 0.40, clientY: cr.top + cr.height * 0.50, bubbles: true }));
+        canvas.dispatchEvent(new PointerEvent('pointerup', { pointerId: 11, button: 0, clientX: cr.left + cr.width * 0.40, clientY: cr.top + cr.height * 0.50, bubbles: true }));
+        await new Promise((r) => setTimeout(r, 60));
+        const n1 = document.querySelectorAll('.aw-annot-card-note')[0];
+        if (n1) {
+          n1.value = '左侧前景边缘略暗，建议局部提亮并柔和轮廓';
+          n1.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+
+        // Move to 1.9s and add lasso_curve [1-B] to Annotation #1
+        if (v) { try { v.currentTime = 1.9; } catch {} }
+        await new Promise((r) => setTimeout(r, 120));
+        document.querySelector('[data-aw-annot-tool="lasso_curve"]')?.click();
+        cr = getCr();
+        const cx = cr.left + cr.width * 0.46;
+        const cy = cr.top + cr.height * 0.54;
+        for (let i = 0; i <= 16; i++) {
+          const ang = (i / 16) * Math.PI * 2;
+          const evType = i === 0 ? 'pointerdown' : i === 16 ? 'pointerup' : 'pointermove';
+          canvas.dispatchEvent(new PointerEvent(evType, { pointerId: 12, button: 0, clientX: cx + Math.cos(ang) * 62, clientY: cy + Math.sin(ang) * 44, bubbles: true }));
+        }
+
+        // Annotation #2 (Teal Cyan) on SAME frame 1.9s: note-first + arrow [2-A]
+        document.querySelector('[data-aw-annot-act="new"]')?.click();
+        await new Promise((r) => setTimeout(r, 60));
+        const n2 = document.querySelectorAll('.aw-annot-card-note')[1];
+        if (n2) {
+          n2.value = '右上角色彩过渡有断层，需补做渐变平滑';
+          n2.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        document.querySelector('[data-aw-annot-tool="arrow"]')?.click();
+        cr = getCr();
+        canvas.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 13, button: 0, clientX: cr.left + cr.width * 0.76, clientY: cr.top + cr.height * 0.30, bubbles: true }));
+        canvas.dispatchEvent(new PointerEvent('pointermove', { pointerId: 13, button: 0, clientX: cr.left + cr.width * 0.64, clientY: cr.top + cr.height * 0.52, bubbles: true }));
+        canvas.dispatchEvent(new PointerEvent('pointerup', { pointerId: 13, button: 0, clientX: cr.left + cr.width * 0.64, clientY: cr.top + cr.height * 0.52, bubbles: true }));
+        const sc = document.querySelector('.aw-doc-scroll');
+        if (sc) sc.scrollTop = 0;
+      })()`);
+      await new Promise((r) => setTimeout(r, 240));
+      await cdp.screenshot(path.join(outDir, '39_1440_obsidian_video_multiframe_annot.png'));
+
+      // 44. Select shape & open themed right-click context menu on [2-A]
+      await cdp.evalAsync(`(async () => {
+        const sc = document.querySelector('.aw-doc-scroll');
+        if (sc) sc.scrollTop = 0;
+        const canvas = document.querySelector('.aw-video-annot-canvas');
+        const cr = canvas?.getBoundingClientRect();
+        if (!canvas || !cr) return;
+        document.querySelector('[data-aw-annot-tool="select"]')?.click();
+        await new Promise((r) => setTimeout(r, 60));
+        const tx = cr.left + cr.width * 0.70;
+        const ty = cr.top + cr.height * 0.41;
+        canvas.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 14, button: 0, clientX: tx, clientY: ty, bubbles: true }));
+        canvas.dispatchEvent(new PointerEvent('pointerup', { pointerId: 14, button: 0, clientX: tx, clientY: ty, bubbles: true }));
+        await new Promise((r) => setTimeout(r, 60));
+        canvas.dispatchEvent(new MouseEvent('contextmenu', { clientX: tx, clientY: ty, bubbles: true, cancelable: true }));
+      })()`);
+      await new Promise((r) => setTimeout(r, 200));
+      await cdp.screenshot(path.join(outDir, '44_1440_obsidian_r3_annot_ctx_menu.png'));
+
+      // 45. Close context menu, send annotations via unified bottom button, expand 已发送 history
+      await cdp.evalAsync(`(async () => {
+        document.body.click();
+        await new Promise((r) => setTimeout(r, 60));
+        document.querySelector('[data-aw-vid-act="capture-ai"]')?.click();
+        await new Promise((r) => setTimeout(r, 320));
+        document.querySelector('[data-aw-sent-toggle]')?.click();
+      })()`);
+      await new Promise((r) => setTimeout(r, 220));
+      await cdp.screenshot(path.join(outDir, '45_1440_obsidian_r3_annot_sent_history.png'));
+
+      // Restore all back to pending & verify 390px narrow annotation notebook
+      await cdp.evalAsync(`document.querySelector('[data-aw-sent-restore-all]')?.click()`);
+      await cdp.setViewport(390, 844);
+      await new Promise((r) => setTimeout(r, 220));
+      overflowAnnotNarrow = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+      await cdp.screenshot(path.join(outDir, '52_390_obsidian_r3_annot_narrow.png'));
+
+      // 46 & 47. Fullscreen Cinema Mode (controls visible + clean idle auto-hidden state) at 1440x940
+      await cdp.setViewport(1440, 940);
+      await cdp.evalAsync(`(() => {
+        document.querySelector('[data-aw-vid-act="annotate-toggle"]')?.click();
+        const st = document.querySelector('.aw-video-stage');
+        if (st) st.requestFullscreen = () => Promise.reject(new Error('audit window fallback'));
+        document.querySelector('[data-aw-vid-act="fullscreen"]')?.click();
+      })()`);
+      await new Promise((r) => setTimeout(r, 260));
+      await cdp.screenshot(path.join(outDir, '46_1440_obsidian_r3_fullscreen_controls.png'));
+
+      await cdp.evalAsync(`(() => {
+        const mc = window.__awWorkbench?.getState?.()?.docViewerInstance?.getMediaController?.();
+        mc?.setFullscreenIdleForTest?.(true);
+      })()`);
+      await new Promise((r) => setTimeout(r, 320));
+      await cdp.screenshot(path.join(outDir, '47_1440_obsidian_r3_fullscreen_idle_clean.png'));
+
+      // Exit fullscreen cleanly
+      await cdp.evalAsync(`(() => {
+        const mc = window.__awWorkbench?.getState?.()?.docViewerInstance?.getMediaController?.();
+        mc?.exitFullscreen?.();
+      })()`);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+
+    // 48, 49, 51, 62, 63. Global File Finder Modal + Custom enhanceSelect Dropdown (1440 Obsidian, 1100 LightHost x Soundwave, 390 Crystal)
+    let overflowFinderSelectWide = 0;
+    let overflowFinderSelectNarrow = 0;
+    await cdp.setViewport(1440, 940);
+    await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'obsidian')`);
+    await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-click-motion', '1')`);
+    await cdp.evalAsync(`window.__awWorkbench.openFileFinderModal()`);
+    await cdp.evalAsync(`(async () => {
+      const end = Date.now() + 4000;
+      while (Date.now() < end && !document.querySelector('.aw-finder-card')) {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+    })()`);
+    await new Promise((r) => setTimeout(r, 200));
+    overflowFinderWide = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    await cdp.screenshot(path.join(outDir, '48_1440_obsidian_r3_file_finder_wide.png'));
+
+    // 62. Open custom enhanceSelect dropdown (.aw-cselect-pop) inside Global File Finder
+    await cdp.evalAsync(`(() => {
+      const triggers = document.querySelectorAll('.aw-finder-modal .aw-cselect-trigger');
+      (triggers[1] || triggers[0])?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 200));
+    overflowFinderSelectWide = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    await cdp.screenshot(path.join(outDir, '62_1440_obsidian_r5_finder_custom_select.png'));
+    await cdp.evalAsync(`document.querySelector('.aw-finder-modal')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+    await new Promise((r) => setTimeout(r, 180));
+
+    // Cross-polarity: Light host CSS variables x Soundwave dark modal + Video category active
+    await cdp.setViewport(1100, 860);
+    await cdp.evalAsync(`(() => {
+      let st = document.getElementById('aw-audit-host-vars');
+      if (!st) { st = document.createElement('style'); st.id = 'aw-audit-host-vars'; document.head.appendChild(st); }
+      st.textContent = ':root { --background:#f6f7fb; --content:#ffffff; --card:#ffffff; --popover:#ffffff; --foreground:#111827; --muted-foreground:#6b7280; --border:rgba(15,23,42,0.12); --card-border:rgba(15,23,42,0.16); --secondary:rgba(15,23,42,0.05); --primary:#2563eb; --primary-foreground:#ffffff; }';
+      document.documentElement.setAttribute('data-aw-theme', 'soundwave');
+      document.querySelector('.aw-finder-backdrop')?.setAttribute('data-aw-theme', 'soundwave');
+      document.querySelector('[data-aw-ff-cat="video"]')?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 260));
+    await cdp.screenshot(path.join(outDir, '49_1100_lighthost_soundwave_r3_file_finder.png'));
+
+    // Narrow 390px Crystal File Finder (all categories + custom dropdown)
+    await cdp.setViewport(390, 844);
+    await cdp.evalAsync(`(() => {
+      document.getElementById('aw-audit-host-vars')?.remove();
+      document.documentElement.setAttribute('data-aw-theme', 'crystal');
+      document.querySelector('.aw-finder-backdrop')?.setAttribute('data-aw-theme', 'crystal');
+      document.querySelector('[data-aw-ff-cat="all"]')?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 260));
+    overflowFinderNarrow = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    await cdp.screenshot(path.join(outDir, '51_390_crystal_r3_file_finder_narrow.png'));
+    await cdp.evalAsync(`(() => {
+      const triggers = document.querySelectorAll('.aw-finder-modal .aw-cselect-trigger');
+      (triggers[2] || triggers[0])?.click();
+    })()`);
+    await new Promise((r) => setTimeout(r, 200));
+    overflowFinderSelectNarrow = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    await cdp.screenshot(path.join(outDir, '63_390_crystal_r5_finder_custom_select_narrow.png'));
+    await cdp.evalAsync(`document.querySelector('[data-aw-ff-act="close"]')?.click()`);
+    await new Promise((r) => setTimeout(r, 200));
+
+    // 53. Cross-polarity: Dark host x Light Alabaster Settings Modal (新独立「内容预览」分栏与快进退步进区)
+    await cdp.setViewport(1100, 860);
+    await cdp.evalAsync(`(() => {
+      let st = document.getElementById('aw-audit-host-vars');
+      if (!st) { st = document.createElement('style'); st.id = 'aw-audit-host-vars'; document.head.appendChild(st); }
+      st.textContent = ':root { --background:#0b0b0e; --content:#0e0e11; --card:#141418; --popover:#16171e; --foreground:#f2f2f5; --muted-foreground:#9296a6; --border:rgba(255,255,255,0.08); --card-border:rgba(255,255,255,0.12); --secondary:rgba(255,255,255,0.06); --primary:#669df6; --primary-foreground:#ffffff; }';
+      document.documentElement.setAttribute('data-aw-theme', 'alabaster');
+    })()`);
+    await cdp.evalAsync(`window.__awWorkbench.openSettingsModal('preview')`);
+    await new Promise((r) => setTimeout(r, 240));
+    await cdp.evalAsync(`(() => {
+      document.querySelector('.aw-settings-backdrop')?.setAttribute('data-aw-theme', 'alabaster');
+      document.getElementById('aw-sm-media-play-rec')?.scrollIntoView({ block: 'center' });
+    })()`);
+    await new Promise((r) => setTimeout(r, 200));
+    await cdp.screenshot(path.join(outDir, '53_1100_darkhost_alabaster_r4_settings_preview_shortcuts.png'));
+    await cdp.evalAsync(`(() => {
+      document.getElementById('aw-sm-close')?.click();
+      document.getElementById('aw-audit-host-vars')?.remove();
+    })()`);
+
+    // 54-61. New Fullscreen Dual-Layer Audit (bottom horizontal bar, right 48px vertical bar, decoupled panel, drawn inline note + drag, cross-polarity & 390px narrow)
+    let r4FsAudit = null;
+    let overflowFsWide = 0;
+    let overflowFsNarrow = 0;
+    if (sampleMov) {
+      await cdp.setViewport(1440, 940);
+      await cdp.evalAsync(`window.__awWorkbench.openFile(${JSON.stringify(sampleMov)}, { skipHistory: true })`);
+      await cdp.evalAsync(`(async () => {
+        const deadline = Date.now() + 9000;
+        while (Date.now() < deadline) {
+          const v = document.querySelector('video.aw-video-el');
+          if (v && v.videoWidth > 0) return true;
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        return false;
+      })()`);
+      await new Promise((r) => setTimeout(r, 260));
+
+      // 54. 1440x940 Obsidian: Fullscreen Default Bottom Horizontal Compact Toolbar (expanded)
+      await cdp.evalAsync(`(() => {
+        document.documentElement.setAttribute('data-aw-theme', 'obsidian');
+        document.documentElement.setAttribute('data-aw-click-motion', '1');
+        const st = document.querySelector('.aw-video-stage');
+        if (st) st.requestFullscreen = () => Promise.reject(new Error('audit window fallback'));
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        if (mc) {
+          mc.setFullscreenConfig?.({
+            videoFullscreenStripSide: 'bottom',
+            videoFullscreenStripOffset: 0.5,
+            videoFullscreenToolbarCollapsed: false,
+            videoFullscreenStripPinned: false,
+            videoFullscreenStripOpacity: 0.92,
+          });
+          mc.enterFullscreen?.();
+        }
+      })()`);
+      await new Promise((r) => setTimeout(r, 260));
+      overflowFsWide = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+      await cdp.screenshot(path.join(outDir, '54_1440_obsidian_r5_fs_bottom_bar.png'));
+
+      // 55. 1440x940 Obsidian: Fullscreen Right 48px Narrow Vertical Toolbar + Draw Palette
+      await cdp.evalAsync(`(() => {
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        if (mc) {
+          mc.setFsToolbarEdge?.('right', 0.5, { persist: false });
+          mc.setAnnotMode?.(true);
+        }
+      })()`);
+      await new Promise((r) => setTimeout(r, 240));
+      await cdp.screenshot(path.join(outDir, '55_1440_obsidian_r5_fs_right_vertical.png'));
+
+      // 57. 1440x940 Obsidian: Fullscreen Decoupled Draggable Annotation Panel Expanded
+      await cdp.evalAsync(`(() => {
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        mc?.setFsToolbarEdge?.('bottom', 0.5, { persist: false });
+        mc?.setFsAnnotPanelOpen?.(true);
+      })()`);
+      await new Promise((r) => setTimeout(r, 260));
+      await cdp.screenshot(path.join(outDir, '57_1440_obsidian_r5_fs_annot_panel.png'));
+
+      // 58. 1440x940 Obsidian: Draw a shape -> Auto-pop Inline Note -> Live Type -> Drag Inline Note
+      await cdp.evalAsync(`(async () => {
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        mc?.setFsAnnotPanelOpen?.(false);
+        await new Promise((r) => setTimeout(r, 220));
+        const canvas = document.querySelector('.aw-video-annot-canvas');
+        if (!canvas) return;
+        const cr = canvas.getBoundingClientRect();
+        document.querySelector('.aw-fs-draw-palette [data-aw-annot-tool="rect"]')?.click();
+        canvas.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 41, button: 0, clientX: cr.left + cr.width * 0.25, clientY: cr.top + cr.height * 0.26, bubbles: true }));
+        canvas.dispatchEvent(new PointerEvent('pointermove', { pointerId: 41, button: 0, clientX: cr.left + cr.width * 0.50, clientY: cr.top + cr.height * 0.52, bubbles: true }));
+        canvas.dispatchEvent(new PointerEvent('pointerup', { pointerId: 41, button: 0, clientX: cr.left + cr.width * 0.50, clientY: cr.top + cr.height * 0.52, bubbles: true }));
+        await new Promise((r) => setTimeout(r, 140));
+        const inp = document.querySelector('.aw-fs-inline-input');
+        if (inp) {
+          inp.value = '全屏画完即弹行内输入框（支持自由拖动）';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        const dragHead = document.querySelector('[data-aw-fs-inline-drag="1"]');
+        if (dragHead) {
+          const hr = dragHead.getBoundingClientRect();
+          dragHead.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 42, button: 0, clientX: hr.left + 30, clientY: hr.top + 10, bubbles: true }));
+          dragHead.dispatchEvent(new PointerEvent('pointermove', { pointerId: 42, button: 0, clientX: hr.left + 110, clientY: hr.top - 24, bubbles: true }));
+          dragHead.dispatchEvent(new PointerEvent('pointerup', { pointerId: 42, button: 0, clientX: hr.left + 110, clientY: hr.top - 24, bubbles: true }));
+        }
+      })()`);
+      await new Promise((r) => setTimeout(r, 220));
+      r4FsAudit = await cdp.evalAsync(`(() => {
+        const stage = document.querySelector('.aw-video-stage');
+        const tb = document.querySelector('.aw-fs-toolbar');
+        const inlineEl = document.querySelector('.aw-fs-inline-note');
+        const sr = stage?.getBoundingClientRect();
+        const ir = inlineEl?.getBoundingClientRect();
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        return {
+          toolbarEdge: tb?.getAttribute('data-edge') || '',
+          inlineVisible: Boolean(inlineEl && !inlineEl.hidden && ir && ir.width > 80),
+          inlineInsideStage: Boolean(sr && ir && ir.left >= sr.left - 1 && ir.right <= sr.right + 1 && ir.top >= sr.top - 1 && ir.bottom <= sr.bottom + 1),
+          dbg: mc?.getDebugState?.() || null,
+        };
+      })()`);
+      await cdp.screenshot(path.join(outDir, '58_1440_obsidian_r5_fs_inline_note_dragged.png'));
+
+      // 59. 1100x860 Cross-Polarity: Light Host x Dark Obsidian Fullscreen + Inline Note
+      await cdp.setViewport(1100, 860);
+      await cdp.evalAsync(`(() => {
+        let st = document.getElementById('aw-audit-host-vars');
+        if (!st) { st = document.createElement('style'); st.id = 'aw-audit-host-vars'; document.head.appendChild(st); }
+        st.textContent = ':root { --background:#f7f8fb; --content:#ffffff; --card:#ffffff; --popover:#ffffff; --foreground:#111827; --muted-foreground:#6b7280; --border:rgba(15,23,42,0.12); --card-border:rgba(15,23,42,0.16); --secondary:rgba(15,23,42,0.06); --primary:#2563eb; --primary-foreground:#ffffff; }';
+        document.documentElement.setAttribute('data-aw-theme', 'obsidian');
+        document.documentElement.removeAttribute('data-aw-panel-scope');
+      })()`);
+      await new Promise((r) => setTimeout(r, 220));
+      await cdp.screenshot(path.join(outDir, '59_1100_lighthost_obsidian_r5_fs_cross_polarity.png'));
+
+      // 60. 1100x860 Cross-Polarity: Dark Host x Light Alabaster Fullscreen + Inline Note
+      await cdp.evalAsync(`(() => {
+        const st = document.getElementById('aw-audit-host-vars');
+        if (st) {
+          st.textContent = ':root { --background:#0b0b0e; --content:#0e0e11; --card:#141418; --popover:#16171e; --foreground:#f2f2f5; --muted-foreground:#9296a6; --border:rgba(255,255,255,0.08); --card-border:rgba(255,255,255,0.12); --secondary:rgba(255,255,255,0.06); --primary:#669df6; --primary-foreground:#ffffff; }';
+        }
+        document.documentElement.setAttribute('data-aw-theme', 'alabaster');
+      })()`);
+      await new Promise((r) => setTimeout(r, 220));
+      await cdp.screenshot(path.join(outDir, '60_1100_darkhost_alabaster_r5_fs_cross_polarity.png'));
+
+      // 61. 390x844 Narrow Fullscreen Bottom Toolbar + Inline Note (zero horizontal overflow)
+      await cdp.setViewport(390, 844);
+      await cdp.evalAsync(`(() => {
+        document.getElementById('aw-audit-host-vars')?.remove();
+        document.documentElement.setAttribute('data-aw-theme', 'obsidian');
+      })()`);
+      await new Promise((r) => setTimeout(r, 260));
+      overflowFsNarrow = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+      await cdp.screenshot(path.join(outDir, '61_390_obsidian_r5_fs_narrow.png'));
+
+      await cdp.evalAsync(`(() => {
+        const mc = window.__awWorkbench.getState().docViewerInstance?.getMediaController?.();
+        mc?.exitFullscreen?.();
+      })()`);
+      await new Promise((r) => setTimeout(r, 160));
+    }
+
+    // 13g. Round 2 Settings Modal: Preset Category Capsules + Appearance Scope/ClickMotion/FFmpeg Card + Missing-FFmpeg State + Narrow 390px
+    await cdp.setViewport(1100, 860);
+    await cdp.evalAsync(`document.documentElement.setAttribute('data-aw-theme', 'obsidian')`);
+    await cdp.evalAsync(`window.__awWorkbench.openSettingsModal('categories')`);
+    await new Promise((r) => setTimeout(r, 280));
+    await cdp.evalAsync(`(() => {
+      const bar = document.getElementById('aw-sm-preset-bar');
+      bar?.scrollIntoView({ block: 'center' });
+    })()`);
+    await new Promise((r) => setTimeout(r, 180));
+    await cdp.screenshot(path.join(outDir, '40_1100_obsidian_settings_preset_cats.png'));
+
+    await cdp.evalAsync(`(() => {
+      document.querySelector('[data-aw-sm-tab="storage"]')?.click();
+      setTimeout(() => {
+        document.querySelector('[data-aw-theme-card="soundwave"]')?.click();
+        document.getElementById('aw-sm-row-panel-scope')?.scrollIntoView({ block: 'center' });
+      }, 60);
+    })()`);
+    await new Promise((r) => setTimeout(r, 280));
+    await cdp.screenshot(path.join(outDir, '41_1100_obsidian_settings_appear_ffmpeg.png'));
+
+    // Simulate FFmpeg missing state in Alabaster light theme via temporary fetch wrapper on /api/status
+    await cdp.evalAsync(`document.getElementById('aw-sm-close')?.click()`);
+    await cdp.evalAsync(`(() => {
+      window.__origAuditFetch = window.fetch;
+      window.fetch = async (url, init) => {
+        const resp = await window.__origAuditFetch(url, init);
+        if (String(url).includes('/api/status')) {
+          const data = await resp.json();
+          data.ffmpegStatus = {
+            ok: true,
+            available: false,
+            source: 'missing',
+            supported: true,
+            managedBytes: 0,
+            downloading: false,
+            step: '',
+            percent: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            error: '',
+          };
+          return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return resp;
+      };
+      document.documentElement.setAttribute('data-aw-theme', 'alabaster');
+    })()`);
+    await cdp.evalAsync(`window.__awWorkbench.openSettingsModal('storage')`);
+    await new Promise((r) => setTimeout(r, 280));
+    await cdp.evalAsync(`(() => {
+      document.getElementById('aw-sm-ffmpeg-group')?.scrollIntoView({ block: 'center' });
+    })()`);
+    await new Promise((r) => setTimeout(r, 180));
+    await cdp.screenshot(path.join(outDir, '42_1100_alabaster_settings_ffmpeg_missing.png'));
+    await cdp.evalAsync(`(() => { if (window.__origAuditFetch) { window.fetch = window.__origAuditFetch; delete window.__origAuditFetch; } })()`);
+
+    // Scan rendered modal text for banned buzzwords across ALL 4 tabs
+    buzzwordHits = await cdp.evalAsync(`(() => {
+      const re = /微控岛|快注条|控制舱|原生视图|检视|台账|入库|落库|中枢|赋能|闭环|抓手|席位|心智|感知|沉浸式|颗粒度|组合拳|打通|沉淀|压印|铭刻|凝结|唤醒|灵动|丝滑|阻尼|呼吸感|微交互|涟漪/g;
+      const hits = [];
+      for (const tab of ['modes', 'categories', 'preview', 'storage']) {
+        document.querySelector('[data-aw-sm-tab="' + tab + '"]')?.click();
+        const txt = document.querySelector('.aw-settings-modal')?.textContent || '';
+        const m = txt.match(re);
+        if (m) hits.push({ tab, words: Array.from(new Set(m)) });
+      }
+      return hits;
+    })()`);
+
+    // 390px narrow Settings Modal Round 4 preview tab + storage check
+    await cdp.setViewport(390, 844);
+    await cdp.evalAsync(`(() => {
+      document.documentElement.setAttribute('data-aw-theme', 'obsidian');
+      document.querySelector('[data-aw-sm-tab="preview"]')?.click();
+      document.getElementById('aw-sm-media-play-rec')?.scrollIntoView({ block: 'center' });
+    })()`);
+    await new Promise((r) => setTimeout(r, 240));
+    const overflowSettingsPreviewNarrow = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    await cdp.screenshot(path.join(outDir, '56_390_obsidian_r4_settings_preview_narrow.png'));
+    await cdp.evalAsync(`(() => {
+      document.querySelector('[data-aw-sm-tab="storage"]')?.click();
+      document.getElementById('aw-sm-row-click-motion')?.scrollIntoView({ block: 'center' });
+    })()`);
+    await new Promise((r) => setTimeout(r, 240));
+    overflowSettingsR2Narrow = await cdp.evalAsync(`document.documentElement.scrollWidth - document.documentElement.clientWidth`);
+    await cdp.screenshot(path.join(outDir, '43_390_obsidian_settings_r2_narrow.png'));
+    await cdp.evalAsync(`document.getElementById('aw-sm-close')?.click()`);
+
+    const overflows = {
       overflowBilateral,
       overflowTree,
       overflowSettings,
@@ -741,9 +1537,49 @@ async function runAudit() {
       overflowIpynb,
       overflowMovWide,
       overflowMovNarrow,
+      overflowAudioWide,
+      overflowAudioNarrow,
+      overflowPortraitWide,
+      overflowPortraitNarrow,
+      overflowSettingsR2Narrow,
+      overflowSettingsPreviewNarrow,
+      overflowFinderWide,
+      overflowFinderNarrow,
+      overflowFinderSelectWide,
+      overflowFinderSelectNarrow,
+      overflowAnnotNarrow,
+      overflowFsWide,
+      overflowFsNarrow,
+    };
+
+    const report = {
+      ok: true,
+      outDir,
+      hiddenCheckHome,
+      ...overflows,
+      videoFloatingBtnCount,
       movVideoWidth,
+      portraitVideoRect,
+      soundwaveSegAudit,
+      r4FsAudit,
+      buzzwordHits,
       consoleErrors: cdp.errors,
-    }, null, 2));
+    };
+    console.log(JSON.stringify(report, null, 2));
+
+    const badOverflows = Object.entries(overflows).filter(([, v]) => Number(v) > 0);
+    if (badOverflows.length > 0) {
+      throw new Error(`Horizontal overflow detected: ${JSON.stringify(badOverflows)}`);
+    }
+    if (buzzwordHits.length > 0) {
+      throw new Error(`Banned buzzwords detected in UI: ${JSON.stringify(buzzwordHits)}`);
+    }
+    if (cdp.errors.length > 0) {
+      throw new Error(`Console/runtime errors detected: ${cdp.errors.join('; ')}`);
+    }
+    if (r4FsAudit && (!r4FsAudit.inlineVisible || !r4FsAudit.inlineInsideStage)) {
+      throw new Error(`Fullscreen inline note audit failed: ${JSON.stringify(r4FsAudit)}`);
+    }
   } finally {
     try { ws?.close(); } catch {}
     if (browserProc) {

@@ -1,8 +1,48 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFileSync } from './atomic_fs.mjs';
 import { decodeBuffer } from './encoding.mjs';
 import { canonicalKey, isHostProtectedWritePath, isSensitiveFilePath, normalizeFilePath, resolveSafeReadPath, resolveSafeWritePath } from './security.mjs';
+
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function readEditableFileBoundedSync(filePath, maxBytes = MAX_EDITABLE_BYTES) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      const e = new Error('目标不是普通文件');
+      e.code = 'AW_NOT_FILE';
+      throw e;
+    }
+    if (st.size > maxBytes) {
+      const e = new Error('文件体积超过 2 MB，请使用外部编辑器打开');
+      e.code = 'AW_TOO_LARGE';
+      throw e;
+    }
+    const cap = maxBytes + 1;
+    const chunks = [];
+    let total = 0;
+    const scratch = Buffer.alloc(Math.min(64 * 1024, cap));
+    while (total < cap) {
+      const n = fs.readSync(fd, scratch, 0, Math.min(scratch.length, cap - total), total);
+      if (n <= 0) break;
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+      total += n;
+    }
+    if (total > maxBytes) {
+      const e = new Error('文件体积超过 2 MB，请使用外部编辑器打开');
+      e.code = 'AW_TOO_LARGE';
+      throw e;
+    }
+    return { buffer: Buffer.concat(chunks, total), stat: st };
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+}
 
 export const MAX_EDITABLE_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_LEDGER_RECORDS = 60;
@@ -364,14 +404,11 @@ export class EditService {
   _persistRecords() {
     const records = this._loadRecords();
     fs.mkdirSync(this.historyDir, { recursive: true });
-    const tmpJson = `${this.ledgerPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpJson, JSON.stringify({ updatedAt: Date.now(), records }, null, 2), 'utf8');
-    try {
-      fs.renameSync(tmpJson, this.ledgerPath);
-    } catch {
-      fs.writeFileSync(this.ledgerPath, JSON.stringify({ updatedAt: Date.now(), records }, null, 2), 'utf8');
-      try { fs.unlinkSync(tmpJson); } catch {}
-    }
+    atomicWriteFileSync(
+      this.ledgerPath,
+      JSON.stringify({ updatedAt: Date.now(), records }, null, 2),
+      { encoding: 'utf8', mode: 0o600 }
+    );
 
     // Write clean Markdown report so Antigravity AI agents can read recent user edits directly via read_file
     const recent = records.slice(0, 15);
@@ -399,14 +436,7 @@ export class EditService {
       }
     }
     const mdBody = mdLines.join('\n');
-    const tmpMd = `${this.markdownReportPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpMd, mdBody, 'utf8');
-    try {
-      fs.renameSync(tmpMd, this.markdownReportPath);
-    } catch {
-      fs.writeFileSync(this.markdownReportPath, mdBody, 'utf8');
-      try { fs.unlinkSync(tmpMd); } catch {}
-    }
+    atomicWriteFileSync(this.markdownReportPath, mdBody, { encoding: 'utf8', mode: 0o600 });
   }
 
   openForEdit(rawPath) {
@@ -427,9 +457,15 @@ export class EditService {
     }
 
     let rawBuf;
+    let openStat = safe.stat;
     try {
-      rawBuf = fs.readFileSync(safe.filePath);
+      const readRes = readEditableFileBoundedSync(safe.filePath, MAX_EDITABLE_BYTES);
+      rawBuf = readRes.buffer;
+      openStat = readRes.stat;
     } catch (err) {
+      if (err?.code === 'AW_TOO_LARGE') {
+        return { ok: false, error: err.message };
+      }
       return { ok: false, error: `读取文件失败：${err?.message || err}` };
     }
 
@@ -450,12 +486,13 @@ export class EditService {
       key: safe.key,
       baselineText: normalizedText,
       lastSavedText: normalizedText,
+      lastSavedSha256: sha256Buffer(rawBuf),
       rawBackupBuffer: decoded.isNonUtf8 && decoded.encoding !== 'utf-16le' ? rawBuf : null,
       originalEncoding: decoded.encoding,
       hasBom: Boolean(decoded.hasBom),
       lineEnding,
       startedAt: now,
-      lastSavedMtimeMs: safe.stat.mtimeMs,
+      lastSavedMtimeMs: openStat.mtimeMs,
     });
 
     // Bound in-memory sessions map
@@ -475,8 +512,8 @@ export class EditService {
       encoding: decoded.encoding,
       isNonUtf8: Boolean(decoded.isNonUtf8),
       lineEnding,
-      mtimeMs: safe.stat.mtimeMs,
-      sizeBytes: safe.stat.size,
+      mtimeMs: openStat.mtimeMs,
+      sizeBytes: openStat.size,
       text: normalizedText,
       history: this.getEditHistory({ path: safe.filePath, limit: 12 }).records,
       reportPath: this.markdownReportPath,
@@ -502,7 +539,20 @@ export class EditService {
       return { ok: false, error: '编辑内容超过侧边栏安全保存上限（2 MB）' };
     }
 
-    const sess = (sessionId && this.sessions.get(sessionId)) || null;
+    let sess = null;
+    if (sessionId) {
+      const candidate = this.sessions.get(sessionId);
+      if (candidate) {
+        if (candidate.key !== safe.key) {
+          return {
+            ok: false,
+            sessionMismatch: true,
+            error: '编辑会话与目标文件不匹配，已拒绝保存以防串写覆盖',
+          };
+        }
+        sess = candidate;
+      }
+    }
     const syntax = validateEditableSyntax(safe.filePath, textLf);
     if (!syntax.valid && !forceSave) {
       return {
@@ -513,24 +563,62 @@ export class EditService {
       };
     }
 
-    // Check external / AI concurrent modification before overwriting
-    const expectedMtime = Number.isFinite(Number(baseMtimeMs))
+    // Check external / AI concurrent modification before overwriting (fail-closed)
+    const hasExplicitBaseMtime =
+      baseMtimeMs !== null &&
+      baseMtimeMs !== undefined &&
+      baseMtimeMs !== '' &&
+      Number.isFinite(Number(baseMtimeMs));
+    const expectedMtime = hasExplicitBaseMtime
       ? Number(baseMtimeMs)
       : sess?.lastSavedMtimeMs ?? null;
-    if (!forceOverwrite && expectedMtime !== null && Math.abs(safe.stat.mtimeMs - expectedMtime) > 25) {
-      try {
-        const currentDiskRaw = fs.readFileSync(safe.filePath);
-        const currentDiskLf = normalizeToLf(decodeBuffer(currentDiskRaw).text);
-        const knownText = sess ? sess.lastSavedText : null;
-        if (knownText === null || currentDiskLf !== knownText) {
+
+    if (!forceOverwrite) {
+      if (!sess && !hasExplicitBaseMtime) {
+        return {
+          ok: false,
+          conflict: true,
+          missingVersion: true,
+          diskMtimeMs: safe.stat.mtimeMs,
+          error: '缺少有效的编辑会话或文件版本基线，请重新加载文档后再保存',
+        };
+      }
+      if (sess) {
+        let currentDiskRaw;
+        let currentDiskStat;
+        try {
+          const readRes = readEditableFileBoundedSync(safe.filePath, MAX_EDITABLE_BYTES);
+          currentDiskRaw = readRes.buffer;
+          currentDiskStat = readRes.stat;
+        } catch (readErr) {
           return {
             ok: false,
             conflict: true,
-            diskMtimeMs: safe.stat.mtimeMs,
+            error: `无法核验磁盘文件当前状态，已阻止覆盖保存：${readErr?.message || readErr}`,
+          };
+        }
+        const currentDiskSha256 = sha256Buffer(currentDiskRaw);
+        const rawChanged = Boolean(sess.lastSavedSha256) && currentDiskSha256 !== sess.lastSavedSha256;
+        const staleBaseMtime =
+          hasExplicitBaseMtime &&
+          Math.abs(currentDiskStat.mtimeMs - expectedMtime) > 25 &&
+          Math.abs(Number(sess.lastSavedMtimeMs || 0) - expectedMtime) > 25;
+        if (rawChanged || staleBaseMtime) {
+          return {
+            ok: false,
+            conflict: true,
+            diskMtimeMs: currentDiskStat.mtimeMs,
             error: '该文件刚刚被 AI 或外部程序更新，请先选择重新加载或覆盖保存',
           };
         }
-      } catch {}
+      } else if (expectedMtime !== null && Math.abs(safe.stat.mtimeMs - expectedMtime) > 25) {
+        return {
+          ok: false,
+          conflict: true,
+          diskMtimeMs: safe.stat.mtimeMs,
+          error: '该文件刚刚被 AI 或外部程序更新，请先选择重新加载或覆盖保存',
+        };
+      }
     }
 
     let baselineText = sess?.baselineText;
@@ -541,7 +629,8 @@ export class EditService {
 
     if (!sess) {
       try {
-        const prevBuf = fs.readFileSync(safe.filePath);
+        const prevRead = readEditableFileBoundedSync(safe.filePath, MAX_EDITABLE_BYTES);
+        const prevBuf = prevRead.buffer;
         const prevDec = decodeBuffer(prevBuf);
         if (!prevDec.isBinary) {
           baselineText = normalizeToLf(prevDec.text);
@@ -552,7 +641,11 @@ export class EditService {
             rawBackupBuffer = prevBuf;
           }
         }
-      } catch {}
+      } catch (readErr) {
+        if (readErr?.code === 'AW_TOO_LARGE') {
+          return { ok: false, error: readErr.message };
+        }
+      }
     }
 
     if (rawBackupBuffer) {
@@ -564,21 +657,16 @@ export class EditService {
 
     const finalString = lineEnding === 'crlf' ? textLf.replace(/\n/g, '\r\n') : textLf;
     const encoded = encodeTextForWrite(finalString, originalEncoding, hasBom);
+    if (encoded.buffer.length > MAX_EDITABLE_BYTES) {
+      return { ok: false, error: '编码后的编辑内容超过侧边栏安全保存上限（2 MB）' };
+    }
 
-    const dir = path.dirname(safe.filePath);
     const base = path.basename(safe.filePath);
-    const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+    const existingMode = process.platform === 'win32' ? 0o666 : (safe.stat.mode & 0o777) || 0o644;
     try {
-      fs.writeFileSync(tmpPath, encoded.buffer);
-      try {
-        fs.renameSync(tmpPath, safe.filePath);
-      } catch {
-        fs.writeFileSync(safe.filePath, encoded.buffer);
-        try { fs.unlinkSync(tmpPath); } catch {}
-      }
+      atomicWriteFileSync(safe.filePath, encoded.buffer, { mode: existingMode });
     } catch (err) {
-      try { fs.unlinkSync(tmpPath); } catch {}
-      return { ok: false, error: `写入保存失败：${err?.message || err}` };
+      return { ok: false, error: `写入保存失败（原文件已保留）：${err?.message || err}` };
     }
 
     const newStat = fs.statSync(safe.filePath);
@@ -587,6 +675,7 @@ export class EditService {
 
     if (sess) {
       sess.lastSavedText = textLf;
+      sess.lastSavedSha256 = sha256Buffer(encoded.buffer);
       sess.lastSavedMtimeMs = newStat.mtimeMs;
       if (encoded.convertedToUtf8) {
         sess.originalEncoding = 'utf-8';

@@ -29,11 +29,12 @@
     plus: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>',
     trash: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>',
     grip: '<svg class="aw-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>',
+    search: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
     wheel: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="3" x2="12" y2="9"/><line x1="12" y1="15" x2="12" y2="21"/><line x1="3" y1="12" x2="9" y2="12"/><line x1="15" y1="12" x2="21" y2="12"/></svg>',
   });
 
   const DEFAULT_CATEGORY_RULES = Object.freeze([
-    { id: 'image', label: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'avif', 'ico'] },
+    { id: 'image', label: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'avif', 'ico', 'heic'] },
     {
       id: 'video',
       label: '视频',
@@ -41,6 +42,11 @@
         'mp4', 'm4v', 'mov', 'qt', 'mkv', 'webm', 'avi', 'flv', 'f4v', 'wmv', 'asf',
         'mts', 'm2ts', 'mpg', 'mpeg', 'ogv', '3gp', 'rmvb', 'vob', 'mxf',
       ],
+    },
+    {
+      id: 'audio',
+      label: '音频',
+      extensions: ['mp3', 'wav', 'flac', 'm4a', 'ogg', 'opus', 'aac', 'wma', 'aiff', 'aif'],
     },
     {
       id: 'doc',
@@ -53,6 +59,63 @@
         'py', 'sh', 'bash', 'ps1', 'bat', 'cmd', 'sql', 'log',
       ],
     },
+  ]);
+
+  const PRESET_CATEGORY_TEMPLATES = Object.freeze([
+    Object.freeze({
+      id: 'images',
+      aliases: Object.freeze(['image', 'images']),
+      label: '图片',
+      extensions: Object.freeze(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico', 'avif', 'heic']),
+    }),
+    Object.freeze({
+      id: 'videos',
+      aliases: Object.freeze(['video', 'videos']),
+      label: '视频',
+      extensions: Object.freeze(['mp4', 'm4v', 'mov', 'qt', 'mkv', 'webm', 'avi', 'flv', 'wmv', 'ts', 'mts', 'm2ts', 'mpg', 'mpeg', 'ogv', '3gp', 'mxf']),
+    }),
+    Object.freeze({
+      id: 'audio',
+      aliases: Object.freeze(['audio']),
+      label: '音频',
+      extensions: Object.freeze(['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac', 'opus', 'wma', 'aiff', 'aif']),
+    }),
+    Object.freeze({
+      id: 'docs',
+      aliases: Object.freeze(['doc', 'docs']),
+      label: '文档',
+      extensions: Object.freeze(['md', 'mdx', 'txt', 'pdf', 'docx', 'doc', 'odt', 'rtf', 'epub', 'pptx', 'ppt', 'odp']),
+    }),
+    Object.freeze({
+      id: 'code',
+      aliases: Object.freeze(['code']),
+      label: '代码',
+      extensions: Object.freeze(['js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'json', 'yaml', 'yml', 'toml', 'html', 'css', 'scss', 'sh', 'ps1', 'cmd', 'sql', 'rs', 'go', 'java', 'c', 'cpp']),
+    }),
+    Object.freeze({
+      id: 'data',
+      aliases: Object.freeze(['data']),
+      label: '表格数据',
+      extensions: Object.freeze(['xlsx', 'xls', 'ods', 'csv', 'tsv', 'jsonl', 'ndjson', 'sqlite', 'sqlite3', 'db']),
+    }),
+    Object.freeze({
+      id: 'creative',
+      aliases: Object.freeze(['creative']),
+      label: '工程三维',
+      extensions: Object.freeze(['psd', 'psb', 'ai', 'aep', 'aepx', 'prproj', 'mogrt', 'sesx', 'indd', 'cube', 'glb', 'gltf', 'stl', 'obj', 'blend', 'fbx']),
+    }),
+    Object.freeze({
+      id: 'subtitles',
+      aliases: Object.freeze(['subtitles', 'subtitle']),
+      label: '字幕',
+      extensions: Object.freeze(['srt', 'ass', 'ssa', 'vtt', 'lrc']),
+    }),
+    Object.freeze({
+      id: 'archives',
+      aliases: Object.freeze(['archives', 'archive']),
+      label: '压缩包',
+      extensions: Object.freeze(['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'bz2', 'xz', 'zst']),
+    }),
   ]);
 
   const WHEEL_TRIGGER_BUTTONS = Object.freeze({
@@ -151,7 +214,7 @@
     'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
   ]);
   const EXTRA_COMBO_HOTKEY_KEYS = new Set([
-    'Space', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
+    'Space', 'Enter', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
     'Semicolon', 'Quote', 'Comma', 'Period', 'Slash',
     'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
   ]);
@@ -164,6 +227,8 @@
     space: 'Space',
     spacebar: 'Space',
     ' ': 'Space',
+    enter: 'Enter',
+    return: 'Enter',
     minus: 'Minus',
     '-': 'Minus',
     equal: 'Equal',
@@ -192,6 +257,7 @@
   const HOTKEY_DISPLAY_MAP = Object.freeze({
     Backquote: '` ~',
     Space: 'Space',
+    Enter: 'Enter',
     Minus: '-',
     Equal: '=',
     BracketLeft: '[',
@@ -347,6 +413,128 @@
     return mac && compact ? parts.join('') : parts.join('+');
   }
 
+  function normalizeMediaHotkeyString(raw, { allowBareArrows = false } = {}) {
+    const text = String(raw ?? '').trim();
+    if (!text) return '';
+    if (text.length > 40) return '';
+    const parts = text.split('+').map((p) => p.trim()).filter(Boolean);
+    if (!parts.length || parts.length > 5) return '';
+    const mods = { Ctrl: false, Alt: false, Shift: false, Meta: false };
+    let mainKey = '';
+    for (const part of parts) {
+      const low = part.toLowerCase();
+      if (low === 'ctrl' || low === 'control') mods.Ctrl = true;
+      else if (low === 'alt' || low === 'option') mods.Alt = true;
+      else if (low === 'shift') mods.Shift = true;
+      else if (low === 'meta' || low === 'cmd' || low === 'command' || low === 'win' || low === 'super') mods.Meta = true;
+      else if (!mainKey) {
+        mainKey = mapSingleKeyToken(part);
+        if (!mainKey) return '';
+      } else {
+        return '';
+      }
+    }
+    if (!mainKey) return '';
+    const isAllowed = BARE_HOTKEY_KEYS.has(mainKey) || EXTRA_COMBO_HOTKEY_KEYS.has(mainKey) || /^[A-Z0-9]$/.test(mainKey);
+    if (!isAllowed) return '';
+    const hasMod = mods.Ctrl || mods.Alt || mods.Shift || mods.Meta;
+    if (!hasMod && mainKey === 'Tab') return '';
+    if (!allowBareArrows && !hasMod && (mainKey === 'ArrowLeft' || mainKey === 'ArrowRight')) return '';
+    const orderedMods = ['Ctrl', 'Alt', 'Shift', 'Meta'].filter((m) => mods[m]);
+    return orderedMods.length ? `${orderedMods.join('+')}+${mainKey}` : mainKey;
+  }
+
+  function normalizeMediaSeekKeyString(raw) {
+    const norm = normalizeMediaHotkeyString(raw, { allowBareArrows: true });
+    if (!norm || norm.includes('+')) return '';
+    if (norm === 'Tab' || norm === 'Space' || norm === 'Enter') return '';
+    return norm;
+  }
+
+  function parseMediaHotkeySpec(raw, opts = {}) {
+    const norm = normalizeMediaHotkeyString(raw, opts);
+    if (!norm) return null;
+    const parts = norm.split('+');
+    const key = parts[parts.length - 1];
+    const modSet = new Set(parts.slice(0, -1));
+    return {
+      canonical: norm,
+      ctrl: modSet.has('Ctrl'),
+      alt: modSet.has('Alt'),
+      shift: modSet.has('Shift'),
+      meta: modSet.has('Meta'),
+      key,
+    };
+  }
+
+  function eventToMediaHotkeyString(ev, opts = {}) {
+    if (!ev) return { ok: false, reason: 'invalid' };
+    const k = String(ev.key || '');
+    const c = String(ev.code || '');
+    if (k === 'Escape' || c === 'Escape') return { ok: false, reason: 'cancel' };
+    if (
+      k === 'Control' || k === 'Alt' || k === 'Shift' || k === 'Meta' ||
+      /^(Control|Alt|Shift|Meta)(Left|Right)$/.test(c)
+    ) {
+      return { ok: false, reason: 'modifier_only' };
+    }
+    const mainKey = extractMainKeyFromEvent(ev);
+    if (!mainKey) return { ok: false, reason: 'unsupported' };
+    if (opts.seekBaseOnly) {
+      const seekKey = normalizeMediaSeekKeyString(mainKey);
+      if (!seekKey) return { ok: false, reason: 'unsupported' };
+      return { ok: true, hotkey: seekKey };
+    }
+    const mods = [];
+    if (ev.ctrlKey) mods.push('Ctrl');
+    if (ev.altKey) mods.push('Alt');
+    if (ev.shiftKey) mods.push('Shift');
+    if (ev.metaKey) mods.push('Meta');
+    const spec = normalizeMediaHotkeyString(mods.length ? `${mods.join('+')}+${mainKey}` : mainKey, opts);
+    if (!spec) return { ok: false, reason: 'unsupported' };
+    return { ok: true, hotkey: spec };
+  }
+
+  function matchesMediaHotkeyEvent(ev, hotkeyRaw, opts = {}) {
+    const parsed = parseMediaHotkeySpec(hotkeyRaw, opts);
+    if (!parsed || !ev) return false;
+    if (
+      Boolean(ev.ctrlKey) !== parsed.ctrl ||
+      Boolean(ev.altKey) !== parsed.alt ||
+      Boolean(ev.shiftKey) !== parsed.shift ||
+      Boolean(ev.metaKey) !== parsed.meta
+    ) {
+      return false;
+    }
+    return extractMainKeyFromEvent(ev) === parsed.key;
+  }
+
+  function matchesMediaSeekKeyEvent(ev, seekKeyRaw) {
+    const key = normalizeMediaSeekKeyString(seekKeyRaw);
+    if (!key || !ev || ev.metaKey) return null;
+    if (extractMainKeyFromEvent(ev) !== key) return null;
+    const modCount = (ev.ctrlKey ? 1 : 0) + (ev.shiftKey ? 1 : 0) + (ev.altKey ? 1 : 0);
+    if (modCount > 1) return null;
+    if (ev.altKey) return 'alt';
+    if (ev.ctrlKey) return 'ctrl';
+    if (ev.shiftKey) return 'shift';
+    return 'base';
+  }
+
+  function formatMediaHotkeyLabel(hotkeyRaw, { compact = false, allowBareArrows = true } = {}) {
+    if (!String(hotkeyRaw || '').trim()) return '已禁用';
+    const parsed = parseMediaHotkeySpec(hotkeyRaw, { allowBareArrows });
+    if (!parsed) return String(hotkeyRaw);
+    const mac = isMacPlatform();
+    const parts = [];
+    if (parsed.ctrl) parts.push(mac ? '⌃' : 'Ctrl');
+    if (parsed.alt) parts.push(mac ? '⌥' : 'Alt');
+    if (parsed.shift) parts.push(mac ? '⇧' : 'Shift');
+    if (parsed.meta) parts.push(mac ? '⌘' : 'Win');
+    parts.push(HOTKEY_DISPLAY_MAP[parsed.key] || parsed.key);
+    return mac && compact ? parts.join('') : parts.join('+');
+  }
+
   function buttonToButtonsMask(button) {
     if (button === 0) return 1;
     if (button === 1) return 4;
@@ -452,11 +640,117 @@
   function pickIconForCategory(cat) {
     const id = String(cat?.id || '').toLowerCase();
     const label = String(cat?.label || '');
-    if (id === 'image' || /图|画|像/.test(label)) return ICONS.image;
-    if (id === 'video' || /视|片|影/.test(label)) return ICONS.video;
-    if (id === 'doc' || /文|档|稿|词/.test(label)) return ICONS.file;
+    if (id === 'image' || id === 'images' || /图|画|像/.test(label)) return ICONS.image;
+    if (id === 'video' || id === 'videos' || /视|片|影/.test(label)) return ICONS.video;
+    if (id === 'audio' || /音|声|乐|播/.test(label)) return ICONS.audio;
+    if (id === 'doc' || id === 'docs' || /文|档|稿|词/.test(label)) return ICONS.file;
     if (id === 'code' || /码|脚/.test(label)) return ICONS.code;
+    if (id === 'subtitles' || /字幕/.test(label)) return ICONS.list;
     return ICONS.layers;
+  }
+
+  function normalizeExtList(raw) {
+    const arr = Array.isArray(raw)
+      ? raw
+      : String(raw || '')
+          .split(/[,;\s]+/)
+          .filter(Boolean);
+    return Array.from(
+      new Set(
+        arr
+          .map((e) => String(e || '').replace(/^\.+/, '').trim().toLowerCase())
+          .filter((e) => e && /^[a-z0-9]{1,16}$/.test(e))
+      )
+    );
+  }
+
+  function findMatchingCategoryRuleIndex(rules, preset) {
+    if (!Array.isArray(rules) || !preset) return -1;
+    const aliases = new Set([String(preset.id || '').toLowerCase(), ...(preset.aliases || []).map((a) => String(a).toLowerCase())]);
+    const targetLabel = String(preset.label || '').trim();
+    for (let i = 0; i < rules.length; i++) {
+      const r = rules[i];
+      if (!r) continue;
+      const rid = String(r.id || '').trim().toLowerCase();
+      const rLabel = String(r.label || '').trim();
+      if (rid && aliases.has(rid)) return i;
+      if (targetLabel && rLabel === targetLabel) return i;
+    }
+    return -1;
+  }
+
+  function computePresetCategoryStatus(rules, preset) {
+    const idx = findMatchingCategoryRuleIndex(rules, preset);
+    if (idx === -1) {
+      return { status: 'missing', matchIndex: -1, missingExts: [...(preset?.extensions || [])] };
+    }
+    const existingExts = new Set(normalizeExtList(rules[idx].extensions ?? rules[idx].extensionsRaw));
+    const claimedByOthers = new Set();
+    for (let j = 0; j < rules.length; j++) {
+      if (j === idx) continue;
+      for (const ext of normalizeExtList(rules[j]?.extensions ?? rules[j]?.extensionsRaw)) {
+        claimedByOthers.add(ext);
+      }
+    }
+    const missingExts = (preset.extensions || []).filter((e) => {
+      const low = String(e).toLowerCase();
+      return !existingExts.has(low) && !claimedByOthers.has(low);
+    });
+    return {
+      status: missingExts.length === 0 ? 'complete' : 'partial',
+      matchIndex: idx,
+      missingExts,
+    };
+  }
+
+  function applyPresetCategoryToRules(rawRules, presetId, { maxRules = 8 } = {}) {
+    const preset = PRESET_CATEGORY_TEMPLATES.find((p) => p.id === presetId || (p.aliases || []).includes(presetId));
+    const rules = (Array.isArray(rawRules) ? rawRules : []).map((r) => ({
+      id: String(r?.id || ''),
+      label: String(r?.label || ''),
+      extensions: normalizeExtList(r?.extensions ?? r?.extensionsRaw),
+    }));
+    if (!preset) {
+      return { ok: false, reason: 'unknown_preset', rules };
+    }
+    const statusInfo = computePresetCategoryStatus(rules, preset);
+    if (statusInfo.status === 'complete') {
+      return { ok: true, mode: 'noop', matchIndex: statusInfo.matchIndex, addedExts: [], rules };
+    }
+    if (statusInfo.status === 'partial') {
+      const target = rules[statusInfo.matchIndex];
+      target.extensions = Array.from(new Set([...target.extensions, ...statusInfo.missingExts]));
+      return {
+        ok: true,
+        mode: 'completed',
+        matchIndex: statusInfo.matchIndex,
+        addedExts: statusInfo.missingExts,
+        rules,
+      };
+    }
+    if (rules.length >= maxRules) {
+      return { ok: false, reason: 'max_reached', maxRules, rules };
+    }
+    const claimed = new Set(preset.extensions.map((e) => String(e).toLowerCase()));
+    let strippedCount = 0;
+    for (const r of rules) {
+      const before = r.extensions.length;
+      r.extensions = r.extensions.filter((e) => !claimed.has(e));
+      strippedCount += before - r.extensions.length;
+    }
+    rules.push({
+      id: preset.id,
+      label: preset.label,
+      extensions: [...preset.extensions],
+    });
+    return {
+      ok: true,
+      mode: 'added',
+      matchIndex: rules.length - 1,
+      strippedCount,
+      addedExts: [...preset.extensions],
+      rules,
+    };
   }
 
   function sanitizeRulesClient(rules) {
@@ -869,7 +1163,48 @@
           bodyHtml = `<div class="aw-preview-empty">${data.noFfmpeg ? '未检测到本机 ffmpeg，无法抽取视频前段预览，点击直接打开' : '正在抽取视频非黑帧...'}</div>`;
         }
       } else if (data.kind === 'audio') {
-        bodyHtml = `<div class="aw-preview-empty">${ICONS.audio}<span>音频文件 (${esc(badge)}) · 点击播放</span></div>`;
+        const peaks = Array.isArray(data.miniPeaks) ? data.miniPeaks : [];
+        const metaChips = [];
+        if (data.durationText) metaChips.push(data.durationText);
+        if (data.sampleRateText) metaChips.push(data.sampleRateText);
+        if (data.bitsPerSample) metaChips.push(`${data.bitsPerSample}-bit`);
+        if (data.channelLabel) metaChips.push(data.channelLabel);
+        const metaLine = metaChips.length
+          ? `<div class="aw-preview-audio-meta">${metaChips.map((m) => `<span>${esc(m)}</span>`).join('<span class="aw-preview-audio-dot">·</span>')}</div>`
+          : '';
+        if (peaks.length) {
+          const w = 256;
+          const h = 44;
+          const mid = h / 2;
+          const n = Math.min(64, peaks.length);
+          const step = w / n;
+          const barW = Math.max(1.5, step * 0.62);
+          const bars = [];
+          for (let i = 0; i < n; i++) {
+            const p = Math.max(0.05, Math.min(1, Number(peaks[i]) || 0));
+            const bh = Math.max(2.4, p * (h - 6));
+            const x = (i * step + (step - barW) / 2).toFixed(2);
+            const y = (mid - bh / 2).toFixed(2);
+            bars.push(`<rect x="${x}" y="${y}" width="${barW.toFixed(2)}" height="${bh.toFixed(2)}" rx="1" />`);
+          }
+          bodyHtml = `
+            <div class="aw-preview-audio">
+              <div class="aw-preview-audio-wave">
+                <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+                  <line x1="0" y1="${mid}" x2="${w}" y2="${mid}" class="aw-preview-audio-axis" />
+                  <g class="aw-preview-audio-bars">${bars.join('')}</g>
+                </svg>
+              </div>
+              ${metaLine}
+              <div class="aw-preview-more">点击打开插件预览试听（悬停静音预览）</div>
+            </div>`;
+        } else {
+          bodyHtml = `
+            <div class="aw-preview-audio">
+              <div class="aw-preview-empty">${ICONS.audio}<span>音频文件 (${esc(badge)}) · 点击打开插件预览</span></div>
+              ${metaLine}
+            </div>`;
+        }
       } else if (data.kind === 'directory') {
         const rows = (data.entries || []).slice(0, 8)
           .map((e) => `<div class="aw-preview-dir-row">${e.isDirectory ? ICONS.folder : pickIconForItem(e.name)}<span>${esc(e.name)}</span></div>`)
@@ -1260,6 +1595,7 @@
   return {
     ICONS,
     DEFAULT_CATEGORY_RULES,
+    PRESET_CATEGORY_TEMPLATES,
     WHEEL_TRIGGER_BUTTONS,
     WHEEL_TRIGGER_MODIFIERS,
     WHEEL_HOLD_SENSITIVITIES,
@@ -1272,6 +1608,13 @@
     matchesHotkeyEvent,
     isHotkeyReleaseEvent,
     formatHotkeyLabel,
+    normalizeMediaHotkeyString,
+    normalizeMediaSeekKeyString,
+    parseMediaHotkeySpec,
+    eventToMediaHotkeyString,
+    matchesMediaHotkeyEvent,
+    matchesMediaSeekKeyEvent,
+    formatMediaHotkeyLabel,
     buttonToButtonsMask,
     compareSemverClient,
     computeUpdateStateClient,
@@ -1281,6 +1624,9 @@
     markNode,
     pickIconForItem,
     pickIconForCategory,
+    findMatchingCategoryRuleIndex,
+    computePresetCategoryStatus,
+    applyPresetCategoryToRules,
     sanitizeRulesClient,
     classifyPathClient,
     formatBytes,

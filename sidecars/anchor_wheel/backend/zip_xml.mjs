@@ -164,6 +164,10 @@ export function readZipArchive(rawBuffer, options = {}) {
     if (rec.uncompressedSize > maxEntryBytes) {
       throw new Error(`ZIP entry exceeds size cap (${rec.name})`);
     }
+    const remainingTotal = maxTotalBytes - totalDecompressed;
+    if (remainingTotal <= 0 || rec.uncompressedSize > remainingTotal) {
+      throw new Error('ZIP archive exceeds cumulative decompression safety limit');
+    }
     const lh = rec.localHeaderOffset;
     if (lh < 0 || lh + 30 > buf.length || buf.readUInt32LE(lh) !== 0x04034b50) {
       throw new Error(`Corrupt ZIP local header: ${rec.name}`);
@@ -176,11 +180,15 @@ export function readZipArchive(rawBuffer, options = {}) {
       throw new Error(`Corrupt ZIP entry bounds: ${rec.name}`);
     }
     const compressed = buf.subarray(dataStart, dataEnd);
+    const entryMaxOut = Math.min(maxEntryBytes, remainingTotal);
     let out;
     if (rec.method === 0) {
+      if (compressed.length > entryMaxOut) {
+        throw new Error('ZIP archive exceeds cumulative decompression safety limit');
+      }
       out = Buffer.from(compressed);
     } else if (rec.method === 8) {
-      out = zlib.inflateRawSync(compressed, { maxOutputLength: maxEntryBytes });
+      out = zlib.inflateRawSync(compressed, { maxOutputLength: entryMaxOut });
     } else {
       throw new Error(`Unsupported ZIP compression method ${rec.method} for ${rec.name}`);
     }
@@ -301,48 +309,101 @@ export function localName(tagName) {
   return idx >= 0 ? s.slice(idx + 1) : s;
 }
 
+const MAX_ATTRS_PER_TAG = 128;
+const MAX_TAG_BYTES = 65536;
+
 function parseAttributes(attrStr) {
   const attrs = Object.create(null);
   if (!attrStr || !attrStr.trim()) return attrs;
-  const re = /([a-zA-Z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-  let m;
-  while ((m = re.exec(attrStr)) !== null) {
-    const key = m[1];
-    const val = decodeXmlEntities(m[2] !== undefined ? m[2] : m[3]);
+  const s = String(attrStr);
+  const len = Math.min(s.length, MAX_TAG_BYTES);
+  let i = 0;
+  let count = 0;
+  // Single-pass O(N) cursor scanner (immune to quadratic regex backtracking on malformed tags)
+  while (i < len && count < MAX_ATTRS_PER_TAG) {
+    while (i < len && s.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len) {
+      const c = s.charCodeAt(i);
+      const ok =
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 95 || // _
+        c === 58 || // :
+        c === 46 || // .
+        c === 45;   // -
+      if (!ok) break;
+      i++;
+    }
+    if (i === nameStart) {
+      i++;
+      continue;
+    }
+    const key = s.slice(nameStart, i);
+    while (i < len && s.charCodeAt(i) <= 32) i++;
+    if (i >= len || s[i] !== '=') continue;
+    i++; // consume '='
+    while (i < len && s.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    const q = s[i];
+    if (q !== '"' && q !== "'") continue;
+    i++; // consume opening quote
+    const valStart = i;
+    const valEnd = s.indexOf(q, valStart);
+    if (valEnd === -1 || valEnd > len) break;
+    const val = decodeXmlEntities(s.slice(valStart, valEnd));
+    i = valEnd + 1;
     attrs[key] = val;
     const colon = key.indexOf(':');
     if (colon >= 0) {
       const local = key.slice(colon + 1);
       if (attrs[local] === undefined) attrs[local] = val;
     }
+    count++;
   }
   return attrs;
 }
+
+const MAX_XML_DEPTH = 256;
+const MAX_XML_NODES = 120000;
 
 /**
  * Fast, forgiving, zero-dependency XML tree parser designed for OOXML, ODF, and XHTML.
  * Returns a root document node: `{ tag: '#root', local: '#root', attrs: {}, children: [...] }`.
  */
-export function parseXml(xmlInput) {
+export function parseXml(xmlInput, { maxDepth = MAX_XML_DEPTH, maxNodes = MAX_XML_NODES } = {}) {
   const src = String(xmlInput || '');
+  const safeMaxDepth = Math.max(8, Math.min(1024, Number(maxDepth) || MAX_XML_DEPTH));
+  const safeMaxNodes = Math.max(100, Math.min(500000, Number(maxNodes) || MAX_XML_NODES));
   const root = { tag: '#root', local: '#root', attrs: Object.create(null), children: [] };
   const stack = [root];
   const len = src.length;
   let i = 0;
+  let nodeCount = 0;
+  let overflowDepth = 0;
 
   while (i < len) {
+    if (nodeCount >= safeMaxNodes) break;
     const lt = src.indexOf('<', i);
     if (lt === -1) {
-      if (i < len) {
+      if (i < len && overflowDepth === 0) {
         const txt = decodeXmlEntities(src.slice(i));
-        if (txt) stack[stack.length - 1].children.push({ text: txt });
+        if (txt) {
+          stack[stack.length - 1].children.push({ text: txt });
+          nodeCount++;
+        }
       }
       break;
     }
 
-    if (lt > i) {
+    if (lt > i && overflowDepth === 0) {
       const txt = decodeXmlEntities(src.slice(i, lt));
-      if (txt) stack[stack.length - 1].children.push({ text: txt });
+      if (txt) {
+        stack[stack.length - 1].children.push({ text: txt });
+        nodeCount++;
+      }
     }
 
     // Comments <!-- ... -->
@@ -356,7 +417,10 @@ export function parseXml(xmlInput) {
     if (src.startsWith('<![CDATA[', lt)) {
       const end = src.indexOf(']]>', lt + 9);
       const cdata = end === -1 ? src.slice(lt + 9) : src.slice(lt + 9, end);
-      if (cdata) stack[stack.length - 1].children.push({ text: cdata });
+      if (cdata && overflowDepth === 0) {
+        stack[stack.length - 1].children.push({ text: cdata });
+        nodeCount++;
+      }
       i = end === -1 ? len : end + 3;
       continue;
     }
@@ -413,6 +477,10 @@ export function parseXml(xmlInput) {
 
     // Closing tag </...>
     if (rawTag[0] === '/') {
+      if (overflowDepth > 0) {
+        overflowDepth--;
+        continue;
+      }
       const closeName = rawTag.slice(1).trim();
       const closeLocal = localName(closeName);
       // Unwind stack defensively if mismatched
@@ -429,6 +497,16 @@ export function parseXml(xmlInput) {
     const body = selfClosing ? rawTag.slice(0, -1).trim() : rawTag.trim();
     if (!body) continue;
 
+    if (overflowDepth > 0) {
+      if (!selfClosing) overflowDepth++;
+      continue;
+    }
+
+    if (stack.length > safeMaxDepth) {
+      if (!selfClosing) overflowDepth = 1;
+      continue;
+    }
+
     let nameEnd = 0;
     while (nameEnd < body.length && !/\s/.test(body[nameEnd])) nameEnd++;
     const tag = body.slice(0, nameEnd);
@@ -440,6 +518,7 @@ export function parseXml(xmlInput) {
       children: [],
     };
     stack[stack.length - 1].children.push(node);
+    nodeCount++;
     if (!selfClosing) {
       stack.push(node);
     }
@@ -453,8 +532,8 @@ export function parseXml(xmlInput) {
  * (when non-empty) and discarding duplicate `<mc:Fallback>` branches so shapes, images,
  * and Word/PPT textboxes are never rendered twice.
  */
-export function pruneAlternateContent(node) {
-  if (!node || !Array.isArray(node.children) || !node.children.length) return node;
+export function pruneAlternateContent(node, depth = 0) {
+  if (!node || !Array.isArray(node.children) || !node.children.length || depth > MAX_XML_DEPTH) return node;
   const next = [];
   for (const ch of node.children) {
     if (!ch || ch.text !== undefined) {
@@ -466,12 +545,12 @@ export function pruneAlternateContent(node) {
       const fallback = findChild(ch, 'Fallback');
       const picked = choice && Array.isArray(choice.children) && choice.children.length ? choice : fallback;
       if (picked && Array.isArray(picked.children)) {
-        pruneAlternateContent(picked);
+        pruneAlternateContent(picked, depth + 1);
         for (const sub of picked.children) next.push(sub);
       }
       continue;
     }
-    pruneAlternateContent(ch);
+    pruneAlternateContent(ch, depth + 1);
     next.push(ch);
   }
   node.children = next;
@@ -502,23 +581,23 @@ export function findChildren(node, targetLocal) {
   return out;
 }
 
-export function findAll(node, targetLocal, out = []) {
-  if (!node || !Array.isArray(node.children)) return out;
+export function findAll(node, targetLocal, out = [], depth = 0) {
+  if (!node || !Array.isArray(node.children) || depth > MAX_XML_DEPTH) return out;
   for (const ch of node.children) {
     if (!ch || ch.text !== undefined) continue;
     if (ch.local === targetLocal) out.push(ch);
-    if (ch.children?.length) findAll(ch, targetLocal, out);
+    if (ch.children?.length) findAll(ch, targetLocal, out, depth + 1);
   }
   return out;
 }
 
-export function collectText(node) {
-  if (!node) return '';
+export function collectText(node, depth = 0) {
+  if (!node || depth > MAX_XML_DEPTH) return '';
   if (node.text !== undefined) return node.text;
   if (!Array.isArray(node.children)) return '';
   let out = '';
   for (const ch of node.children) {
-    out += collectText(ch);
+    out += collectText(ch, depth + 1);
   }
   return out;
 }

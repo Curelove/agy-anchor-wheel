@@ -14,6 +14,16 @@
   } catch {}
 
   const BOOT = W.__agAnchorWheelBoot || { settings: {}, wheelCss: '' };
+  const _rpcBindingName = String(BOOT.bindingName || '').trim();
+  const _rpcResolveName = String(BOOT.resolveName || '__agAnchorWheelResolve').trim();
+  const _rpcNonce = String(BOOT.rpcNonce || '');
+  const _nativeJsonStringify = JSON.stringify;
+  const _nativeRpcFn =
+    _rpcBindingName && typeof W[_rpcBindingName] === 'function' ? W[_rpcBindingName] : null;
+  if (_rpcBindingName) {
+    try { delete W[_rpcBindingName]; } catch {}
+    try { delete W.__agAnchorWheelBoot; } catch {}
+  }
   const S = W.AnchorWheelNavShared;
   const STYLE_ID = 'aw-native-styles';
   const STRIP_ID = 'aw-companion-strip';
@@ -40,6 +50,7 @@
   let activeTabTriggerMode = false;
   let encodingOverlayVisible = false;
   let docOverlayVisible = false;
+  let docOverlayTargetKey = '';
   let editorOverlayVisible = false;
   let editorInstance = null;
   let editorRenderSeq = 0;
@@ -73,6 +84,7 @@
   let layoutWheelInstance = null;
   let aeTreeInstance = null;
   let settingsModalInstance = null;
+  let fileFinderModalInstance = null;
   let storeUnsubscribe = null;
   let suppressNextAuxClick = false;
   let suppressNextContextMenu = false;
@@ -85,23 +97,49 @@
     compatibility: BOOT.compatibility || null,
   };
   let latestUpdateInfo = null;
+  let latestFfmpegStatus = BOOT.ffmpegStatus || null;
   let bgUpdateAttempted = false;
   let sessionDismissedUpdateVer = '';
 
-  function applyThemeAttr(el) {
+  function applyThemeAttr(el, { isPanelHost = false } = {}) {
     if (!el || !el.setAttribute) return;
     const t = settings?.theme || 'auto';
     if (t && t !== 'auto') el.setAttribute('data-aw-theme', t);
     else el.removeAttribute('data-aw-theme');
+
+    if (isPanelHost && t && t !== 'auto' && settings?.explicitThemePanelScope === 'full_panel') {
+      el.setAttribute('data-aw-panel-scope', 'full_panel');
+    } else {
+      el.removeAttribute('data-aw-panel-scope');
+    }
+
+    if (settings?.uiClickMotionEnabled === true) {
+      el.setAttribute('data-aw-click-motion', '1');
+    } else {
+      el.removeAttribute('data-aw-click-motion');
+    }
   }
 
   function applyThemeToNativeNodes() {
     applyThemeAttr(D.getElementById(STRIP_ID));
     applyThemeAttr(D.getElementById(PORTAL_ID));
-    applyThemeAttr(D.getElementById(OVERLAY_ID));
-    applyThemeAttr(D.getElementById(DOC_OVERLAY_ID));
-    applyThemeAttr(D.getElementById(EDITOR_OVERLAY_ID));
+    applyThemeAttr(D.getElementById(OVERLAY_ID), { isPanelHost: true });
+    applyThemeAttr(D.getElementById(DOC_OVERLAY_ID), { isPanelHost: true });
+    applyThemeAttr(D.getElementById(EDITOR_OVERLAY_ID), { isPanelHost: true });
     applyThemeAttr(D.getElementById(UPDATE_PUSH_ID));
+    fileFinderModalInstance?.setTheme?.(settings?.theme || 'auto');
+    fileFinderModalInstance?.setClickMotion?.(Boolean(settings?.uiClickMotionEnabled));
+  }
+
+  function isVideoFullscreenActive() {
+    return Boolean(D.fullscreenElement || D.querySelector('.aw-video-stage[data-aw-fullscreen]'));
+  }
+
+  function resolveFsSideSetting(s) {
+    const side = s?.videoFullscreenStripSide;
+    if (side === 'bottom' || side === 'top' || side === 'left' || side === 'right') return side;
+    if (s?.videoFullscreenControlMode === 'side_strip') return 'right';
+    return 'bottom';
   }
 
   function markOwned(el) {
@@ -217,7 +255,7 @@
   }
 
   // ── RPC Bridge ──────────────────────────────────────────────────────────
-  W.__agAnchorWheelResolve = (id, res) => {
+  W[_rpcResolveName] = (id, res) => {
     const rec = pendingRpc.get(id);
     if (!rec) return;
     clearTimeout(rec.timer);
@@ -226,7 +264,9 @@
   };
 
   function callRpc(action, params = {}, timeoutMs = 5000) {
-    if (destroyed || typeof W.__agAnchorWheelCall !== 'function') {
+    const caller =
+      _nativeRpcFn || (typeof W.__agAnchorWheelCall === 'function' ? W.__agAnchorWheelCall : null);
+    if (destroyed || typeof caller !== 'function') {
       return Promise.resolve({ ok: false, offline: true });
     }
     const id = ++rpcSeq;
@@ -237,7 +277,10 @@
       }, timeoutMs);
       pendingRpc.set(id, { resolve, timer });
       try {
-        W.__agAnchorWheelCall(JSON.stringify({ ...params, id, action, conversationId: resolveConversationId() }));
+        const payload = _rpcNonce
+          ? { ...params, id, action, nonce: _rpcNonce, conversationId: resolveConversationId() }
+          : { ...params, id, action, conversationId: resolveConversationId() };
+        caller(_nativeJsonStringify(payload));
       } catch (err) {
         clearTimeout(timer);
         pendingRpc.delete(id);
@@ -916,6 +959,26 @@
     }
     if (!settingsModalInstance && W.AnchorWheelSettingsModal) {
       settingsModalInstance = W.AnchorWheelSettingsModal.createSettingsModal({ document: D, mountRoot: D.body });
+    }
+    if (!fileFinderModalInstance && W.AnchorWheelFileFinder) {
+      fileFinderModalInstance = W.AnchorWheelFileFinder.createFileFinderModal({
+        container: D.body,
+        getTheme: () => settings?.theme || 'auto',
+        getClickMotion: () => Boolean(settings?.uiClickMotionEnabled),
+        searchFiles: (params = {}) => callRpc('searchConversationFiles', params, 20000),
+        onOpenFile: async (item) => {
+          if (!item?.path) return;
+          const ok = openPathInNativeTab(item.path);
+          if (!ok) showToast('未能打开目标文件标签');
+        },
+        onOpenConversation: async (item) => openConversationById(item?.conversationId),
+        onRevealFile: async (item) => {
+          if (!item?.path) return;
+          const res = await callRpc('revealInExplorer', { path: item.path }, 8000);
+          if (!res?.ok) showToast(`定位文件夹失败：${res?.error || '未知错误'}`);
+        },
+        onNotify: (msg) => showToast(msg),
+      });
     }
   }
 
@@ -1801,34 +1864,81 @@
       D.querySelector('[data-testid="agent-input-box"] textarea');
     if (!ce) return false;
 
+    const pillSelector = '[data-testid="entity-pill"], .inline-pill';
     const existing = String('value' in ce ? ce.value : ce.textContent || '');
-    const needsNewline = existing.length > 0 && !/\n$/.test(existing) && text.includes('\n');
-    const needsSpace = !needsNewline && existing.length > 0 && !/\s$/.test(existing);
+    const beforePills = !('value' in ce) ? Array.from(ce.querySelectorAll?.(pillSelector) || []) : [];
+    const beforePillTexts = beforePills.map((n) => String(n.textContent || ''));
+    const hasExistingContent = existing.length > 0 || beforePills.length > 0;
+    const needsNewline = hasExistingContent && !/\n$/.test(existing) && text.includes('\n');
+    const needsSpace = !needsNewline && hasExistingContent && !/\s$/.test(existing);
     const payload = `${needsNewline ? '\n' : needsSpace ? ' ' : ''}${text}`;
 
     try { ce.focus?.(); } catch {}
 
     if ('value' in ce && typeof ce.value === 'string') {
-      const start = typeof ce.selectionStart === 'number' ? ce.selectionStart : ce.value.length;
-      const end = typeof ce.selectionEnd === 'number' ? ce.selectionEnd : ce.value.length;
-      ce.value = ce.value.slice(0, start) + payload + ce.value.slice(end);
+      // Always perform lossless append at the end so existing text / selection is never overwritten
+      ce.value = existing + payload;
+      try {
+        ce.selectionStart = ce.value.length;
+        ce.selectionEnd = ce.value.length;
+      } catch {}
       try {
         ce.dispatchEvent(new Event('input', { bubbles: true }));
       } catch {}
       return true;
     }
 
+    const resolveAppendContainer = () => {
+      const lastEl = ce.lastElementChild;
+      if (
+        lastEl &&
+        /^(P|DIV)$/i.test(lastEl.tagName) &&
+        !lastEl.matches?.(pillSelector) &&
+        lastEl.getAttribute?.('contenteditable') !== 'false'
+      ) {
+        return lastEl;
+      }
+      return ce;
+    };
+
+    const placeCaretAtEnd = (containerEl) => {
+      try {
+        const sel = W.getSelection?.();
+        if (sel && typeof D.createRange === 'function') {
+          const range = D.createRange();
+          range.selectNodeContents(containerEl || ce);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } catch {}
+    };
+
+    const targetContainer = resolveAppendContainer();
+    placeCaretAtEnd(targetContainer);
+
     let inserted = false;
     try {
       if (typeof D.execCommand === 'function') {
-        const before = ce.textContent;
+        const beforeLen = existing.length;
         const ok = D.execCommand('insertText', false, payload);
-        if (ok && ce.textContent !== before) inserted = true;
+        const afterText = String(ce.textContent || '');
+        const afterPills = Array.from(ce.querySelectorAll?.(pillSelector) || []);
+        const pillsIntact =
+          beforePills.length === 0 ||
+          (afterPills.length >= beforePills.length &&
+            beforePillTexts.every((t, idx) => String(afterPills[idx]?.textContent || '') === t));
+        if (ok && afterText.length > beforeLen && pillsIntact) {
+          inserted = true;
+        }
       }
     } catch {}
 
     if (!inserted) {
-      ce.textContent = existing + payload;
+      // Lossless DOM fallback: NEVER overwrite ce.textContent, append text node to preserve pills & formatting
+      const appendHost = resolveAppendContainer();
+      appendHost.appendChild(D.createTextNode(payload));
+      placeCaretAtEnd(appendHost);
       try {
         const EvCtor = W.InputEvent || W.Event;
         if (typeof EvCtor === 'function') {
@@ -2549,7 +2659,7 @@
     const overlay = existing || markOwned(D.createElement('div'));
     overlay.id = OVERLAY_ID;
     overlay.className = 'aw-encoding-overlay';
-    applyThemeAttr(overlay);
+    applyThemeAttr(overlay, { isPanelHost: true });
     const isMd = /\.(md|mdx)$/i.test(activeFilePath);
     const bodyHtml = isMd
       ? `<article class="aw-md-doc">${W.AnchorWheelMarkdown.renderMarkdown(res.text)}</article>`
@@ -2565,7 +2675,7 @@
               .join('')}
           </select>
           <button type="button" id="aw-ov-conv" class="aw-primary-btn">转为 UTF-8 保存</button>
-          <button type="button" id="aw-ov-close" class="aw-ghost-btn">恢复原生视图</button>
+          <button type="button" id="aw-ov-close" class="aw-ghost-btn">切回官方预览</button>
         </div>
       </div>
       ${bodyHtml}
@@ -2689,14 +2799,20 @@
 
   function inspectHostFileViewState(contentWrap) {
     if (!contentWrap) return 'missing';
-    // Check for broken companion/native <video> elements BEFORE yielding to companion_mounted
+    // Check for broken companion/native <video> or <audio> elements BEFORE yielding to companion_mounted
     const isBrokenVid = (v) =>
       Boolean(v) &&
       (Boolean(v.error) || v.networkState === 3 || (v.readyState >= 1 && v.videoWidth === 0 && v.videoHeight === 0));
+    const isBrokenAud = (a) => Boolean(a) && (Boolean(a.error) || a.networkState === 3);
     const directVids = contentWrap.querySelectorAll?.('video') || [];
     for (const v of directVids) {
       if (v.closest?.('[data-aw-owned="1"]')) continue;
       if (isBrokenVid(v)) return 'unsupported';
+    }
+    const directAuds = contentWrap.querySelectorAll?.('audio') || [];
+    for (const a of directAuds) {
+      if (a.closest?.('[data-aw-owned="1"]')) continue;
+      if (isBrokenAud(a)) return 'unsupported';
     }
     const directIframes = contentWrap.querySelectorAll?.('iframe') || [];
     for (const ifr of directIframes) {
@@ -2704,6 +2820,8 @@
       try {
         const iv = ifr.contentDocument?.querySelector?.('video');
         if (isBrokenVid(iv)) return 'unsupported';
+        const ia = ifr.contentDocument?.querySelector?.('audio');
+        if (isBrokenAud(ia)) return 'unsupported';
       } catch {}
     }
     if (
@@ -2755,23 +2873,29 @@
             } catch {}
           }
         }
+      } else if (tag === 'AUDIO') {
+        if (isBrokenAud(el)) {
+          hasBrokenVideo = true;
+        } else {
+          hasRichVisual = true;
+        }
       } else if (tag === 'IFRAME') {
-        let iframeBrokenVideo = false;
+        let iframeBrokenMedia = false;
         try {
           const iDoc = el.contentDocument;
           if (iDoc) {
             const iv = iDoc.querySelector('video');
-            if (iv && (Boolean(iv.error) || iv.networkState === 3 || (iv.readyState >= 1 && iv.videoWidth === 0 && iv.videoHeight === 0))) {
-              iframeBrokenVideo = true;
+            const ia = iDoc.querySelector('audio');
+            if (isBrokenVid(iv) || isBrokenAud(ia)) {
+              iframeBrokenMedia = true;
               hasBrokenVideo = true;
             }
           }
         } catch {}
-        if (!iframeBrokenVideo) hasRichVisual = true;
+        if (!iframeBrokenMedia) hasRichVisual = true;
       } else if (
         tag === 'EMBED' ||
         tag === 'OBJECT' ||
-        tag === 'AUDIO' ||
         tag === 'CANVAS' ||
         tag === 'TABLE'
       ) {
@@ -2832,15 +2956,39 @@
     return 'native_rich';
   }
 
-  function shouldAutoOpenDocOverlay(meta, hostState, videoCompat = null) {
+  function isMediaMeta(meta) {
+    return Boolean(meta && (meta.isVideo || meta.isAudio || meta.isMedia));
+  }
+
+  function isPreviewEnabledForMeta(meta) {
+    if (isMediaMeta(meta)) return settings.mediaPreviewEnabled !== false;
+    return settings.richDocPreviewEnabled !== false;
+  }
+
+  function getPreviewStrategyForMeta(meta) {
+    if (isMediaMeta(meta)) return settings.mediaPreviewStrategy || 'auto_yield';
+    return settings.richDocAutoStrategy || 'auto_yield';
+  }
+
+  function shouldAutoOpenDocOverlay(meta, hostState, mediaCompat = null) {
     if (!meta || !meta.autoRender || meta.optionalTable) return false;
-    if (settings.richDocPreviewEnabled === false) return false;
-    const strategy = settings.richDocAutoStrategy || 'auto_yield';
+    if (!isPreviewEnabledForMeta(meta)) return false;
+    const strategy = getPreviewStrategyForMeta(meta);
     if (strategy === 'manual_only') return false;
+    if (isMediaMeta(meta) && strategy === 'always_plugin') {
+      return true;
+    }
     if (hostState === 'companion_mounted') {
       // Companion raw viewers (e.g. obsidian-prism omni-viewer) cannot decode non-Chromium codecs like
-      // ProRes 4444 / 10-bit / 12-bit / Alpha MOV / HEVC / MKV / AVI — automatically take over with ffmpeg transcode!
-      if (meta.isVideo && videoCompat?.ok && videoCompat.needsTranscode) {
+      // ProRes 4444 / 10-bit / 12-bit / Alpha MOV / HEVC / MKV / AVI, or freeze on huge uncompressed WAVs.
+      if (meta.isVideo && mediaCompat?.ok && mediaCompat.needsTranscode) {
+        return true;
+      }
+      if (
+        meta.isAudio &&
+        mediaCompat?.ok &&
+        (mediaCompat.needsTranscode || mediaCompat.largeAudio || Number(mediaCompat.sizeBytes || 0) > 8 * 1024 * 1024)
+      ) {
         return true;
       }
       return false;
@@ -2852,16 +3000,60 @@
     return false;
   }
 
+  function pauseMediaInsideSubtree(el) {
+    if (!el || el.nodeType !== 1) return;
+    const pauseDirect = (node) => {
+      if (!node || node.nodeType !== 1) return;
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag === 'VIDEO' || tag === 'AUDIO') {
+        try { node.pause?.(); } catch {}
+      }
+      for (const m of node.querySelectorAll?.('video, audio') || []) {
+        try { m.pause?.(); } catch {}
+      }
+    };
+    pauseDirect(el);
+
+    const iframes = [];
+    if (String(el.tagName || '').toUpperCase() === 'IFRAME') iframes.push(el);
+    for (const ifr of el.querySelectorAll?.('iframe') || []) iframes.push(ifr);
+    for (const ifr of iframes) {
+      if (ifr.closest?.('[data-aw-owned="1"]')) continue;
+      try {
+        if (ifr.contentDocument) pauseDirect(ifr.contentDocument.documentElement);
+      } catch {}
+      // Zero-double-audio mutex lock: suspend companion / omni-aux iframe src while plugin media studio is active
+      if (!ifr.hasAttribute('data-aw-paused-src')) {
+        const curSrc = String(ifr.getAttribute('src') || '').trim();
+        if (curSrc && curSrc !== 'about:blank') {
+          ifr.setAttribute('data-aw-paused-src', curSrc);
+          ifr.setAttribute('src', 'about:blank');
+        }
+      }
+    }
+  }
+
   function hideNativeContentSiblings(mountParent, keepIds) {
     if (!mountParent) return;
     for (const ch of Array.from(mountParent.children)) {
       if (keepIds.has(ch.id) || isNativeFileHeaderBar(ch)) continue;
+      pauseMediaInsideSubtree(ch);
       if (!ch.hasAttribute('data-aw-orig-hidden')) {
         ch.setAttribute('data-aw-orig-hidden', '1');
         ch.setAttribute('data-aw-orig-disp', ch.style.display || '');
         ch.style.display = 'none';
       } else if (ch.style.display !== 'none') {
         ch.style.display = 'none';
+      }
+    }
+    for (const sw of mountParent.querySelectorAll?.('[data-testid="ag-omni-aux-switcher"]') || []) {
+      if (sw.closest?.('[data-aw-owned="1"]')) continue;
+      if (!sw.hasAttribute('data-aw-orig-hidden')) {
+        sw.setAttribute('data-aw-orig-hidden', '1');
+        sw.setAttribute('data-aw-orig-disp', sw.style.display || '');
+        sw.style.display = 'none';
+      } else if (sw.style.display !== 'none') {
+        sw.style.display = 'none';
       }
     }
   }
@@ -2876,6 +3068,13 @@
     };
     for (const ch of Array.from(rootEl.children || [])) restoreEl(ch);
     for (const desc of Array.from(rootEl.querySelectorAll?.('[data-aw-orig-hidden="1"]') || [])) restoreEl(desc);
+    const pausedIframes = Array.from(rootEl.querySelectorAll?.('iframe[data-aw-paused-src]') || []);
+    if (rootEl.matches?.('iframe[data-aw-paused-src]')) pausedIframes.push(rootEl);
+    for (const ifr of pausedIframes) {
+      const origSrc = ifr.getAttribute('data-aw-paused-src');
+      ifr.removeAttribute('data-aw-paused-src');
+      if (origSrc) ifr.setAttribute('src', origSrc);
+    }
   }
 
   function closeEditorOverlay({ restoreSiblings = true } = {}) {
@@ -2928,7 +3127,7 @@
       host.className = 'aw-doc-overlay-host aw-editor-overlay-host';
       mountParent.appendChild(host);
     }
-    applyThemeAttr(host);
+    applyThemeAttr(host, { isPanelHost: true });
     hideNativeContentSiblings(mountParent, new Set([EDITOR_OVERLAY_ID]));
     editorOverlayVisible = true;
     host.innerHTML = `<div class="aw-doc-loading-card">正在打开编辑视图：${S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath)} ...</div>`;
@@ -2994,6 +3193,7 @@
       try { existing.remove(); } catch {}
     }
     docOverlayVisible = false;
+    docOverlayTargetKey = '';
     if (dismiss && activeFilePath) {
       docOverlayDismissedKey = normKey(activeFilePath);
       docOverlayManualForceKey = '';
@@ -3037,31 +3237,51 @@
       host.className = 'aw-doc-overlay-host';
       mountParent.appendChild(host);
     }
-    applyThemeAttr(host);
+    applyThemeAttr(host, { isPanelHost: true });
     hideNativeContentSiblings(mountParent, new Set([DOC_OVERLAY_ID]));
     docOverlayVisible = true;
+    docOverlayTargetKey = targetKey;
 
     const hadPriorSameKey = lastRenderedDocKey === targetKey && Boolean(lastRenderedDocData);
+    const mediaTarget = isMediaMeta(meta);
     if (!hadPriorSameKey) {
-      host.innerHTML = `<div class="aw-doc-loading-card">${meta.isVideo ? '正在检测并准备视频流' : '正在解析'} ${S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath)} ...</div>`;
+      const loadingPrefix = meta.isAudio
+        ? '正在加载音频插件预览'
+        : meta.isVideo
+        ? '正在准备视频插件预览'
+        : '正在加载插件预览';
+      host.innerHTML = `<div class="aw-doc-loading-card">${loadingPrefix} ${S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath)} ...</div>`;
     }
-    const res = meta.isVideo
+    const res = meta.isAudio
+      ? await callRpc('prepareMedia', { path: targetPath }, 15000)
+      : meta.isVideo
       ? await callRpc('prepareVideo', { path: targetPath }, 15000)
       : await callRpc('renderDocument', { path: targetPath }, 15000);
     if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
       return false;
     }
     if (!res || !res.ok) {
+      const rawErr = String(res?.error || '');
+      const isTransientBackend = Boolean(res?.offline || res?.timeout);
+      const friendlyErr = /Unknown action/i.test(rawErr)
+        ? '插件后端刚完成本地更新，请在左侧插件管理面板将「锚点轮盘」关闭再开启一次即可启用新功能。'
+        : isTransientBackend
+        ? '插件后台服务暂时无响应或正在重连，请点击下方「重试」或切回官方预览。'
+        : rawErr || '格式暂不支持或文件受加密保护';
       host.innerHTML = `
         <div class="aw-doc-loading-card">
           <div style="margin-bottom:10px;color:var(--aw-fg);font-weight:600">无法在侧边栏直接渲染此文件</div>
-          <div style="margin-bottom:12px">${S?.esc ? S.esc(res?.error || '格式暂不支持或文件受加密保护') : String(res?.error || '')}</div>
+          <div style="margin-bottom:12px">${S?.esc ? S.esc(friendlyErr) : friendlyErr}</div>
           <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
-            <button type="button" class="aw-primary-btn" id="aw-doc-err-ext">用系统软件打开</button>
-            <button type="button" class="aw-ghost-btn" id="aw-doc-err-native">切回原生视图</button>
+            <button type="button" class="aw-primary-btn" id="aw-doc-err-retry">重试</button>
+            <button type="button" class="aw-ghost-btn" id="aw-doc-err-ext">用系统软件打开</button>
+            <button type="button" class="aw-ghost-btn" id="aw-doc-err-native">切回官方预览</button>
           </div>
         </div>
       `;
+      host.querySelector('#aw-doc-err-retry')?.addEventListener('click', () => {
+        void openDocOverlay({ force: true });
+      });
       host.querySelector('#aw-doc-err-ext')?.addEventListener('click', () => {
         void callRpc('openExternal', { path: targetPath }).then((r) => {
           if (!r?.ok) showToast(`外部打开失败：${r?.error || '未知错误'}`);
@@ -3082,14 +3302,112 @@
     docViewerInstance = W.AnchorWheelDocViewer.mountDocumentViewer(host, docData, {
       paperMode: Boolean(settings.richDocPaperMode),
       compactChrome: Boolean(hasNativeHeader),
-      rawLabel: meta.optionalTable ? '源码视图' : '原生视图',
+      rawLabel: meta.optionalTable ? '源码视图' : '官方预览',
+      getDisplayPath: (p) => computeDisplayRelativePath(p),
+      getTabHotkey: () => settings.tabCustomHotkey || 'Tab',
+      mediaAlwaysPlugin: (settings.mediaPreviewStrategy || 'auto_yield') === 'always_plugin',
+      onToggleMediaAlwaysPlugin: mediaTarget
+        ? (nextAlways) => {
+            const nextStrat = nextAlways ? 'always_plugin' : 'auto_yield';
+            settings = { ...settings, mediaPreviewStrategy: nextStrat };
+            void callRpc('updateSettings', { settings: { mediaPreviewStrategy: nextStrat } });
+            showToast(
+              nextAlways
+                ? '已设为以后打开音视频始终默认进入插件预览'
+                : '已切换为音视频官方优先模式'
+            );
+          }
+        : null,
       onTogglePaperMode: (nextPaper) => {
         settings = { ...settings, richDocPaperMode: Boolean(nextPaper) };
         void callRpc('updateSettings', { settings: { richDocPaperMode: Boolean(nextPaper) } });
       },
       onRequestHiRes: (p) => callRpc('renderSlidesHiRes', { path: p || targetPath }, 32000),
-      onPollVideoReady: meta.isVideo ? (p) => callRpc('prepareVideo', { path: p || targetPath }, 12000) : null,
-      onReadMediaBlob: meta.isVideo ? (p, mode) => callRpc('readMediaBlob', { path: p || targetPath, mode: mode || '' }, 15000) : null,
+      onPollVideoReady: mediaTarget
+        ? (p) => callRpc(meta.isAudio ? 'prepareMedia' : 'prepareVideo', { path: p || targetPath }, 12000)
+        : null,
+      onReadMediaBlob: mediaTarget
+        ? (p, mode) => callRpc('readMediaBlob', { path: p || targetPath, mode: mode || '' }, 15000)
+        : null,
+      onFetchWaveform: mediaTarget
+        ? (p) => callRpc('getMediaWaveform', { path: p || targetPath }, 25000)
+        : null,
+      onFetchVideoSprite: meta.isVideo
+        ? (p) => callRpc('getVideoSprite', { path: p || targetPath }, 25000)
+        : null,
+      onCaptureVideoFrame: meta.isVideo
+        ? (payload) => callRpc('captureVideoFrame', payload, 15000)
+        : null,
+      onLoadAnnotations: mediaTarget
+        ? (p, kind) => callRpc('loadMediaAnnotations', { path: p || targetPath, mediaKind: kind || (meta.isAudio ? 'audio' : 'video') }, 8000)
+        : null,
+      onSaveAnnotations: mediaTarget
+        ? (payload) => callRpc('saveMediaAnnotations', payload, 8000)
+        : null,
+      onListAnnotations: mediaTarget
+        ? () => callRpc('listMediaAnnotations', { checkExists: true }, 8000)
+        : null,
+      onRelinkAnnotations: mediaTarget
+        ? (payload) => callRpc('relinkMediaAnnotations', payload, 8000)
+        : null,
+      onDeleteAnnotations: mediaTarget
+        ? (recordId) => callRpc('deleteMediaAnnotations', { recordId }, 8000)
+        : null,
+      onUpdateFullscreenPrefs: meta.isVideo
+        ? (patch) => {
+            settings = { ...settings, ...patch };
+            void callRpc('updateSettings', { settings: patch });
+          }
+        : null,
+      videoWheelZoomEnabled: settings.videoWheelZoomEnabled !== false,
+      videoFullscreenControlMode: settings.videoFullscreenControlMode === 'side_strip' ? 'side_strip' : 'bottom_bar',
+      videoFullscreenStripPinned: Boolean(settings.videoFullscreenStripPinned),
+      videoFullscreenStripSide: resolveFsSideSetting(settings),
+      videoFullscreenStripOffset: settings.videoFullscreenStripOffset ?? 0.5,
+      videoFullscreenToolbarCollapsed: Boolean(settings.videoFullscreenToolbarCollapsed),
+      videoFullscreenStripOpacity: settings.videoFullscreenStripOpacity ?? 0.92,
+      mediaShortcutsEnabled: settings.mediaShortcutsEnabled !== false,
+      mediaPlayPauseHotkey:
+        settings.mediaPlayPauseHotkey !== undefined ? settings.mediaPlayPauseHotkey : 'Space',
+      mediaAuxShortcutsEnabled: settings.mediaAuxShortcutsEnabled !== false,
+      mediaSeekBackHotkey: settings.mediaSeekBackHotkey !== undefined ? settings.mediaSeekBackHotkey : 'ArrowLeft',
+      mediaSeekFwdHotkey: settings.mediaSeekFwdHotkey !== undefined ? settings.mediaSeekFwdHotkey : 'ArrowRight',
+      mediaSeekUnit: settings.mediaSeekUnit === 'seconds' ? 'seconds' : 'frames',
+      mediaSeekStepBase: settings.mediaSeekStepBase ?? 5,
+      mediaSeekStepShift: settings.mediaSeekStepShift ?? 1,
+      mediaSeekStepCtrl: settings.mediaSeekStepCtrl ?? 30,
+      mediaSeekStepAlt: settings.mediaSeekStepAlt ?? 150,
+      mediaFrameBackHotkey: settings.mediaFrameBackHotkey !== undefined ? settings.mediaFrameBackHotkey : 'Comma',
+      mediaFrameFwdHotkey: settings.mediaFrameFwdHotkey !== undefined ? settings.mediaFrameFwdHotkey : 'Period',
+      mediaFullscreenHotkey: settings.mediaFullscreenHotkey !== undefined ? settings.mediaFullscreenHotkey : '',
+      mediaSpeedDownHotkey: settings.mediaSpeedDownHotkey !== undefined ? settings.mediaSpeedDownHotkey : '',
+      mediaSpeedUpHotkey: settings.mediaSpeedUpHotkey !== undefined ? settings.mediaSpeedUpHotkey : '',
+      mediaSpeedResetHotkey: settings.mediaSpeedResetHotkey !== undefined ? settings.mediaSpeedResetHotkey : '',
+      onGetFfmpegStatus: (force = false) => callRpc('getFfmpegStatus', { force: Boolean(force) }, 6000),
+      onDownloadFfmpeg: () => callRpc('downloadFfmpeg', {}, 15000),
+      onCancelFfmpegDownload: () => callRpc('cancelFfmpegDownload', {}, 8000),
+      onSendToAi: async (promptText, info = {}) => {
+        if (insertTextIntoHostChatComposer(promptText)) {
+          showToast(
+            info.kind === 'video_annot'
+              ? `已将 ${info.frameCount || 1} 帧批注截帧与坐标说明追加填入左侧对话输入框`
+              : info.kind === 'video_frame'
+              ? info.copiedImage
+                ? '已将高清截帧复制到剪贴板，并将引用追加填入左侧对话输入框'
+                : '已将截帧路径与帧号引用追加填入左侧对话输入框'
+              : '已将时间点引用追加填入左侧对话输入框'
+          );
+        } else {
+          await copyTextToClipboardUi(
+            promptText,
+            info.kind === 'video_annot'
+              ? `已复制 ${info.frameCount || 1} 帧批注说明，可直接粘贴给 AI`
+              : info.kind === 'video_frame'
+              ? '已复制截帧与时间引用，可直接粘贴给 AI'
+              : '已复制时间点引用，可直接粘贴给 AI'
+          );
+        }
+      },
       onNotify: (msg) => showToast(msg),
       onOpenExternal: async (p) => {
         const extRes = await callRpc('openExternal', { path: p || targetPath });
@@ -3224,10 +3542,47 @@
     D.body.appendChild(card);
   }
 
+  async function openConversationById(cid) {
+    const cleanId = String(cid || '').trim();
+    if (!cleanId) return false;
+    const { router } = discoverHostBridge();
+    if (router && typeof router.navigate === 'function') {
+      try {
+        await router.navigate({ to: `/c/${cleanId}` });
+        showToast('已切换到目标对话');
+        return true;
+      } catch {}
+      try {
+        await router.navigate({ to: '/c/$cascadeId', params: { cascadeId: cleanId } });
+        showToast('已切换到目标对话');
+        return true;
+      } catch {}
+    }
+    await copyTextToClipboardUi(cleanId, `未能直接跳转对话，已复制对话 ID：${cleanId}`);
+    return false;
+  }
+
+  function openFileFinderModal(opts = {}) {
+    closePopover();
+    closeAllNavigators();
+    closeUpdatePushCard();
+    settingsModalInstance?.close?.();
+    ensureSharedInstances();
+    if (!fileFinderModalInstance) {
+      showToast('全局文件检索模块未加载，请在左侧插件面板重新开关一次 AnchorWheel');
+      return;
+    }
+    fileFinderModalInstance.open({
+      theme: settings?.theme || 'auto',
+      ...(opts || {}),
+    });
+  }
+
   function openSettingsModal(opts = {}) {
     closePopover();
     closeAllNavigators();
     closeUpdatePushCard();
+    fileFinderModalInstance?.close?.();
     ensureSharedInstances();
     if (!settingsModalInstance) return;
     settingsModalInstance.open({
@@ -3241,8 +3596,29 @@
       compatInfo: bootMeta.compatibility,
       hostDiag: getHostCompatibilityDiag(),
       updateInfo: latestUpdateInfo,
+      ffmpegStatus: latestFfmpegStatus,
       initialTab: opts.initialTab || 'modes',
       focusUpdateSection: Boolean(opts.focusUpdateSection),
+      onGetFfmpegStatus: async (force = false) => {
+        const res = await callRpc('getFfmpegStatus', { force: Boolean(force) }, 6000);
+        if (res?.ok) latestFfmpegStatus = res;
+        return res;
+      },
+      onDownloadFfmpeg: async () => {
+        const res = await callRpc('downloadFfmpeg', {}, 15000);
+        if (res?.ok) latestFfmpegStatus = res;
+        return res;
+      },
+      onCancelFfmpegDownload: async () => {
+        const res = await callRpc('cancelFfmpegDownload', {}, 8000);
+        if (res?.ok) latestFfmpegStatus = res;
+        return res;
+      },
+      onRemoveFfmpeg: async () => {
+        const res = await callRpc('removeFfmpeg', {}, 10000);
+        if (res?.ok) latestFfmpegStatus = res;
+        return res;
+      },
       onCheckUpdate: async (force = true) => {
         const res = await callRpc('checkUpdate', { force: Boolean(force) }, 10000);
         if (res && (res.ok || res.error)) {
@@ -3253,6 +3629,9 @@
         return res;
       },
       onIgnoreUpdate: (ver) => ignoreUpdateVersionUi(ver),
+      onOpenFileFinder: () => openFileFinderModal(),
+      onListAnnotations: () => callRpc('listMediaAnnotations', { checkExists: true }, 8000),
+      onPruneMissingAnnotations: () => callRpc('pruneMissingMediaAnnotations', {}, 8000),
       onSave: async (next) => {
         const res = await callRpc('updateSettings', { settings: next });
         if (res.ok && res.settings) {
@@ -3268,20 +3647,50 @@
         }
         navScopeOverride = '';
         applyThemeToNativeNodes();
+        const mCtrl = docViewerInstance?.getMediaController?.();
+        mCtrl?.setVideoWheelZoomEnabled?.(settings.videoWheelZoomEnabled !== false);
+        mCtrl?.setFullscreenConfig?.({
+          videoFullscreenControlMode: settings.videoFullscreenControlMode,
+          videoFullscreenStripPinned: settings.videoFullscreenStripPinned,
+          videoFullscreenStripSide: resolveFsSideSetting(settings),
+          videoFullscreenStripOffset: settings.videoFullscreenStripOffset,
+          videoFullscreenToolbarCollapsed: settings.videoFullscreenToolbarCollapsed,
+          videoFullscreenStripOpacity: settings.videoFullscreenStripOpacity,
+        });
+        mCtrl?.setMediaShortcutConfig?.({
+          mediaShortcutsEnabled: settings.mediaShortcutsEnabled !== false,
+          mediaPlayPauseHotkey:
+            settings.mediaPlayPauseHotkey !== undefined ? settings.mediaPlayPauseHotkey : 'Space',
+          mediaAuxShortcutsEnabled: settings.mediaAuxShortcutsEnabled !== false,
+          mediaSeekBackHotkey: settings.mediaSeekBackHotkey,
+          mediaSeekFwdHotkey: settings.mediaSeekFwdHotkey,
+          mediaSeekUnit: settings.mediaSeekUnit,
+          mediaSeekStepBase: settings.mediaSeekStepBase,
+          mediaSeekStepShift: settings.mediaSeekStepShift,
+          mediaSeekStepCtrl: settings.mediaSeekStepCtrl,
+          mediaSeekStepAlt: settings.mediaSeekStepAlt,
+          mediaFrameBackHotkey: settings.mediaFrameBackHotkey,
+          mediaFrameFwdHotkey: settings.mediaFrameFwdHotkey,
+          mediaFullscreenHotkey: settings.mediaFullscreenHotkey,
+          mediaSpeedDownHotkey: settings.mediaSpeedDownHotkey,
+          mediaSpeedUpHotkey: settings.mediaSpeedUpHotkey,
+          mediaSpeedResetHotkey: settings.mediaSpeedResetHotkey,
+        });
         applyNonDestructiveTabFolding();
-        if (docOverlayVisible && (settings.richDocPreviewEnabled === false || settings.richDocAutoStrategy === 'manual_only')) {
+        const activeMetaNow = getActiveRichDocMeta();
+        if (docOverlayVisible && activeMetaNow && (!isPreviewEnabledForMeta(activeMetaNow) || getPreviewStrategyForMeta(activeMetaNow) === 'manual_only')) {
           closeDocOverlay({ dismiss: false });
         } else if (docOverlayVisible && docViewerInstance?.setPaperMode) {
           docViewerInstance.setPaperMode(Boolean(settings.richDocPaperMode));
           const contentWrap = getContentContainer(getRightPaneColumn());
           const hostState = inspectHostFileViewState(contentWrap);
-          const meta = getActiveRichDocMeta();
+          const meta = activeMetaNow;
           const manuallyForced = Boolean(activeFilePath && docOverlayManualForceKey === normKey(activeFilePath));
-          if (!manuallyForced && settings.richDocAutoStrategy === 'auto_yield' && hostState === 'native_rich' && !meta?.preferWhenRawCode) {
+          if (!manuallyForced && meta && getPreviewStrategyForMeta(meta) === 'auto_yield' && hostState === 'native_rich' && !meta?.preferWhenRawCode) {
             closeDocOverlay({ dismiss: false });
           }
-        } else if (!docOverlayVisible && settings.richDocPreviewEnabled !== false) {
-          const meta = getActiveRichDocMeta();
+        } else if (!docOverlayVisible && activeMetaNow && isPreviewEnabledForMeta(activeMetaNow)) {
+          const meta = activeMetaNow;
           const contentWrap = getContentContainer(getRightPaneColumn());
           const hostState = inspectHostFileViewState(contentWrap);
           const curCompat = activeVideoCompatKey === normKey(activeFilePath) ? activeVideoCompat : null;
@@ -3506,17 +3915,25 @@
       const docBtn = markOwned(D.createElement('button'));
       docBtn.className = 'aw-status-pill';
       docBtn.setAttribute('data-aw-role', 'doc-preview-btn');
-      if (lastHostPreviewState !== 'native_rich' && lastHostPreviewState !== 'companion_mounted') {
+      const isMediaBtn = isMediaMeta(activeRichMeta);
+      if (isMediaBtn || (lastHostPreviewState !== 'native_rich' && lastHostPreviewState !== 'companion_mounted')) {
         docBtn.setAttribute('data-has-links', '1');
       }
-      const pillLabel =
-        activeRichMeta.pillLabel || (activeRichMeta.optionalTable ? '表格预览' : `${activeRichMeta.badge} 预览`);
+      const pillLabel = activeRichMeta.isAudio
+        ? '插件预览'
+        : activeRichMeta.isVideo
+        ? '插件预览'
+        : activeRichMeta.pillLabel || (activeRichMeta.optionalTable ? '表格预览' : `${activeRichMeta.badge} 预览`);
       docBtn.textContent = pillLabel;
-      docBtn.title = activeRichMeta.optionalTable
+      docBtn.title = activeRichMeta.isAudio
+        ? '切换至音频插件预览（支持滚轮缩放、A-B 循环、200% 增益与批注发给 AI）'
+        : activeRichMeta.isVideo
+        ? '切换至视频插件预览（支持逐帧步进、同步音轨波形、全屏与画面圈选批注）'
+        : activeRichMeta.optionalTable
         ? `以结构化表格方式查看此 ${activeRichMeta.badge} 文件`
         : lastHostPreviewState === 'native_rich'
-        ? `宿主已提供原生预览；点击可切换至锚点轮盘 ${activeRichMeta.badge} 视图`
-        : `在侧边栏直接渲染此 ${activeRichMeta.badge} 文件`;
+        ? `官方预览已显示；点击可切换至锚点轮盘 ${activeRichMeta.badge} 插件预览`
+        : `在右侧栏直接打开此 ${activeRichMeta.badge} 插件预览`;
       docBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         void openDocOverlay({ force: true });
@@ -3577,6 +3994,20 @@
       });
       strip.appendChild(updPill);
     }
+
+    const finderBtn = markOwned(D.createElement('button'));
+    finderBtn.className = 'aw-tray-btn';
+    finderBtn.setAttribute('data-aw-role', 'file-finder-btn');
+    finderBtn.setAttribute('aria-label', '全局文件检索');
+    finderBtn.title = '全局文件检索（按格式跨对话找文件）';
+    finderBtn.innerHTML =
+      S?.ICONS?.search ||
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
+    finderBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openFileFinderModal();
+    });
+    strip.appendChild(finderBtn);
 
     const setBtn = markOwned(D.createElement('button'));
     setBtn.className = 'aw-tray-btn';
@@ -3641,6 +4072,9 @@
           releasesUrl: bootRes.releasesUrl || bootMeta.releasesUrl,
           compatibility: bootRes.compatibility || bootMeta.compatibility,
         };
+        if (bootRes.ffmpegStatus) {
+          latestFfmpegStatus = bootRes.ffmpegStatus;
+        }
         applyThemeToNativeNodes();
         if (bootRes.updateInfo) {
           latestUpdateInfo = bootRes.updateInfo;
@@ -3718,6 +4152,33 @@
     }
 
     const activeDocMeta = getActiveRichDocMeta();
+    // Fast-path: when user configured media to always open in plugin preview (or explicitly forced it),
+    // mount & start `prepareVideo`/`prepareMedia` IMMEDIATELY in parallel with backlinks & navContext
+    // instead of waiting serially behind directory/backlink RPC round-trips!
+    const earlyFileKey = normKey(activeFilePath);
+    const earlyMediaStrategy = isMediaMeta(activeDocMeta) ? getPreviewStrategyForMeta(activeDocMeta) : '';
+    const canEarlyOpenMedia = Boolean(
+      activeFilePath &&
+        isMediaMeta(activeDocMeta) &&
+        activeDocMeta.autoRender &&
+        isPreviewEnabledForMeta(activeDocMeta) &&
+        docOverlayDismissedKey !== earlyFileKey &&
+        (earlyMediaStrategy === 'always_plugin' || (earlyFileKey && docOverlayManualForceKey === earlyFileKey))
+    );
+    if (canEarlyOpenMedia) {
+      const earlyWrap = getContentContainer(getRightPaneColumn());
+      const { mountParent: earlyMount } = earlyWrap ? resolveDocMountLayout(earlyWrap) : { mountParent: null };
+      const curOverlay = D.getElementById(DOC_OVERLAY_ID);
+      if (
+        earlyMount &&
+        (!docOverlayVisible || !curOverlay || curOverlay.parentElement !== earlyMount || docOverlayTargetKey !== earlyFileKey)
+      ) {
+        clearTimeout(docProbeTimer);
+        docProbeTimer = null;
+        void openDocOverlay({ force: false });
+      }
+    }
+
     if (activeFilePath && (changedFile || !activeFileLinks.path)) {
       const [linksRes, encRes] = await Promise.all([
         callRpc('getBacklinks', { path: activeFilePath, workspaceRoots: wsRoots }),
@@ -3746,20 +4207,28 @@
     const curFileKey = normKey(activeFilePath);
     let curVideoCompat = activeVideoCompatKey === curFileKey ? activeVideoCompat : null;
     if (
-      activeDocMeta?.isVideo &&
+      isMediaMeta(activeDocMeta) &&
       lastHostPreviewState === 'companion_mounted' &&
-      settings.richDocPreviewEnabled !== false &&
-      (settings.richDocAutoStrategy || 'auto_yield') !== 'manual_only' &&
+      isPreviewEnabledForMeta(activeDocMeta) &&
+      getPreviewStrategyForMeta(activeDocMeta) === 'auto_yield' &&
       !curVideoCompat &&
       activeFilePath
     ) {
-      let probeRes = await callRpc('probeVideo', { path: activeFilePath }, 5000);
+      const probeAction = activeDocMeta.isAudio ? 'probeMedia' : 'probeVideo';
+      let probeRes = await callRpc(probeAction, { path: activeFilePath }, 5000);
       if (destroyed || normKey(activeFilePath) !== curFileKey) return;
       if (probeRes && !probeRes.ok && /Unknown action/i.test(String(probeRes.error || ''))) {
         // Graceful hot-reload fallback when older backend has not been re-enabled yet
         const extLow = String(activeDocMeta.ext || '').toLowerCase();
-        const likelyNeedsTranscode = !['mp4', 'm4v', 'webm', 'ogv'].includes(extLow);
-        probeRes = { ok: true, strategy: likelyNeedsTranscode ? 'transcode_cached' : 'direct', needsTranscode: likelyNeedsTranscode };
+        const likelyNeedsTranscode = activeDocMeta.isAudio
+          ? ['wma', 'aiff', 'aif'].includes(extLow)
+          : !['mp4', 'm4v', 'webm', 'ogv'].includes(extLow);
+        probeRes = {
+          ok: true,
+          isAudio: Boolean(activeDocMeta.isAudio),
+          strategy: likelyNeedsTranscode ? (activeDocMeta.isAudio ? 'transcode_audio_cached' : 'transcode_cached') : 'direct',
+          needsTranscode: likelyNeedsTranscode,
+        };
       }
       if (probeRes && probeRes.ok) {
         activeVideoCompatKey = curFileKey;
@@ -3769,14 +4238,23 @@
     }
 
     const isManuallyForced = Boolean(curFileKey && docOverlayManualForceKey === curFileKey);
-    const companionNeedsVideoTakeover = Boolean(
-      activeDocMeta?.isVideo && lastHostPreviewState === 'companion_mounted' && curVideoCompat?.ok && curVideoCompat.needsTranscode
+    const activePreviewEnabled = isPreviewEnabledForMeta(activeDocMeta);
+    const activePreviewStrategy = getPreviewStrategyForMeta(activeDocMeta);
+    const companionNeedsMediaTakeover = Boolean(
+      lastHostPreviewState === 'companion_mounted' &&
+        ((activeDocMeta?.isVideo && curVideoCompat?.ok && curVideoCompat.needsTranscode) ||
+          (activeDocMeta?.isAudio &&
+            curVideoCompat?.ok &&
+            (curVideoCompat.needsTranscode ||
+              curVideoCompat.largeAudio ||
+              Number(curVideoCompat.sizeBytes || 0) > 8 * 1024 * 1024)) ||
+          (isMediaMeta(activeDocMeta) && activePreviewStrategy === 'always_plugin'))
     );
 
     if (
       activeDocMeta &&
       activeDocMeta.autoRender &&
-      settings.richDocPreviewEnabled !== false &&
+      activePreviewEnabled &&
       docOverlayDismissedKey !== curFileKey
     ) {
       if (shouldAutoOpenDocOverlay(activeDocMeta, lastHostPreviewState, curVideoCompat)) {
@@ -3784,7 +4262,12 @@
         docProbeTimer = null;
         const { mountParent } = resolveDocMountLayout(contentWrap);
         const curOverlay = D.getElementById(DOC_OVERLAY_ID);
-        if (!docOverlayVisible || !curOverlay || curOverlay.parentElement !== mountParent) {
+        if (
+          !docOverlayVisible ||
+          !curOverlay ||
+          curOverlay.parentElement !== mountParent ||
+          docOverlayTargetKey !== curFileKey
+        ) {
           void openDocOverlay({ force: false });
         } else {
           hideNativeContentSiblings(mountParent, new Set([DOC_OVERLAY_ID]));
@@ -3799,8 +4282,8 @@
       } else if (
         docOverlayVisible &&
         !isManuallyForced &&
-        !companionNeedsVideoTakeover &&
-        (settings.richDocAutoStrategy || 'auto_yield') === 'auto_yield' &&
+        !companionNeedsMediaTakeover &&
+        activePreviewStrategy === 'auto_yield' &&
         (lastHostPreviewState === 'native_rich' || lastHostPreviewState === 'companion_mounted') &&
         !(lastHostPreviewState === 'raw_code_only' && activeDocMeta.preferWhenRawCode)
       ) {
@@ -4165,7 +4648,7 @@
       if (
         !extractLinkMetaFromTarget(ev.target) &&
         !(activeIsDirectory && extractDirectoryRowMetaFromTarget(ev.target)) &&
-        !ev.target?.closest?.('button, a, input, select, textarea, summary, label')
+        !ev.target?.closest?.('button, a, input, select, textarea, summary, label, [data-aw-media-drag="1"]')
       ) {
         ev.preventDefault();
       }
@@ -4324,6 +4807,7 @@
   }
 
   function openHoldWheelAtOrigin(origin) {
+    if (isVideoFullscreenActive()) return false;
     let opened = false;
     if (origin.scope === 'main_chat') {
       if (!settings.mainChatLayoutWheelEnabled) return false;
@@ -4369,6 +4853,7 @@
 
   function onPointerDown(ev) {
     if (destroyed) return;
+    if (isVideoFullscreenActive()) return;
     lastPointerPos = { x: ev.clientX, y: ev.clientY };
     const trig = getWheelTriggerMeta();
     if (ev.button !== trig.button || !matchesWheelTriggerMod(ev, trig)) return;
@@ -4392,7 +4877,7 @@
         ev.button === 0 &&
         (extractLinkMetaFromTarget(ev.target) ||
           (activeIsDirectory && extractDirectoryRowMetaFromTarget(ev.target)) ||
-          ev.target?.closest?.('button, a, input, select, textarea, summary, label'))
+          ev.target?.closest?.('button, a, input, select, textarea, summary, label, [data-aw-media-drag="1"]'))
       ) {
         return;
       }
@@ -4483,7 +4968,7 @@
       const tag = String(el.tagName || '').toUpperCase();
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
       if (el.isContentEditable) return true;
-      if (el.closest?.('[contenteditable="true"], [role="textbox"], [data-testid="agent-input-box"], .monaco-editor, .cm-editor, .ProseMirror, .aw-settings-modal')) {
+      if (el.closest?.('[contenteditable="true"], [role="textbox"], [data-testid="agent-input-box"], .monaco-editor, .cm-editor, .ProseMirror, .aw-settings-modal, .aw-finder-modal')) {
         return true;
       }
       return false;
@@ -4512,7 +4997,7 @@
     }
     if (isEditableElement(ev.target)) return;
 
-    if (matchesTabHotkey(ev)) {
+    if (!isVideoFullscreenActive() && matchesTabHotkey(ev)) {
       const col = getRightPaneColumn();
       const colRect = col ? col.getBoundingClientRect() : null;
       const rightPaneActive = Boolean(col && colRect && colRect.width > 80 && activeFilePath);
@@ -4529,6 +5014,26 @@
         return;
       }
     }
+
+    // Yield Alt+seek key to active media viewer when Alt seek tier is enabled
+    const mediaAltYield = (() => {
+      if (!ev.altKey || ev.ctrlKey || ev.shiftKey || ev.metaKey) return false;
+      if (settings.mediaShortcutsEnabled === false || settings.mediaAuxShortcutsEnabled === false) return false;
+      if (!(Number(settings.mediaSeekStepAlt ?? 150) > 0)) return false;
+      const inMedia = Boolean(
+        D.querySelector('.aw-video-stage[data-aw-fullscreen]') ||
+          ev.target?.closest?.('.aw-media-stage') ||
+          D.activeElement?.closest?.('.aw-media-stage')
+      );
+      if (!inMedia) return false;
+      const backKey = settings.mediaSeekBackHotkey !== undefined ? settings.mediaSeekBackHotkey : 'ArrowLeft';
+      const fwdKey = settings.mediaSeekFwdHotkey !== undefined ? settings.mediaSeekFwdHotkey : 'ArrowRight';
+      if (S?.matchesMediaSeekKeyEvent) {
+        return S.matchesMediaSeekKeyEvent(ev, backKey) === 'alt' || S.matchesMediaSeekKeyEvent(ev, fwdKey) === 'alt';
+      }
+      return ev.key === 'ArrowLeft' || ev.key === 'ArrowRight';
+    })();
+    if (mediaAltYield) return;
 
     if ((ev.altKey && ev.key === 'ArrowLeft') || (ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.key === '[')) {
       ev.preventDefault();
@@ -4688,6 +5193,12 @@
         docOutlineCount: lastRenderedDocData?.outline?.length || 0,
         hostPreviewState: contentWrap ? inspectHostFileViewState(contentWrap) : 'missing',
         richDocAutoStrategy: settings.richDocAutoStrategy || 'auto_yield',
+        mediaPreviewEnabled: settings.mediaPreviewEnabled !== false,
+        mediaPreviewStrategy: settings.mediaPreviewStrategy || 'auto_yield',
+        explicitThemePanelScope: settings.explicitThemePanelScope || 'controls_only',
+        videoWheelZoomEnabled: settings.videoWheelZoomEnabled !== false,
+        uiClickMotionEnabled: Boolean(settings.uiClickMotionEnabled),
+        ffmpegAvailable: Boolean(latestFfmpegStatus?.available),
         preventPreviewTabOverwrite: settings.preventPreviewTabOverwrite !== false,
         wheelTriggerButton: settings.wheelTriggerButton || 'middle',
         wheelTriggerModifier: settings.wheelTriggerModifier || 'none',
@@ -4710,18 +5221,58 @@
         layoutWheelOpen: Boolean(layoutWheelInstance?.isOpen?.()),
         aeTreeOpen: Boolean(aeTreeInstance?.isOpen?.()),
         settingsOpen: Boolean(settingsModalInstance?.isOpen?.()),
+        fileFinderOpen: Boolean(fileFinderModalInstance?.isOpen?.()),
       };
     },
+    openFileFinderModal,
     onBackendSync(payload) {
       if (destroyed || !payload) return;
       if (payload.settings) {
         settings = payload.settings;
         applyThemeToNativeNodes();
-        if (docOverlayVisible && (settings.richDocPreviewEnabled === false || settings.richDocAutoStrategy === 'manual_only')) {
+        const mCtrlSync = docViewerInstance?.getMediaController?.();
+        mCtrlSync?.setVideoWheelZoomEnabled?.(settings.videoWheelZoomEnabled !== false);
+        mCtrlSync?.setFullscreenConfig?.({
+          videoFullscreenControlMode: settings.videoFullscreenControlMode,
+          videoFullscreenStripPinned: settings.videoFullscreenStripPinned,
+          videoFullscreenStripSide: resolveFsSideSetting(settings),
+          videoFullscreenStripOffset: settings.videoFullscreenStripOffset,
+          videoFullscreenToolbarCollapsed: settings.videoFullscreenToolbarCollapsed,
+          videoFullscreenStripOpacity: settings.videoFullscreenStripOpacity,
+        });
+        mCtrlSync?.setMediaShortcutConfig?.({
+          mediaShortcutsEnabled: settings.mediaShortcutsEnabled !== false,
+          mediaPlayPauseHotkey:
+            settings.mediaPlayPauseHotkey !== undefined ? settings.mediaPlayPauseHotkey : 'Space',
+          mediaAuxShortcutsEnabled: settings.mediaAuxShortcutsEnabled !== false,
+          mediaSeekBackHotkey: settings.mediaSeekBackHotkey,
+          mediaSeekFwdHotkey: settings.mediaSeekFwdHotkey,
+          mediaSeekUnit: settings.mediaSeekUnit,
+          mediaSeekStepBase: settings.mediaSeekStepBase,
+          mediaSeekStepShift: settings.mediaSeekStepShift,
+          mediaSeekStepCtrl: settings.mediaSeekStepCtrl,
+          mediaSeekStepAlt: settings.mediaSeekStepAlt,
+          mediaFrameBackHotkey: settings.mediaFrameBackHotkey,
+          mediaFrameFwdHotkey: settings.mediaFrameFwdHotkey,
+          mediaFullscreenHotkey: settings.mediaFullscreenHotkey,
+          mediaSpeedDownHotkey: settings.mediaSpeedDownHotkey,
+          mediaSpeedUpHotkey: settings.mediaSpeedUpHotkey,
+          mediaSpeedResetHotkey: settings.mediaSpeedResetHotkey,
+        });
+        const activeMetaSync = getActiveRichDocMeta();
+        if (
+          docOverlayVisible &&
+          activeMetaSync &&
+          (!isPreviewEnabledForMeta(activeMetaSync) || getPreviewStrategyForMeta(activeMetaSync) === 'manual_only')
+        ) {
           closeDocOverlay({ dismiss: false });
         } else if (docOverlayVisible && docViewerInstance?.setPaperMode) {
           docViewerInstance.setPaperMode(Boolean(settings.richDocPaperMode));
         }
+      }
+      if (payload.ffmpegStatus) {
+        latestFfmpegStatus = payload.ffmpegStatus;
+        settingsModalInstance?.updateFfmpegStatus?.(latestFfmpegStatus);
       }
       if (payload.updateInfo !== undefined) {
         latestUpdateInfo = payload.updateInfo;
@@ -4765,7 +5316,10 @@
         try { rec.resolve({ ok: false, destroyed: true }); } catch {}
       }
       pendingRpc.clear();
-      try { delete W.__agAnchorWheelResolve; } catch {}
+      try { delete W[_rpcResolveName]; } catch {}
+      if (_rpcResolveName !== '__agAnchorWheelResolve') {
+        try { delete W.__agAnchorWheelResolve; } catch {}
+      }
       try { storeUnsubscribe?.(); } catch {}
       storeUnsubscribe = null;
       domObserver?.disconnect?.();
@@ -4774,6 +5328,8 @@
       closeAllNavigators();
       closeUpdatePushCard();
       settingsModalInstance?.close?.();
+      fileFinderModalInstance?.destroy?.();
+      fileFinderModalInstance = null;
       closePopover();
       D.removeEventListener('click', onCaptureClick, true);
       D.removeEventListener('mousedown', onCaptureMouseDown, true);
@@ -4797,6 +5353,11 @@
         el.style.display = el.getAttribute('data-aw-orig-disp') || '';
         el.removeAttribute('data-aw-orig-hidden');
         el.removeAttribute('data-aw-orig-disp');
+      }
+      for (const ifr of D.querySelectorAll('iframe[data-aw-paused-src]')) {
+        const origSrc = ifr.getAttribute('data-aw-paused-src');
+        ifr.removeAttribute('data-aw-paused-src');
+        if (origSrc) ifr.setAttribute('src', origSrc);
       }
       for (const el of D.querySelectorAll('[data-aw-owned="1"]')) {
         try { el.remove(); } catch {}

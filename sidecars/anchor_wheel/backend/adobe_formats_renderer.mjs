@@ -39,6 +39,24 @@ function formatDuration(sec) {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
+export function readExactlySync(fd, size, position, label = '文件数据') {
+  const safeSize = Math.max(0, Math.floor(Number(size) || 0));
+  if (safeSize === 0) return Buffer.alloc(0);
+  if (!Number.isFinite(position) || position < 0) {
+    throw new Error(`读取${label}偏移非法`);
+  }
+  const buf = Buffer.alloc(safeSize);
+  let offset = 0;
+  while (offset < safeSize) {
+    const n = fs.readSync(fd, buf, offset, safeSize - offset, position + offset);
+    if (n <= 0) {
+      throw new Error(`读取${label}时遇到意外文件结束（期望 ${safeSize} 字节，实际仅读取 ${offset} 字节）`);
+    }
+    offset += n;
+  }
+  return buf;
+}
+
 function readFileSlice(filePath, start, length) {
   const fd = fs.openSync(filePath, 'r');
   try {
@@ -46,7 +64,7 @@ function readFileSlice(filePath, start, length) {
     const safeStart = Math.max(0, Math.min(st.size, start));
     const safeLen = Math.max(0, Math.min(length, st.size - safeStart));
     if (safeLen === 0) return Buffer.alloc(0);
-    const buf = Buffer.allocUnsafe(safeLen);
+    const buf = Buffer.alloc(safeLen);
     let offset = 0;
     while (offset < safeLen) {
       const n = fs.readSync(fd, buf, offset, safeLen - offset, safeStart + offset);
@@ -190,7 +208,7 @@ function readUint64Safe(buf, offset) {
 function decodeUtf16Be(buf) {
   if (!buf || buf.length < 2) return '';
   const evenLen = buf.length - (buf.length % 2);
-  const swapped = Buffer.allocUnsafe(evenLen);
+  const swapped = Buffer.alloc(evenLen);
   for (let i = 0; i < evenLen; i += 2) {
     swapped[i] = buf[i + 1];
     swapped[i + 1] = buf[i];
@@ -440,9 +458,12 @@ function parsePsdLayerRecords(layerBuf, isPsb) {
 export function parsePsdDocument(filePath, stat, { snippetOnly = false } = {}) {
   const fd = fs.openSync(filePath, 'r');
   try {
-    const header = Buffer.alloc(26);
-    const hdrRead = fs.readSync(fd, header, 0, 26, 0);
-    if (hdrRead < 26 || header.subarray(0, 4).toString('latin1') !== '8BPS') {
+    const actualSize = fs.fstatSync(fd).size;
+    if (actualSize < 30) {
+      throw new Error('文件头不是有效的 Photoshop PSD/PSB（文件长度不足）');
+    }
+    const header = readExactlySync(fd, 26, 0, 'PSD 文件头');
+    if (header.subarray(0, 4).toString('latin1') !== '8BPS') {
       throw new Error('文件头不是有效的 Photoshop PSD/PSB（缺少 8BPS 标识）');
     }
     const version = header.readUInt16BE(4);
@@ -458,39 +479,35 @@ export function parsePsdDocument(filePath, stat, { snippetOnly = false } = {}) {
     const colorMode = PSD_COLOR_MODES[colorModeId] || `Mode ${colorModeId}`;
 
     // Section 2: Color Mode Data
-    const len4 = Buffer.alloc(4);
     let offset = 26;
-    fs.readSync(fd, len4, 0, 4, offset);
-    const colorDataLen = len4.readUInt32BE(0);
+    const colorLenBuf = readExactlySync(fd, 4, offset, 'PSD 色彩模式段长度');
+    const colorDataLen = colorLenBuf.readUInt32BE(0);
     offset += 4 + colorDataLen;
 
-    // Section 3: Image Resources (bounded read)
+    // Section 3: Image Resources (bounded exact read)
     let resInfo = { thumbDataUrl: '', thumbWidth: 0, thumbHeight: 0, hDpi: 0, vDpi: 0, xmpText: '', iccName: '', guideCount: 0 };
-    if (offset + 4 <= stat.size) {
-      fs.readSync(fd, len4, 0, 4, offset);
-      const resLen = len4.readUInt32BE(0);
+    if (offset + 4 <= actualSize) {
+      const resLenBuf = readExactlySync(fd, 4, offset, 'PSD 资源段长度');
+      const resLen = resLenBuf.readUInt32BE(0);
       offset += 4;
-      const toRead = Math.min(resLen, MAX_PSD_RESOURCE_BYTES, Math.max(0, stat.size - offset));
+      const toRead = Math.min(resLen, MAX_PSD_RESOURCE_BYTES, Math.max(0, actualSize - offset));
       if (toRead > 0) {
-        const resBuf = Buffer.allocUnsafe(toRead);
-        fs.readSync(fd, resBuf, 0, toRead, offset);
+        const resBuf = readExactlySync(fd, toRead, offset, 'PSD 图像资源段');
         resInfo = parsePsdImageResources(resBuf);
       }
       offset += resLen;
     }
 
-    // Section 4: Layer & Mask Information (bounded header read)
+    // Section 4: Layer & Mask Information (bounded exact header read)
     let layerInfo = { totalCount: 0, layers: [], truncated: false };
     const layerLenSize = isPsb ? 8 : 4;
-    if (offset + layerLenSize <= stat.size) {
-      const lenBuf = Buffer.alloc(layerLenSize);
-      fs.readSync(fd, lenBuf, 0, layerLenSize, offset);
+    if (offset + layerLenSize <= actualSize) {
+      const lenBuf = readExactlySync(fd, layerLenSize, offset, 'PSD 图层段长度');
       const layerMaskLen = isPsb ? readUint64Safe(lenBuf, 0) : lenBuf.readUInt32BE(0);
       offset += layerLenSize;
-      const toRead = Math.min(layerMaskLen, MAX_PSD_LAYER_BYTES, Math.max(0, stat.size - offset));
+      const toRead = Math.min(layerMaskLen, MAX_PSD_LAYER_BYTES, Math.max(0, actualSize - offset));
       if (toRead > 0) {
-        const layerBuf = Buffer.allocUnsafe(toRead);
-        fs.readSync(fd, layerBuf, 0, toRead, offset);
+        const layerBuf = readExactlySync(fd, toRead, offset, 'PSD 图层信息段');
         layerInfo = parsePsdLayerRecords(layerBuf, isPsb);
       }
     }
@@ -619,7 +636,7 @@ class BufferedFdReader {
     this.fd = fd;
     this.fileSize = fileSize;
     this.pageBytes = pageBytes;
-    this.buf = Buffer.allocUnsafe(Math.min(pageBytes, Math.max(4096, fileSize)));
+    this.buf = Buffer.alloc(Math.min(pageBytes, Math.max(4096, fileSize)));
     this.winStart = -1;
     this.winLen = 0;
   }
@@ -627,11 +644,23 @@ class BufferedFdReader {
     if (pos < 0 || pos >= this.fileSize || len <= 0) return 0;
     const avail = Math.min(len, this.fileSize - pos);
     if (avail > this.buf.length) {
-      return fs.readSync(this.fd, target, offset, avail, pos);
+      let total = 0;
+      while (total < avail) {
+        const n = fs.readSync(this.fd, target, offset + total, avail - total, pos + total);
+        if (n <= 0) break;
+        total += n;
+      }
+      return total;
     }
     if (this.winStart < 0 || pos < this.winStart || pos + avail > this.winStart + this.winLen) {
       const toRead = Math.min(this.buf.length, this.fileSize - pos);
-      this.winLen = fs.readSync(this.fd, this.buf, 0, toRead, pos);
+      let total = 0;
+      while (total < toRead) {
+        const n = fs.readSync(this.fd, this.buf, total, toRead - total, pos + total);
+        if (n <= 0) break;
+        total += n;
+      }
+      this.winLen = total;
       this.winStart = pos;
     }
     const rel = pos - this.winStart;
@@ -643,8 +672,8 @@ class BufferedFdReader {
 
 function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0) {
   if (depth > 16 || state.visited >= MAX_AEP_VISITED_CHUNKS) return;
-  const hdr = Buffer.allocUnsafe(8);
-  const subBuf = Buffer.allocUnsafe(4);
+  const hdr = Buffer.alloc(8);
+  const subBuf = Buffer.alloc(4);
   let pos = start;
   while (pos + 8 <= end && state.visited < MAX_AEP_VISITED_CHUNKS) {
     state.visited++;
@@ -658,7 +687,7 @@ function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0) {
 
     if (tag === 'RIFX' || tag === 'LIST') {
       if (p0 + 4 > p1) break;
-      reader.readInto(subBuf, 0, 4, p0);
+      if (reader.readInto(subBuf, 0, 4, p0) < 4) break;
       const sub = subBuf.toString('latin1');
       if (AEP_WALK_CONTAINERS.has(sub)) {
         let nextCtx = ctx;
@@ -681,7 +710,7 @@ function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0) {
       }
     } else if (size > 0 && size <= 65536 && p1 <= end) {
       if (tag === 'Utf8') {
-        const b = Buffer.allocUnsafe(size);
+        const b = Buffer.alloc(size);
         const rn = reader.readInto(b, 0, size, p0);
         const text = b.subarray(0, rn).toString('utf8').replace(/\u0000+$/g, '').trim();
         if (text) {
@@ -710,12 +739,12 @@ function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0) {
           }
         }
       } else if (tag === 'idta' && ctx === 'Item' && state.items.length && size >= 2) {
-        const b = Buffer.allocUnsafe(2);
+        const b = Buffer.alloc(2);
         if (reader.readInto(b, 0, 2, p0) === 2) {
           state.items[state.items.length - 1].type = b.readUInt16BE(0);
         }
       } else if (tag === 'cdta' && ctx === 'Item' && state.items.length && size >= 160) {
-        const b = Buffer.allocUnsafe(164);
+        const b = Buffer.alloc(164);
         if (reader.readInto(b, 0, 164, p0) >= 160) {
           const it = state.items[state.items.length - 1];
           const w = b.readUInt16BE(140);
@@ -733,7 +762,7 @@ function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0) {
           if (dur > 0 && dur <= 86400) it.duration = dur;
         }
       } else if ((tag === 'alas' || tag === 'Alas') && size <= 8192) {
-        const b = Buffer.allocUnsafe(size);
+        const b = Buffer.alloc(size);
         const rn = reader.readInto(b, 0, size, p0);
         const txt = b.subarray(0, rn).toString('utf8');
         const m = /"fullpath"\s*:\s*"([^"]+)"/.exec(txt);
@@ -745,7 +774,7 @@ function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0) {
           }
         }
       } else if (tag === 'head' && size >= 16 && !state.bitDepth) {
-        const b = Buffer.allocUnsafe(16);
+        const b = Buffer.alloc(16);
         if (reader.readInto(b, 0, 16, p0) === 16) {
           const rawBpc = b[15];
           if (rawBpc === 0) state.bitDepth = '8 bpc';
@@ -814,14 +843,14 @@ export function parseAepDocument(filePath, stat, { snippetOnly = false } = {}) {
       partialRead = state.visited >= MAX_AEP_VISITED_CHUNKS;
 
       // Read trailing XMP packet even on huge 300MB+ .aep files!
-      const tailStart = Math.max(0, stat.size - MAX_AEP_TAIL_BYTES);
-      const tailLen = stat.size - tailStart;
+      const actualAepSize = fs.fstatSync(fd).size;
+      const tailStart = Math.max(0, actualAepSize - MAX_AEP_TAIL_BYTES);
+      const tailLen = actualAepSize - tailStart;
       if (tailLen > 0) {
-        const tailBuf = Buffer.allocUnsafe(tailLen);
-        const rn = fs.readSync(fd, tailBuf, 0, tailLen, tailStart);
-        const xmpIdx = tailBuf.subarray(0, rn).indexOf(Buffer.from('<?xpacket'));
+        const tailBuf = readExactlySync(fd, tailLen, tailStart, 'AEP 尾部 XMP');
+        const xmpIdx = tailBuf.indexOf(Buffer.from('<?xpacket'));
         if (xmpIdx !== -1) {
-          xmp = extractXmpFields(tailBuf.subarray(xmpIdx, rn).toString('utf8'));
+          xmp = extractXmpFields(tailBuf.subarray(xmpIdx).toString('utf8'));
         }
       }
     } finally {
@@ -1425,10 +1454,9 @@ function formatMogrtControlValue(c) {
 function readZipDirectoryFromFd(fd, fileSize) {
   const tailLen = Math.min(fileSize, 65557);
   if (tailLen < 22) throw new Error('文件体积过小，不是有效的 ZIP/MOGRT 归档');
-  const tailBuf = Buffer.allocUnsafe(tailLen);
-  const rn = fs.readSync(fd, tailBuf, 0, tailLen, fileSize - tailLen);
+  const tailBuf = readExactlySync(fd, tailLen, fileSize - tailLen, 'ZIP 结尾目录');
   let eocdOff = -1;
-  for (let i = rn - 22; i >= 0; i--) {
+  for (let i = tailBuf.length - 22; i >= 0; i--) {
     if (tailBuf.readUInt32LE(i) === 0x06054b50) {
       eocdOff = i;
       break;
@@ -1440,11 +1468,10 @@ function readZipDirectoryFromFd(fd, fileSize) {
   if (cdSize > 16 * 1024 * 1024 || cdOffset + cdSize > fileSize) {
     throw new Error('ZIP 中央目录偏移越界或体积异常');
   }
-  const cdBuf = Buffer.allocUnsafe(cdSize);
-  const cdRead = fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
+  const cdBuf = readExactlySync(fd, cdSize, cdOffset, 'ZIP 中央目录');
   const entries = [];
   let p = 0;
-  while (p + 46 <= cdRead && entries.length < 4000) {
+  while (p + 46 <= cdBuf.length && entries.length < 4000) {
     if (cdBuf.readUInt32LE(p) !== 0x02014b50) break;
     const method = cdBuf.readUInt16LE(p + 10);
     const compressedSize = cdBuf.readUInt32LE(p + 20);
@@ -1453,6 +1480,7 @@ function readZipDirectoryFromFd(fd, fileSize) {
     const extraLen = cdBuf.readUInt16LE(p + 30);
     const commentLen = cdBuf.readUInt16LE(p + 32);
     const localHeaderOffset = cdBuf.readUInt32LE(p + 42);
+    if (p + 46 + nameLen > cdBuf.length) break;
     const name = cdBuf.subarray(p + 46, p + 46 + nameLen).toString('utf8');
     entries.push({ name, method, compressedSize, uncompressedSize, localHeaderOffset });
     p += 46 + nameLen + extraLen + commentLen;
@@ -1464,16 +1492,18 @@ function extractZipEntryFromFd(fd, fileSize, entry, maxBytes = 4 * 1024 * 1024) 
   if (!entry || entry.uncompressedSize > maxBytes || entry.compressedSize > maxBytes) {
     throw new Error('归档条目体积超出安全上限');
   }
-  const lfh = Buffer.allocUnsafe(30);
-  if (fs.readSync(fd, lfh, 0, 30, entry.localHeaderOffset) < 30 || lfh.readUInt32LE(0) !== 0x04034b50) {
+  if (entry.localHeaderOffset < 0 || entry.localHeaderOffset + 30 > fileSize) {
+    throw new Error('ZIP 局部文件头偏移越界');
+  }
+  const lfh = readExactlySync(fd, 30, entry.localHeaderOffset, 'ZIP 局部文件头');
+  if (lfh.readUInt32LE(0) !== 0x04034b50) {
     throw new Error('无效的 ZIP 局部文件头');
   }
   const nLen = lfh.readUInt16LE(26);
   const eLen = lfh.readUInt16LE(28);
   const dataPos = entry.localHeaderOffset + 30 + nLen + eLen;
-  if (dataPos + entry.compressedSize > fileSize) throw new Error('ZIP 条目数据越界');
-  const compBuf = Buffer.allocUnsafe(entry.compressedSize);
-  fs.readSync(fd, compBuf, 0, entry.compressedSize, dataPos);
+  if (dataPos < 0 || dataPos + entry.compressedSize > fileSize) throw new Error('ZIP 条目数据越界');
+  const compBuf = readExactlySync(fd, entry.compressedSize, dataPos, 'ZIP 条目内容');
   if (entry.method === 0) return compBuf;
   if (entry.method === 8) return zlib.inflateRawSync(compBuf, { maxOutputLength: maxBytes });
   throw new Error(`不支持的 ZIP 压缩方式：${entry.method}`);
@@ -1486,18 +1516,20 @@ export function parseMogrtDocument(filePath, stat, { snippetOnly = false } = {})
   let def = null;
   let thumbDataUrl = '';
   try {
-    entries = readZipDirectoryFromFd(fd, stat.size);
+    const actualSize = fs.fstatSync(fd).size;
+    if (actualSize === 0) throw new Error('该 MOGRT 模板为空文件（0 字节）');
+    entries = readZipDirectoryFromFd(fd, actualSize);
     const defEntry = entries.find((e) => /(?:^|\/)definition\.json$/i.test(e.name));
     if (defEntry) {
       try {
-        const defBuf = extractZipEntryFromFd(fd, stat.size, defEntry, 4 * 1024 * 1024);
+        const defBuf = extractZipEntryFromFd(fd, actualSize, defEntry, 4 * 1024 * 1024);
         def = JSON.parse(defBuf.toString('utf8'));
       } catch {}
     }
     const thumbEntry = entries.find((e) => /(?:^|\/)thumb(?:nail)?\.(?:png|jpg|jpeg|webp)$/i.test(e.name));
     if (thumbEntry && thumbEntry.uncompressedSize <= MAX_PSD_THUMB_BYTES) {
       try {
-        const tBuf = extractZipEntryFromFd(fd, stat.size, thumbEntry, MAX_PSD_THUMB_BYTES);
+        const tBuf = extractZipEntryFromFd(fd, actualSize, thumbEntry, MAX_PSD_THUMB_BYTES);
         const tExt = path.extname(thumbEntry.name).toLowerCase();
         const mime = tExt === '.png' ? 'image/png' : tExt === '.webp' ? 'image/webp' : 'image/jpeg';
         thumbDataUrl = `data:${mime};base64,${tBuf.toString('base64')}`;

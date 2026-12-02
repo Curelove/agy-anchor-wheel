@@ -3,21 +3,118 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AnnotationStore } from './annotation_store.mjs';
+import { ConversationFileSearchService } from './conversation_file_search.mjs';
 import { openExternalDocument, renderDocument } from './document_renderer.mjs';
 import { EditService } from './edit_service.mjs';
 import { convertFileToUtf8, inspectFileEncoding } from './encoding.mjs';
+import { FfmpegManager } from './ffmpeg_manager.mjs';
 import { renderSlidesWithLocalEngine } from './local_office_exporter.mjs';
 import { buildNavContext, classifyFile, listDirectoryDirectFiles } from './nav_context.mjs';
 import { PreviewService } from './preview_service.mjs';
 import { revealInSystemExplorer } from './system_explorer.mjs';
 import { UpdateService } from './update_service.mjs';
-import { VideoService } from './video_service.mjs';
+import { VideoService, isAudioFilePath } from './video_service.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SIDECAR_ROOT = path.resolve(__dirname, '..');
 
 export const AW_BINDING = '__agAnchorWheelCall';
 export const AW_RESOLVE = '__agAnchorWheelResolve';
+export const AW_PROBE_WORLD = 'agy_anchor_wheel_probe';
+
+const MAX_DISCOVERED_TARGETS = 64;
+const REJECTED_TARGET_COOLDOWN_MS = 10000;
+const HYDRATING_TARGET_COOLDOWN_MS = 1500;
+
+function normalizeCdpOrigin(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s === 'null' || s === '://' || s === 'file://') return '';
+  return s;
+}
+
+function timingSafeStrEqual(a, b) {
+  const sA = String(a || '');
+  const sB = String(b || '');
+  if (!sA || !sB) return false;
+  const bufA = Buffer.from(sA, 'utf8');
+  const bufB = Buffer.from(sB, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function isValidCdpWebSocketUrl(wsUrl, expectedPort = null) {
+  try {
+    const u = new URL(String(wsUrl || '').trim());
+    if (u.protocol !== 'ws:') return false;
+    const h = u.hostname.toLowerCase();
+    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') return false;
+    const p = Number(u.port || 0);
+    if (!Number.isInteger(p) || p <= 0 || p > 65535) return false;
+    if (expectedPort !== null && expectedPort !== undefined && p !== Number(expectedPort)) {
+      return false;
+    }
+    if (!/^\/devtools\/page\/[A-Za-z0-9._-]+$/.test(u.pathname)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isEligibleAntigravityUrl(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!url) return { eligible: false, requiresDomVerification: false, origin: '' };
+  const low = url.toLowerCase();
+  if (
+    low.startsWith('devtools://') ||
+    low.startsWith('data:') ||
+    low.startsWith('about:') ||
+    low.startsWith('chrome:') ||
+    low.startsWith('chrome-extension:') ||
+    low.startsWith('edge:') ||
+    low.startsWith('blob:') ||
+    low.startsWith('plugin:') ||
+    low.startsWith('javascript:')
+  ) {
+    return { eligible: false, requiresDomVerification: false, origin: '' };
+  }
+  if (/\/launchpad(?:\.html)?(?:[?#]|$)/i.test(low)) {
+    return { eligible: false, requiresDomVerification: false, origin: '' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { eligible: false, requiresDomVerification: false, origin: '' };
+  }
+  const pathname = (parsed.pathname || '/').toLowerCase();
+  if (/^\/(?:viewer(?:\/|$)|sandbox(?:\/|$)|stream(?:\/|$)|api(?:\/|$)|launchpad(?:\.html)?(?:\/|$))/.test(pathname)) {
+    return { eligible: false, requiresDomVerification: false, origin: '' };
+  }
+  if (parsed.protocol === 'vscode-file:') {
+    if (parsed.hostname.toLowerCase() !== 'vscode-app') {
+      return { eligible: false, requiresDomVerification: false, origin: '' };
+    }
+    return { eligible: true, requiresDomVerification: false, origin: `${parsed.protocol}//${parsed.host}` };
+  }
+  if (parsed.protocol === 'antigravity-ide:' || parsed.protocol === 'antigravity:' || parsed.protocol === 'app:') {
+    return { eligible: true, requiresDomVerification: false, origin: `${parsed.protocol}//${parsed.host}` };
+  }
+  if (parsed.protocol === 'file:') {
+    const okPath = /(?:^|\/)(?:antigravity[^/]*\/.*\.(?:html?|asar)|workbench(?:\.[^/]+)?\.html)$/i.test(pathname);
+    return { eligible: okPath, requiresDomVerification: true, origin: 'file://' };
+  }
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    const h = parsed.hostname.toLowerCase();
+    if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1' && h !== '[::1]') {
+      return { eligible: false, requiresDomVerification: false, origin: '' };
+    }
+    // Loopback web pages MUST pass isolated-world Antigravity workbench DOM verification
+    // before any CDP binding or bundle injection is permitted (never trust <title>).
+    return { eligible: true, requiresDomVerification: true, origin: parsed.origin };
+  }
+  return { eligible: false, requiresDomVerification: false, origin: '' };
+}
 
 export function getDefaultPortFilePath() {
   if (process.platform === 'darwin') {
@@ -43,36 +140,15 @@ export function readDevToolsPort(portFilePath = getDefaultPortFilePath()) {
   }
 }
 
-export function isEligibleAntigravityTarget(target) {
-  if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) return false;
-  const url = String(target.url || '').trim();
+export function isEligibleAntigravityTarget(target, expectedPort = null) {
+  if (!target || target.type !== 'page' || !isValidCdpWebSocketUrl(target.webSocketDebuggerUrl, expectedPort)) {
+    return false;
+  }
   const title = String(target.title || '').trim();
-  if (!url) return false;
-  const low = url.toLowerCase();
-  if (
-    low.startsWith('devtools://') ||
-    low.startsWith('data:') ||
-    low.startsWith('about:') ||
-    low.startsWith('chrome:') ||
-    low.startsWith('chrome-extension:') ||
-    low.startsWith('edge:') ||
-    low.startsWith('blob:') ||
-    low.startsWith('plugin:')
-  ) {
+  if (/^(?:untitled|launchpad)$/i.test(title)) {
     return false;
   }
-  if (/^(?:untitled|launchpad)$/i.test(title) || /\/launchpad(?:\.html)?(?:[?#]|$)/i.test(low)) {
-    return false;
-  }
-  if (low.startsWith('vscode-file://') || low.startsWith('app://')) return true;
-  if (low.startsWith('file://')) return /workbench|antigravity/i.test(low) || /\bantigravity\b/i.test(title);
-  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i.exec(url);
-  if (!m) return false;
-  const pathname = (m[3] || '/').toLowerCase();
-  if (/^\/(?:viewer(?:\/|$)|sandbox(?:\/|$)|stream(?:\/|$)|api(?:\/|$))/.test(pathname)) return false;
-  if (/\bantigravity\b/i.test(title)) return true;
-  if (m[1].toLowerCase() === 'https' && (!title || /^127\.0\.0\.1(?::\d+)?/.test(title))) return true;
-  return false;
+  return isEligibleAntigravityUrl(target.url).eligible;
 }
 
 class MiniCdpSession {
@@ -184,7 +260,9 @@ const BUNDLE_SOURCE_FILES = Object.freeze([
   ['shared', 'layout_wheel.js'],
   ['shared', 'ae_tree.js'],
   ['shared', 'settings_modal.js'],
+  ['shared', 'file_finder_modal.js'],
   ['shared', 'markdown_render.js'],
+  ['shared', 'media_studio.js'],
   ['shared', 'doc_viewer.js'],
   ['shared', 'text_editor.js'],
   ['native', 'native_enhancer.js'],
@@ -197,11 +275,25 @@ function safeJson(val) {
 }
 
 export class CdpBridge {
-  constructor({ stateStore, backlinkIndex, previewService, videoService, editService, updateService, getMediaBaseUrl, portFilePath } = {}) {
+  constructor({ stateStore, annotationStore, backlinkIndex, conversationFileSearch, previewService, videoService, ffmpegManager, editService, updateService, getMediaBaseUrl, portFilePath } = {}) {
     this.stateStore = stateStore;
+    this.annotationStore = annotationStore || (stateStore ? new AnnotationStore(stateStore.dataDir) : null);
     this.backlinkIndex = backlinkIndex;
+    this.conversationFileSearch = conversationFileSearch || new ConversationFileSearchService();
     this.previewService = previewService || (stateStore ? new PreviewService(stateStore.dataDir) : null);
     this.videoService = videoService || (stateStore ? new VideoService(stateStore.dataDir) : null);
+    this.ffmpegManager =
+      ffmpegManager ||
+      (stateStore
+        ? new FfmpegManager({
+            dataDir: stateStore.dataDir,
+            onChanged: (status) => {
+              this.videoService?.refreshBinaries?.();
+              this.previewService?.refreshBinaries?.();
+              this.pushSync({ ffmpegStatus: status });
+            },
+          })
+        : null);
     this.editService = editService || (stateStore ? new EditService(stateStore.dataDir) : null);
     this.updateService =
       updateService ||
@@ -214,6 +306,7 @@ export class CdpBridge {
     this.getMediaBaseUrl = typeof getMediaBaseUrl === 'function' ? getMediaBaseUrl : () => '';
     this.portFilePath = portFilePath || getDefaultPortFilePath();
     this.sessions = new Map(); // target.id -> entry
+    this.rejectedTargets = new Map(); // target.id -> { url, at }
     this.timer = null;
     this.running = false;
     this.tickInFlight = false;
@@ -238,16 +331,16 @@ export class CdpBridge {
     return parts.join('|');
   }
 
-  computeBundle() {
+  computeBundle(authMeta = {}) {
     const fp = this.computeSourceFingerprint();
-    const bundle = this.buildInjectBundle();
+    const bundle = this.buildInjectBundle(authMeta);
     const hash = crypto.createHash('sha256').update(fp).digest('hex');
     this._cachedBundle = bundle;
     this._cachedBundleFingerprint = fp;
     return { bundle, hash, fingerprint: fp };
   }
 
-  buildInjectBundle() {
+  buildInjectBundle({ bindingName = '', resolveName = '', rpcNonce = '' } = {}) {
     const wheelCss = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'wheel_styles.css'), 'utf8');
     const navSharedJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'nav_shared.js'), 'utf8');
     const soundwaveJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'soundwave_orb.js'), 'utf8');
@@ -256,7 +349,9 @@ export class CdpBridge {
     const layoutWheelJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'layout_wheel.js'), 'utf8');
     const aeTreeJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'ae_tree.js'), 'utf8');
     const settingsModalJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'settings_modal.js'), 'utf8');
+    const fileFinderModalJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'file_finder_modal.js'), 'utf8');
     const mdJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'markdown_render.js'), 'utf8');
+    const mediaStudioJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'media_studio.js'), 'utf8');
     const docViewerJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'doc_viewer.js'), 'utf8');
     const textEditorJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'text_editor.js'), 'utf8');
     const nativeJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'native', 'native_enhancer.js'), 'utf8');
@@ -269,6 +364,10 @@ export class CdpBridge {
       repoUrl: meta?.repoUrl || 'https://github.com/Curelove/agy-anchor-wheel',
       releasesUrl: meta?.releasesUrl || 'https://github.com/Curelove/agy-anchor-wheel/releases',
       compatibility: meta ? { ...meta.compatibility, localAntigravity: meta.localAntigravity } : null,
+      ffmpegStatus: this.ffmpegManager?.getStatus?.() || null,
+      ...(bindingName ? { bindingName } : {}),
+      ...(resolveName ? { resolveName } : {}),
+      ...(rpcNonce ? { rpcNonce } : {}),
     };
 
     return [
@@ -280,7 +379,9 @@ export class CdpBridge {
       layoutWheelJs,
       aeTreeJs,
       settingsModalJs,
+      fileFinderModalJs,
       mdJs,
+      mediaStudioJs,
       docViewerJs,
       textEditorJs,
       nativeJs,
@@ -304,41 +405,120 @@ export class CdpBridge {
       this.timer = null;
     }
     for (const entry of this.sessions.values()) {
+      this._revokeEntry(entry);
       try { entry.session.close(); } catch {}
     }
     this.sessions.clear();
+    this.rejectedTargets.clear();
   }
 
   async destroyOnAllPages() {
     for (const entry of this.sessions.values()) {
-      await entry.session.evaluate('window.__agAnchorWheel?.destroy?.()').catch(() => {});
+      if (!entry.authorized) continue;
+      const ctxId = this._getAuthorizedMainContextId(entry);
+      if (ctxId === null) continue;
+      await entry.session
+        .send('Runtime.evaluate', {
+          expression: 'window.__agAnchorWheel?.destroy?.()',
+          contextId: ctxId,
+          returnByValue: false,
+        })
+        .catch(() => {});
     }
   }
 
+  getAuthorizedOrigins() {
+    const origins = new Set();
+    if (!this.sessions || typeof this.sessions.values !== 'function') return origins;
+    for (const entry of this.sessions.values()) {
+      const origin = normalizeCdpOrigin(entry?.authorizedOrigin);
+      if (entry && entry.authorized === true && origin) {
+        origins.add(origin);
+      }
+    }
+    return origins;
+  }
+
   getStatus() {
+    let authorizedPages = 0;
+    for (const entry of this.sessions.values()) {
+      if (entry.authorized) authorizedPages += 1;
+    }
     return {
-      connected: this.sessions.size > 0,
+      connected: authorizedPages > 0,
       port: this.currentPort,
-      pageCount: this.sessions.size,
-      reason: this.sessions.size > 0 ? 'connected' : this.lastError || 'waiting',
+      pageCount: authorizedPages,
+      reason: authorizedPages > 0 ? 'connected' : this.lastError || 'waiting',
     };
+  }
+
+  _getAuthorizedMainContextId(entry) {
+    if (!entry || !entry.authorized) return null;
+    for (const ctxId of entry.authorizedContextIds) {
+      const meta = entry.contextFrames.get(ctxId);
+      if (
+        meta &&
+        meta.isDefault === true &&
+        meta.frameId === entry.mainFrameId &&
+        meta.docGeneration === entry.docGeneration
+      ) {
+        return ctxId;
+      }
+    }
+    return null;
   }
 
   pushSync(payload) {
     const expr = `window.__agAnchorWheel?.onBackendSync?.(${safeJson(payload)})`;
     for (const entry of this.sessions.values()) {
-      void entry.session.evaluate(expr).catch(() => {});
+      const ctxId = this._getAuthorizedMainContextId(entry);
+      if (ctxId === null) continue;
+      void entry.session
+        .send('Runtime.evaluate', {
+          expression: expr,
+          contextId: ctxId,
+          returnByValue: false,
+        })
+        .catch(() => {});
     }
   }
 
-  _isTrustedMainFrameCall(entry, executionContextId) {
-    if (!entry) return false;
+  _revokeEntry(entry, { removeBinding = false, advanceDocGeneration = false } = {}) {
+    if (!entry) return;
+    entry.authorized = false;
+    entry.authGeneration += 1;
+    if (advanceDocGeneration) {
+      entry.docGeneration += 1;
+    }
+    entry.authorizedContextIds.clear();
+    entry.authorizedOrigin = '';
+    const oldBinding = entry.bindingName;
+    entry.bindingName = '';
+    entry.resolveName = '';
+    entry.rpcNonce = '';
+    if (entry.reauthTimer) {
+      clearTimeout(entry.reauthTimer);
+      entry.reauthTimer = null;
+    }
+    if (removeBinding && oldBinding && entry.session && !entry.session.closed) {
+      void entry.session.send('Runtime.removeBinding', { name: oldBinding }).catch(() => {});
+    }
+  }
+
+  _isTrustedMainFrameCall(entry, executionContextId, parsed = null) {
+    if (!entry || entry.authorized !== true) return false;
     if (typeof executionContextId !== 'number') return false;
     const meta = entry.contextFrames.get(executionContextId);
     if (!meta) return false;
     if (meta.isDefault !== true) return false;
     if (meta.type && meta.type !== 'default') return false;
     if (!entry.mainFrameId || !meta.frameId || meta.frameId !== entry.mainFrameId) return false;
+    if (meta.docGeneration !== entry.docGeneration) return false;
+    if (!entry.authorizedContextIds.has(executionContextId)) return false;
+    const authOriginNorm = normalizeCdpOrigin(entry.authorizedOrigin);
+    const metaOriginNorm = normalizeCdpOrigin(meta.origin);
+    if (authOriginNorm && metaOriginNorm && metaOriginNorm !== authOriginNorm) return false;
+    if (!entry.rpcNonce || !timingSafeStrEqual(parsed?.nonce, entry.rpcNonce)) return false;
     return true;
   }
 
@@ -357,14 +537,31 @@ export class CdpBridge {
           releasesUrl: meta.releasesUrl,
           compatibility: { ...meta.compatibility, localAntigravity: meta.localAntigravity },
           updateInfo: this.updateService?.getCachedResult?.() || null,
+          ffmpegStatus: this.ffmpegManager?.getStatus?.() || null,
           settings: this.stateStore.getSettings(),
           session: this.stateStore.getSession(cid),
           indexStats: this.backlinkIndex.getStats(),
         };
       }
+      case 'getFfmpegStatus':
+        if (!this.ffmpegManager) return { ok: false, error: 'FFmpeg manager unavailable' };
+        return this.ffmpegManager.getStatus({
+          force: req.force === true || req.force === 'true' || req.force === '1',
+        });
+      case 'downloadFfmpeg':
+        if (!this.ffmpegManager) return { ok: false, error: 'FFmpeg manager unavailable' };
+        return this.ffmpegManager.startDownload();
+      case 'cancelFfmpegDownload':
+        if (!this.ffmpegManager) return { ok: false, error: 'FFmpeg manager unavailable' };
+        return this.ffmpegManager.cancelDownload();
+      case 'removeFfmpeg':
+        if (!this.ffmpegManager) return { ok: false, error: 'FFmpeg manager unavailable' };
+        return this.ffmpegManager.removeManaged();
       case 'checkUpdate':
         if (!this.updateService) return { ok: false, error: 'Update service unavailable' };
-        return this.updateService.checkForUpdates({ force: Boolean(req.force) });
+        return this.updateService.checkForUpdates({
+          force: req.force === true || req.force === 'true' || req.force === '1',
+        });
       case 'ignoreUpdateVersion': {
         const version = String(req.version || '').trim();
         const next = this.stateStore.updateSettings({ ignoredUpdateVersion: version });
@@ -379,24 +576,26 @@ export class CdpBridge {
         return { ok: true, session: this.stateStore.getSession(cid) };
       case 'sessionOp': {
         const op = String(req.op || '');
-        if (op === 'pinAnchor') return { ok: true, session: this.stateStore.pinAnchor(cid, req) };
-        if (op === 'unpinGroup') return { ok: true, session: this.stateStore.unpinGroup(cid, req.groupId) };
-        if (op === 'adoptChild') return { ok: true, ...this.stateStore.adoptChild(cid, req) };
-        if (op === 'touchChild') return { ok: true, session: this.stateStore.touchChild(cid, req) };
-        if (op === 'toggleLock') return { ok: true, session: this.stateStore.toggleChildLock(cid, req) };
-        if (op === 'removeChild') return { ok: true, session: this.stateStore.removeChild(cid, req) };
-        if (op === 'restoreEvicted') return { ok: true, ...this.stateStore.restoreEvicted(cid, req) };
-        if (op === 'setGroupLimit') return { ok: true, ...this.stateStore.setGroupLimit(cid, req) };
-        if (op === 'history') {
-          return {
-            ok: true,
-            ...this.stateStore.navigateHistory(cid, { ...req, action: req.historyAction || req.action }),
-          };
+        let result = null;
+        if (op === 'pinAnchor') result = { session: this.stateStore.pinAnchor(cid, req) };
+        else if (op === 'unpinGroup') result = { session: this.stateStore.unpinGroup(cid, req.groupId) };
+        else if (op === 'adoptChild') result = this.stateStore.adoptChild(cid, req);
+        else if (op === 'touchChild') result = { session: this.stateStore.touchChild(cid, req) };
+        else if (op === 'toggleLock') result = { session: this.stateStore.toggleChildLock(cid, req) };
+        else if (op === 'removeChild') result = { session: this.stateStore.removeChild(cid, req) };
+        else if (op === 'restoreEvicted') result = this.stateStore.restoreEvicted(cid, req);
+        else if (op === 'setGroupLimit') result = this.stateStore.setGroupLimit(cid, req);
+        else if (op === 'history') {
+          result = this.stateStore.navigateHistory(cid, { ...req, action: req.historyAction || req.action });
+        } else if (op === 'recordLineage') {
+          result = { session: this.stateStore.recordLineage(cid, req) };
+        } else {
+          return { ok: false, error: `Unknown op: ${op}` };
         }
-        if (op === 'recordLineage') {
-          return { ok: true, session: this.stateStore.recordLineage(cid, req) };
+        if (result?.session) {
+          this.pushSync({ conversationId: cid, session: result.session });
         }
-        return { ok: false, error: `Unknown op: ${op}` };
+        return { ok: true, ...result };
       }
       case 'getNavContext': {
         let changed = false;
@@ -425,7 +624,7 @@ export class CdpBridge {
         const settings = this.stateStore.getSettings();
         const listing = listDirectoryDirectFiles(req.path || '', {
           maxFiles: req.maxFiles,
-          includeStats: Boolean(req.includeStats),
+          includeStats: req.includeStats !== false,
         });
         if (!listing.ok) return listing;
         const files = listing.files.map((f) => {
@@ -497,7 +696,7 @@ export class CdpBridge {
       case 'readFile':
         return inspectFileEncoding(req.path, { overrideEncoding: req.encoding || '', maxBytes: 4 * 1024 * 1024 });
       case 'convertUtf8':
-        if (!req.confirm) return { ok: false, error: 'Explicit confirm required' };
+        if (req.confirm !== true) return { ok: false, error: 'Explicit confirm required' };
         return convertFileToUtf8(req.path, req.encoding || '');
       case 'openForEdit':
         if (!this.editService) return { ok: false, error: 'Edit service unavailable' };
@@ -527,32 +726,101 @@ export class CdpBridge {
           dataDir: this.stateStore?.dataDir,
           dryRun: Boolean(req.dryRun),
         });
-      case 'probeVideo': {
+      case 'probeVideo':
+      case 'probeMedia': {
         if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
-        return this.videoService.inspectVideoCompatibility(req.path || '');
+        return this.videoService.inspectMediaCompatibility(req.path || '');
       }
-      case 'prepareVideo': {
+      case 'prepareVideo':
+      case 'prepareMedia': {
         if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
         const targetPath = req.path || '';
-        const probed = await this.videoService.probeMedia(targetPath).catch(() => null);
-        const hasAlpha = Boolean(probed?.probe?.hasAlpha);
-        let posterDataUrl = '';
-        if (this.previewService) {
-          try {
-            posterDataUrl = await Promise.race([
-              this.previewService.getVideoPosterDataUrl(targetPath, { hasAlpha }),
-              new Promise((r) => setTimeout(() => r(''), 2200)),
-            ]);
-          } catch {}
-        }
-        return this.videoService.prepareVideo(targetPath, {
+        const isAud = isAudioFilePath(targetPath);
+        const cachedPoster =
+          !isAud && this.previewService?.getCachedVideoPosterDataUrl
+            ? this.previewService.getCachedVideoPosterDataUrl(targetPath)
+            : '';
+        const res = await this.videoService.prepareMedia(targetPath, {
           mediaBaseUrl: this.getMediaBaseUrl?.() || '',
-          posterDataUrl: String(posterDataUrl || ''),
+          posterDataUrl: String(cachedPoster || ''),
+        });
+        if (!isAud && res?.ok && !res.posterDataUrl && this.previewService) {
+          const hasAlpha = Boolean(res.hasAlpha || res.videoMeta?.hasAlpha);
+          if (!res.ready) {
+            // Transcode/remux pending: fetch fast single-keyframe poster for the preparing screen
+            let posterTimer = null;
+            try {
+              const posterDataUrl = await Promise.race([
+                this.previewService.getVideoPosterDataUrl(targetPath, { hasAlpha }),
+                new Promise((r) => {
+                  posterTimer = setTimeout(() => r(''), 1200);
+                  posterTimer.unref?.();
+                }),
+              ]);
+              if (posterDataUrl) res.posterDataUrl = String(posterDataUrl);
+            } catch {} finally {
+              if (posterTimer) clearTimeout(posterTimer);
+            }
+          } else {
+            // Direct/cached playable video: return immediately so <video> GPU-decodes frame 0 with zero poster wait!
+            const warmTimer = setTimeout(() => {
+              void this.previewService?.getVideoPosterDataUrl?.(targetPath, { hasAlpha }).catch(() => {});
+            }, 600);
+            warmTimer.unref?.();
+          }
+        }
+        return res;
+      }
+      case 'getMediaWaveform': {
+        if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
+        return this.videoService.getWaveform(req.path || '', { buckets: Number(req.buckets) || 960 });
+      }
+      case 'getVideoSprite': {
+        if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
+        return this.videoService.getVideoSprite(req.path || '', {
+          mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+        });
+      }
+      case 'captureVideoFrame': {
+        if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
+        return this.videoService.captureVideoFrame(req.path || '', {
+          timeSec: Number(req.timeSec || 0),
+          saveToCache: req.saveToCache !== false,
+          pngBase64: typeof req.pngBase64 === 'string' ? req.pngBase64 : '',
+          imageBase64: typeof req.imageBase64 === 'string' ? req.imageBase64 : '',
+          tag: typeof req.tag === 'string' ? req.tag : '',
         });
       }
       case 'readMediaBlob':
         if (!this.videoService) return { ok: false, error: 'Video service unavailable' };
         return this.videoService.readMediaBlob(req.path || '', { mode: req.mode || '' });
+      case 'loadMediaAnnotations':
+        if (!this.annotationStore) return { ok: false, error: 'Annotation store unavailable' };
+        return this.annotationStore.loadForFile(req.path || '', { mediaKind: req.mediaKind || '' });
+      case 'saveMediaAnnotations':
+        if (!this.annotationStore) return { ok: false, error: 'Annotation store unavailable' };
+        return this.annotationStore.saveForFile(req.path || '', {
+          mediaKind: req.mediaKind || 'video',
+          annotations: Array.isArray(req.annotations) ? req.annotations : [],
+          nextSeq: Number(req.nextSeq || 1),
+        });
+      case 'listMediaAnnotations':
+        if (!this.annotationStore) return { ok: false, error: 'Annotation store unavailable' };
+        return this.annotationStore.listRecords({
+          checkExists: req.checkExists !== false,
+          mediaKind: req.mediaKind || '',
+        });
+      case 'relinkMediaAnnotations':
+        if (!this.annotationStore) return { ok: false, error: 'Annotation store unavailable' };
+        return this.annotationStore.relinkRecord(req.recordId || '', req.targetPath || '', {
+          mode: req.mode === 'copy' ? 'copy' : 'move',
+        });
+      case 'deleteMediaAnnotations':
+        if (!this.annotationStore) return { ok: false, error: 'Annotation store unavailable' };
+        return this.annotationStore.deleteRecord(req.recordId || '');
+      case 'pruneMissingMediaAnnotations':
+        if (!this.annotationStore) return { ok: false, error: 'Annotation store unavailable' };
+        return this.annotationStore.pruneMissingRecords();
       case 'openExternal':
         return openExternalDocument(req.path || '', { dryRun: Boolean(req.dryRun) });
       case 'revealInExplorer':
@@ -560,9 +828,150 @@ export class CdpBridge {
           preferDirectory: Boolean(req.preferDirectory),
           dryRun: Boolean(req.dryRun),
         });
+      case 'searchConversationFiles':
+        if (!this.conversationFileSearch) return { ok: false, error: 'Conversation file search unavailable' };
+        return this.conversationFileSearch.search({
+          category: req.category || 'all',
+          extensions: req.extensions || req.ext || '',
+          onlyExisting: req.onlyExisting,
+          workspace: req.workspace || '',
+          timeRange: req.timeRange || 'all',
+          query: req.query || req.q || '',
+          sortBy: req.sortBy || 'recent',
+          limit: req.limit || 120,
+          refresh: req.refresh === true || req.refresh === 'true' || req.refresh === '1',
+        });
       default:
         return { ok: false, error: `Unknown action: ${action}` };
     }
+  }
+
+  async _verifyWorkbenchIdentity(entry, fallbackUrl = '') {
+    if (!entry || !entry.mainFrameId || entry.session.closed) {
+      return { ok: false, reason: 'no_main_frame' };
+    }
+    const world = await entry.session
+      .send('Page.createIsolatedWorld', {
+        frameId: entry.mainFrameId,
+        worldName: AW_PROBE_WORLD,
+      })
+      .catch(() => null);
+    if (!world || typeof world.executionContextId !== 'number') {
+      return { ok: false, reason: 'isolated_world_failed' };
+    }
+    const probeRes = await entry.session
+      .send('Runtime.evaluate', {
+        contextId: world.executionContextId,
+        returnByValue: true,
+        awaitPromise: false,
+        expression: `(() => {
+          const href = String(location.href || '');
+          const origin = String(location.origin || '');
+          const hasLandmark = Boolean(document.querySelector(
+            '[data-testid="aux-pane-split"], [data-testid="side-panel-split"], ' +
+            '[data-testid="agent-input-box"], [data-testid="conversation-view"], ' +
+            '[data-testid="sidebar-toggle"], [data-testid="conversation-row-sidebar"], ' +
+            '[data-testid="sidebar-search-button"], .agy-aux-tab, .agy-layout-vars, .monaco-workbench'
+          ));
+          return { href, origin, hasLandmark };
+        })()`,
+      })
+      .catch(() => null);
+    const val = probeRes?.result?.value;
+    if (!val || typeof val.href !== 'string' || !val.href.trim()) {
+      return { ok: false, reason: 'probe_eval_failed' };
+    }
+    const liveHref = val.href.trim();
+    const urlCheck = isEligibleAntigravityUrl(liveHref);
+    if (!urlCheck.eligible) {
+      return { ok: false, reason: 'ineligible_live_url', href: liveHref };
+    }
+    if (urlCheck.requiresDomVerification && !val.hasLandmark) {
+      return { ok: false, reason: 'missing_workbench_landmark', href: liveHref };
+    }
+    return {
+      ok: true,
+      href: liveHref,
+      origin: normalizeCdpOrigin(val.origin) || normalizeCdpOrigin(urlCheck.origin) || '',
+    };
+  }
+
+  _findCurrentMainDefaultContextId(entry) {
+    let best = null;
+    for (const [ctxId, meta] of entry.contextFrames.entries()) {
+      if (
+        meta &&
+        meta.isDefault === true &&
+        (!meta.type || meta.type === 'default') &&
+        meta.frameId === entry.mainFrameId &&
+        meta.docGeneration === entry.docGeneration
+      ) {
+        best = ctxId;
+      }
+    }
+    return best;
+  }
+
+  async _authorizeEntry(entry, targetUrl = '') {
+    if (!entry || entry.session.closed) return false;
+    const docGen = entry.docGeneration;
+    const authGen = entry.authGeneration;
+    const identity = await this._verifyWorkbenchIdentity(entry, targetUrl);
+    entry.lastAuthReason = identity.ok ? '' : String(identity.reason || 'verify_failed');
+    if (!identity.ok || entry.session.closed || entry.docGeneration !== docGen || entry.authGeneration !== authGen) {
+      return false;
+    }
+
+    const mainCtxId = this._findCurrentMainDefaultContextId(entry);
+    if (mainCtxId === null) {
+      entry.lastAuthReason = 'no_main_context';
+      return false;
+    }
+
+    const bindingName = `__aw_rpc_${crypto.randomBytes(12).toString('hex')}`;
+    const resolveName = `__aw_res_${crypto.randomBytes(12).toString('hex')}`;
+    const rpcNonce = crypto.randomBytes(24).toString('hex');
+
+    await entry.session.send('Runtime.addBinding', { name: bindingName });
+    if (entry.session.closed || entry.docGeneration !== docGen || entry.authGeneration !== authGen) {
+      await entry.session.send('Runtime.removeBinding', { name: bindingName }).catch(() => {});
+      return false;
+    }
+
+    const { bundle, fingerprint } = this.computeBundle({ bindingName, resolveName, rpcNonce });
+    this.lastSourceFingerprint = fingerprint;
+
+    // Authorize right before evaluating so immediate boot RPCs inside the same document generation succeed
+    entry.bindingName = bindingName;
+    entry.resolveName = resolveName;
+    entry.rpcNonce = rpcNonce;
+    entry.authorizedOrigin = identity.origin;
+    entry.authorizedUrl = identity.href;
+    entry.authorizedContextIds.clear();
+    entry.authorizedContextIds.add(mainCtxId);
+    entry.authorized = true;
+
+    const evalRes = await entry.session
+      .send('Runtime.evaluate', {
+        expression: bundle,
+        contextId: mainCtxId,
+        returnByValue: false,
+        awaitPromise: false,
+      })
+      .catch((err) => ({ exceptionDetails: { text: String(err?.message || err) } }));
+
+    if (evalRes?.exceptionDetails || entry.session.closed || entry.docGeneration !== docGen || entry.authGeneration !== authGen) {
+      if (evalRes?.exceptionDetails) {
+        entry.lastAuthReason = 'bundle_exception';
+        console.error(
+          '[anchor-wheel] cdp inject exception:',
+          evalRes.exceptionDetails.exception?.description || evalRes.exceptionDetails.text || 'unknown'
+        );
+      }
+      this._revokeEntry(entry, { removeBinding: true });
+      return false;
+    }
+    return true;
   }
 
   async _attachTarget(target) {
@@ -571,12 +980,22 @@ export class CdpBridge {
       id: target.id,
       session,
       mainFrameId: null,
+      docGeneration: 1,
+      authGeneration: 1,
+      authorized: false,
+      authorizedOrigin: '',
+      authorizedUrl: '',
+      authorizedContextIds: new Set(),
+      bindingName: '',
+      resolveName: '',
+      rpcNonce: '',
       contextFrames: new Map(),
-      newDocScriptId: null,
+      reauthTimer: null,
+      pendingReauthUrl: '',
     };
-    this.sessions.set(target.id, entry);
 
     session.onClose = () => {
+      this._revokeEntry(entry, { removeBinding: false, advanceDocGeneration: true });
       if (this.sessions.get(target.id) === entry) {
         this.sessions.delete(target.id);
       }
@@ -589,32 +1008,85 @@ export class CdpBridge {
           frameId: ctx.auxData?.frameId || '',
           isDefault: ctx.auxData?.isDefault === true,
           type: ctx.auxData?.type || 'default',
+          origin: String(ctx.origin || ''),
+          docGeneration: entry.docGeneration,
         });
       }
     });
     session.on('Runtime.executionContextDestroyed', (params) => {
       if (typeof params?.executionContextId === 'number') {
         entry.contextFrames.delete(params.executionContextId);
+        entry.authorizedContextIds.delete(params.executionContextId);
       }
     });
     session.on('Runtime.executionContextsCleared', () => {
       entry.contextFrames.clear();
+      entry.authorizedContextIds.clear();
     });
+
+    const triggerPendingReauth = (isFinalAttempt = false) => {
+      if (!entry.pendingReauthUrl || entry.session.closed) return;
+      const urlToAuth = entry.pendingReauthUrl;
+      const genAtSchedule = entry.docGeneration;
+      entry.pendingReauthUrl = '';
+      if (entry.reauthTimer) {
+        clearTimeout(entry.reauthTimer);
+        entry.reauthTimer = null;
+      }
+      void (async () => {
+        const ok = await this._authorizeEntry(entry, urlToAuth);
+        if (!ok && entry.docGeneration === genAtSchedule && !entry.session.closed) {
+          // If the workbench DOM is still hydrating at domContentEventFired, retry once instead of killing the session
+          if (!isFinalAttempt && entry.lastAuthReason === 'missing_workbench_landmark') {
+            entry.pendingReauthUrl = urlToAuth;
+            entry.reauthTimer = setTimeout(() => triggerPendingReauth(true), 1200);
+            entry.reauthTimer.unref?.();
+            return;
+          }
+          this._revokeEntry(entry, { removeBinding: true });
+          try { entry.session.close(); } catch {}
+          if (this.sessions.get(entry.id) === entry) {
+            this.sessions.delete(entry.id);
+          }
+        }
+      })();
+    };
+
     session.on('Page.frameNavigated', (params) => {
       if (params?.frame && !params.frame.parentId && params.frame.id) {
         entry.mainFrameId = params.frame.id;
+        // Immediately revoke prior document authorization & advance document generation
+        this._revokeEntry(entry, { removeBinding: true, advanceDocGeneration: true });
+        const navUrl = String(params.frame.url || '').trim();
+        const urlCheck = isEligibleAntigravityUrl(navUrl);
+        if (!urlCheck.eligible) {
+          try { session.close(); } catch {}
+          if (this.sessions.get(entry.id) === entry) {
+            this.sessions.delete(entry.id);
+          }
+          return;
+        }
+        entry.pendingReauthUrl = navUrl;
+        entry.reauthTimer = setTimeout(() => triggerPendingReauth(false), 400);
+        entry.reauthTimer.unref?.();
       }
     });
+    session.on('Page.domContentEventFired', () => triggerPendingReauth(false));
+    session.on('Page.loadEventFired', () => triggerPendingReauth(true));
 
     session.on('Runtime.bindingCalled', async (params) => {
-      if (!params || params.name !== AW_BINDING) return;
-      if (!this._isTrustedMainFrameCall(entry, params.executionContextId)) return;
+      if (!params || !entry.authorized || !entry.bindingName || params.name !== entry.bindingName) return;
       let parsed;
       try {
         parsed = JSON.parse(params.payload || '{}');
       } catch {
         return;
       }
+      const callCtxId = params.executionContextId;
+      const callDocGen = entry.docGeneration;
+      const callAuthGen = entry.authGeneration;
+      const callResolveName = entry.resolveName;
+      if (!this._isTrustedMainFrameCall(entry, callCtxId, parsed)) return;
       const { id } = parsed;
       let res;
       try {
@@ -622,49 +1094,70 @@ export class CdpBridge {
       } catch (err) {
         res = { ok: false, error: String(err?.message || err) };
       }
-      if (id !== undefined) {
+      // Deliver async RPC reply ONLY if the exact document & authorization generation and context are still valid
+      if (
+        id !== undefined &&
+        !session.closed &&
+        entry.authorized &&
+        entry.docGeneration === callDocGen &&
+        entry.authGeneration === callAuthGen &&
+        entry.resolveName === callResolveName &&
+        entry.authorizedContextIds.has(callCtxId) &&
+        entry.contextFrames.has(callCtxId)
+      ) {
         await session
           .send('Runtime.evaluate', {
-            expression: `window.${AW_RESOLVE}?.(${safeJson(id)}, ${safeJson(res)})`,
-            contextId: params.executionContextId,
+            expression: `window[${safeJson(callResolveName)}]?.(${safeJson(id)}, ${safeJson(res)})`,
+            contextId: callCtxId,
             returnByValue: false,
           })
           .catch(() => {});
       }
     });
 
-    await session.send('Page.enable').catch(() => {});
-    await session.send('Runtime.enable').catch(() => {});
+    try {
+      await session.send('Page.enable');
+      await session.send('Runtime.enable');
 
-    const frameTree = await session.send('Page.getFrameTree').catch(() => null);
-    if (frameTree?.frameTree?.frame?.id) {
-      entry.mainFrameId = frameTree.frameTree.frame.id;
+      const frameTree = await session.send('Page.getFrameTree').catch(() => null);
+      if (frameTree?.frameTree?.frame?.id) {
+        entry.mainFrameId = frameTree.frameTree.frame.id;
+      }
+
+      const ok = await this._authorizeEntry(entry, target.url);
+      if (!ok) {
+        const cooldownMs =
+          entry.lastAuthReason === 'missing_workbench_landmark'
+            ? HYDRATING_TARGET_COOLDOWN_MS
+            : REJECTED_TARGET_COOLDOWN_MS;
+        this._revokeEntry(entry, { removeBinding: true });
+        session.close();
+        this.rejectedTargets.set(target.id, { url: String(target.url || ''), at: Date.now(), cooldownMs });
+        return false;
+      }
+
+      this.rejectedTargets.delete(target.id);
+      this.sessions.set(target.id, entry);
+      return true;
+    } catch (err) {
+      this._revokeEntry(entry, { removeBinding: true });
+      try { session.close(); } catch {}
+      throw err;
     }
-
-    await session.send('Runtime.addBinding', { name: AW_BINDING }).catch(() => {});
-    const { bundle, fingerprint } = this.computeBundle();
-    this.lastSourceFingerprint = fingerprint;
-    const scriptRes = await session
-      .send('Page.addScriptToEvaluateOnNewDocument', { source: bundle })
-      .catch(() => null);
-    if (scriptRes?.identifier) entry.newDocScriptId = scriptRes.identifier;
-
-    await session.evaluate(bundle).catch(() => {});
   }
 
-  async _hotReloadSessions(bundle) {
+  async _hotReloadSessions() {
     for (const entry of this.sessions.values()) {
-      if (entry.newDocScriptId) {
-        await entry.session
-          .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.newDocScriptId })
-          .catch(() => {});
-        entry.newDocScriptId = null;
+      if (!entry.authorized || entry.session.closed) continue;
+      const url = entry.authorizedUrl || '';
+      this._revokeEntry(entry, { removeBinding: true });
+      const ok = await this._authorizeEntry(entry, url);
+      if (!ok && !entry.session.closed) {
+        try { entry.session.close(); } catch {}
+        if (this.sessions.get(entry.id) === entry) {
+          this.sessions.delete(entry.id);
+        }
       }
-      const scriptRes = await entry.session
-        .send('Page.addScriptToEvaluateOnNewDocument', { source: bundle })
-        .catch(() => null);
-      if (scriptRes?.identifier) entry.newDocScriptId = scriptRes.identifier;
-      await entry.session.evaluate(bundle).catch(() => {});
     }
   }
 
@@ -682,28 +1175,42 @@ export class CdpBridge {
       let pages;
       try {
         const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+          redirect: 'error',
           signal: AbortSignal.timeout(2000),
         });
+        if (!res.ok) {
+          this.lastError = `Port ${port} returned HTTP ${res.status}`;
+          return;
+        }
         pages = await res.json();
       } catch {
         this.lastError = `Port ${port} unreachable`;
         return;
       }
 
-      const eligible = (Array.isArray(pages) ? pages : []).filter(isEligibleAntigravityTarget);
+      const eligible = (Array.isArray(pages) ? pages.slice(0, MAX_DISCOVERED_TARGETS) : []).filter((t) =>
+        isEligibleAntigravityTarget(t, port)
+      );
       const eligibleIds = new Set(eligible.map((t) => t.id));
       for (const [id, entry] of this.sessions.entries()) {
         if (!eligibleIds.has(id)) {
+          this._revokeEntry(entry, { removeBinding: true });
           try { entry.session.close(); } catch {}
           this.sessions.delete(id);
         }
       }
 
+      const now = Date.now();
       for (const target of eligible) {
         if (this.sessions.has(target.id)) continue;
+        const rej = this.rejectedTargets.get(target.id);
+        const cooldownMs = Number(rej?.cooldownMs || REJECTED_TARGET_COOLDOWN_MS);
+        if (rej && rej.url === String(target.url || '') && now - rej.at < cooldownMs) {
+          continue;
+        }
         try {
-          await this._attachTarget(target);
-          this.lastError = '';
+          const attached = await this._attachTarget(target);
+          if (attached) this.lastError = '';
         } catch (err) {
           this.lastError = String(err?.message || err);
         }
@@ -713,9 +1220,8 @@ export class CdpBridge {
       if (this.sessions.size > 0) {
         const fp = this.computeSourceFingerprint();
         if (fp !== this.lastSourceFingerprint) {
-          const { bundle } = this.computeBundle();
           this.lastSourceFingerprint = fp;
-          await this._hotReloadSessions(bundle);
+          await this._hotReloadSessions();
         }
       }
     } finally {

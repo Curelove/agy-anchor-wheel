@@ -21,6 +21,9 @@
     sendAi: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><polyline points="9 10 12 13 15 10"/></svg>',
     format: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="21" y1="6" x2="3" y2="6"/><line x1="15" y1="12" x2="3" y2="12"/><line x1="17" y1="18" x2="3" y2="18"/></svg>',
     wrap: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><path d="M3 12h15a3 3 0 1 1 0 6h-4"/><polyline points="16 16 14 18 16 20"/><line x1="3" y1="18" x2="10" y2="18"/></svg>',
+    arrowUp: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>',
+    arrowDown: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
+    check: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
   });
 
   function isEditableTextPath(rawPath) {
@@ -198,8 +201,8 @@
       <div class="aw-editor-findbar" id="aw-ed-findbar" hidden>
         <div class="aw-editor-find-row">
           <input type="text" class="aw-input aw-ed-find-in" id="aw-ed-find-q" placeholder="查找内容..." />
-          <button type="button" class="aw-tray-btn" id="aw-ed-find-prev" title="上一处 (Shift+Enter)">↑</button>
-          <button type="button" class="aw-tray-btn" id="aw-ed-find-next" title="下一处 (Enter)">↓</button>
+          <button type="button" class="aw-tray-btn" id="aw-ed-find-prev" title="上一处 (Shift+Enter)" aria-label="上一处">${EDITOR_ICONS.arrowUp}</button>
+          <button type="button" class="aw-tray-btn" id="aw-ed-find-next" title="下一处 (Enter)" aria-label="下一处">${EDITOR_ICONS.arrowDown}</button>
           <span class="aw-editor-find-count" id="aw-ed-find-count">0 处</span>
           <button type="button" class="aw-tray-btn" id="aw-ed-find-close" title="收起查找栏">${S?.ICONS?.close || '×'}</button>
         </div>
@@ -236,6 +239,92 @@
     const gutterEl = root.querySelector('#aw-ed-gutter');
     const ta = root.querySelector('#aw-ed-ta');
     ta.value = lastDiskText;
+
+    const win = doc.defaultView || window;
+    const motionTokens = { find: 0, hist: 0, conflict: 0, exit: 0 };
+
+    function isClickMotionActive() {
+      try {
+        if (win?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return false;
+      } catch {}
+      return Boolean(
+        root.closest?.('[data-aw-click-motion="1"]') ||
+          doc.documentElement?.getAttribute?.('data-aw-click-motion') === '1' ||
+          doc.body?.getAttribute?.('data-aw-click-motion') === '1'
+      );
+    }
+
+    function triggerShortFx(el, attrName, attrVal = '1', durationMs = 280) {
+      if (!el || !isClickMotionActive()) return;
+      el.removeAttribute(attrName);
+      try { void el.offsetWidth; } catch {}
+      el.setAttribute(attrName, attrVal);
+      if (el.__awFxTimers && el.__awFxTimers[attrName]) {
+        clearTimeout(el.__awFxTimers[attrName]);
+      }
+      el.__awFxTimers = el.__awFxTimers || {};
+      el.__awFxTimers[attrName] = setTimeout(() => {
+        try { el.removeAttribute(attrName); } catch {}
+      }, durationMs);
+    }
+
+    function triggerButtonCheckBounce(btn, doneText = '') {
+      if (!btn || !btn.isConnected) return;
+      clearTimeout(btn.__awCheckTimer);
+      if (!btn.dataset.awOrigHtml) btn.dataset.awOrigHtml = btn.innerHTML;
+      if (doneText) {
+        btn.innerHTML = `${EDITOR_ICONS.check}<span>${esc(doneText)}</span>`;
+      }
+      triggerShortFx(btn, 'data-aw-checked-fx', '1', 380);
+      btn.__awCheckTimer = setTimeout(() => {
+        btn.__awCheckTimer = null;
+        if (!btn.isConnected) return;
+        if (btn.dataset.awOrigHtml) btn.innerHTML = btn.dataset.awOrigHtml;
+      }, 1200);
+    }
+
+    function setCollapsibleVisible(el, open, tokenKey, durationMs = 175) {
+      if (!el) return;
+      const myToken = ++motionTokens[tokenKey];
+      if (open) {
+        el.removeAttribute('data-aw-bar-out');
+        el.hidden = false;
+        if (isClickMotionActive()) {
+          el.removeAttribute('data-aw-bar-in');
+          try { void el.offsetWidth; } catch {}
+          el.setAttribute('data-aw-bar-in', '1');
+        }
+      } else if (isClickMotionActive() && !el.hidden) {
+        el.removeAttribute('data-aw-bar-in');
+        el.removeAttribute('data-aw-bar-out');
+        try { void el.offsetWidth; } catch {}
+        el.setAttribute('data-aw-bar-out', '1');
+        setTimeout(() => {
+          if (destroyed || motionTokens[tokenKey] !== myToken) return;
+          el.removeAttribute('data-aw-bar-out');
+          el.hidden = true;
+        }, durationMs);
+      } else {
+        el.removeAttribute('data-aw-bar-in');
+        el.removeAttribute('data-aw-bar-out');
+        el.hidden = true;
+      }
+    }
+
+    function setFindBarOpen(nextOpen) {
+      findOpen = Boolean(nextOpen);
+      root.querySelector('#aw-ed-find-btn')?.setAttribute('data-active', findOpen ? '1' : '0');
+      setCollapsibleVisible(findBar, findOpen, 'find', 170);
+    }
+
+    function setConflictBarOpen(nextOpen) {
+      setCollapsibleVisible(conflictBar, Boolean(nextOpen), 'conflict', 165);
+    }
+
+    function setExitBarOpen(nextOpen) {
+      exitConfirmOpen = Boolean(nextOpen);
+      setCollapsibleVisible(exitBar, exitConfirmOpen, 'exit', 165);
+    }
 
     let cachedLineCount = 0;
 
@@ -298,11 +387,12 @@
 
     function renderHistoryDrawer() {
       if (!histDrawer) return;
+      histBtn?.setAttribute('data-active', historyOpen ? '1' : '0');
       if (!historyOpen) {
-        histDrawer.hidden = true;
+        setCollapsibleVisible(histDrawer, false, 'hist', 180);
         return;
       }
-      histDrawer.hidden = false;
+      setCollapsibleVisible(histDrawer, true, 'hist', 180);
       const latest = historyRecords[0] || null;
       const rowsHtml = historyRecords.length
         ? historyRecords
@@ -351,13 +441,14 @@
 
       histDrawer.querySelector('#aw-ed-hist-close')?.addEventListener('click', () => {
         historyOpen = false;
-        histDrawer.hidden = true;
+        renderHistoryDrawer();
       });
       histDrawer.querySelectorAll('.aw-ed-copy-rec').forEach((btn) => {
         btn.addEventListener('click', () => {
           const idx = Number(btn.getAttribute('data-rec-idx'));
           const rec = historyRecords[idx] || latest;
           const text = buildAiPromptFromRecord(rec, callbacks.getDisplayPath?.(filePath) || filePath);
+          triggerButtonCheckBounce(btn, '已复制');
           callbacks.onCopyText?.(text, '已复制修改记录');
         });
       });
@@ -366,6 +457,7 @@
           const idx = Number(btn.getAttribute('data-rec-idx'));
           const rec = historyRecords[idx] || latest;
           const text = buildAiPromptFromRecord(rec, callbacks.getDisplayPath?.(filePath) || filePath);
+          triggerButtonCheckBounce(btn, '已填入');
           if (callbacks.onSendToAi) {
             callbacks.onSendToAi(text, rec, reportPath);
           } else {
@@ -423,7 +515,7 @@
             if (encNote) encNote.hidden = true;
           }
           conflictState = null;
-          conflictBar.hidden = true;
+          setConflictBarOpen(false);
           updateHistoryButtonCount();
           // Re-check if user typed more while RPC was in flight
           if (ta.value !== lastDiskText) {
@@ -441,7 +533,7 @@
 
         if (res?.conflict) {
           conflictState = res;
-          conflictBar.hidden = false;
+          setConflictBarOpen(true);
           setSaveUi('conflict');
           return false;
         }
@@ -602,8 +694,7 @@
       scheduleAutoSave();
     });
     ta.addEventListener('input', () => {
-      exitConfirmOpen = false;
-      exitBar.hidden = true;
+      if (exitConfirmOpen) setExitBarOpen(false);
       updateLineNumbers();
       if (!isComposing) scheduleAutoSave();
     });
@@ -618,8 +709,7 @@
       if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key.toLowerCase() === 'f' || ev.key.toLowerCase() === 'h')) {
         ev.preventDefault();
         ev.stopPropagation();
-        findOpen = true;
-        findBar.hidden = false;
+        setFindBarOpen(true);
         const selected = ta.value.slice(ta.selectionStart, ta.selectionEnd);
         if (selected && !selected.includes('\n') && selected.length <= 120) {
           findInput.value = selected;
@@ -655,12 +745,15 @@
       void performSave({ forceSave: true });
     });
 
-    root.querySelector('#aw-ed-format')?.addEventListener('click', () => {
+    root.querySelector('#aw-ed-format')?.addEventListener('click', (e) => {
+      const btn = e.currentTarget;
       try {
         const parsed = JSON.parse(ta.value);
         const formatted = JSON.stringify(parsed, null, 2) + '\n';
+        triggerShortFx(btn, 'data-aw-format-fx', '1', 300);
         if (formatted !== ta.value) {
           ta.value = formatted;
+          triggerShortFx(ta, 'data-aw-format-fx', '1', 280);
           updateLineNumbers();
           scheduleAutoSave();
           callbacks.onNotify?.('已整理 JSON 缩进格式');
@@ -676,11 +769,11 @@
       wordWrap = !wordWrap;
       root.setAttribute('data-wrap', wordWrap ? '1' : '0');
       e.currentTarget.setAttribute('data-active', wordWrap ? '1' : '0');
+      triggerShortFx(e.currentTarget, 'data-aw-wrap-fx', wordWrap ? 'on' : 'off', 260);
     });
 
     root.querySelector('#aw-ed-find-btn')?.addEventListener('click', () => {
-      findOpen = !findOpen;
-      findBar.hidden = !findOpen;
+      setFindBarOpen(!findOpen);
       if (findOpen) {
         const selected = ta.value.slice(ta.selectionStart, ta.selectionEnd);
         if (selected && !selected.includes('\n') && selected.length <= 120) {
@@ -694,8 +787,7 @@
     });
 
     root.querySelector('#aw-ed-find-close')?.addEventListener('click', () => {
-      findOpen = false;
-      findBar.hidden = true;
+      setFindBarOpen(false);
       ta.focus();
     });
     findInput?.addEventListener('input', updateFindCountOnly);
@@ -705,8 +797,7 @@
         stepFind(ev.shiftKey ? -1 : 1);
       } else if (ev.key === 'Escape') {
         ev.preventDefault();
-        findOpen = false;
-        findBar.hidden = true;
+        setFindBarOpen(false);
         ta.focus();
       }
     });
@@ -716,13 +807,18 @@
         replaceCurrentMatch();
       } else if (ev.key === 'Escape') {
         ev.preventDefault();
-        findOpen = false;
-        findBar.hidden = true;
+        setFindBarOpen(false);
         ta.focus();
       }
     });
-    root.querySelector('#aw-ed-find-next')?.addEventListener('click', () => stepFind(1));
-    root.querySelector('#aw-ed-find-prev')?.addEventListener('click', () => stepFind(-1));
+    root.querySelector('#aw-ed-find-next')?.addEventListener('click', (e) => {
+      triggerShortFx(e.currentTarget, 'data-aw-v-nudge', 'down', 220);
+      stepFind(1);
+    });
+    root.querySelector('#aw-ed-find-prev')?.addEventListener('click', (e) => {
+      triggerShortFx(e.currentTarget, 'data-aw-v-nudge', 'up', 220);
+      stepFind(-1);
+    });
     root.querySelector('#aw-ed-rep-one')?.addEventListener('click', replaceCurrentMatch);
     root.querySelector('#aw-ed-rep-all')?.addEventListener('click', replaceAllMatches);
 
@@ -740,7 +836,7 @@
         if (Array.isArray(fresh.history)) historyRecords = fresh.history;
         ta.value = lastDiskText;
         conflictState = null;
-        conflictBar.hidden = true;
+        setConflictBarOpen(false);
         updateLineNumbers();
         updateHistoryButtonCount();
         setSaveUi('clean');
@@ -756,8 +852,7 @@
       if (ta.value !== lastDiskText) {
         const savedOk = await performSave({ forceSave: false });
         if (!savedOk) {
-          exitConfirmOpen = true;
-          exitBar.hidden = false;
+          setExitBarOpen(true);
           return;
         }
       }
@@ -768,8 +863,7 @@
       void handleExitRequest();
     });
     root.querySelector('#aw-ed-exit-continue')?.addEventListener('click', () => {
-      exitConfirmOpen = false;
-      exitBar.hidden = true;
+      setExitBarOpen(false);
       ta.focus();
     });
     root.querySelector('#aw-ed-exit-discard')?.addEventListener('click', () => {

@@ -2197,6 +2197,11 @@ const RTF_SKIP_DESTS = new Set([
   'xmlnstbl',
 ]);
 
+const MAX_RTF_GROUP_DEPTH = 128;
+const MAX_RTF_TEXT_CHARS = 512 * 1024;
+const MAX_RTF_PARAGRAPHS = 8000;
+const MAX_RTF_HEX_BYTES = 16384;
+
 export function parseRtfToTextAndHtml(rawBuf) {
   const src = Buffer.isBuffer(rawBuf) ? rawBuf.toString('latin1') : String(rawBuf || '');
   let codepage = 'gb18030';
@@ -2207,6 +2212,9 @@ export function parseRtfToTextAndHtml(rawBuf) {
   const hexDecoder = new TextDecoder(codepage, { fatal: false });
 
   const stack = [{ uc: 1, skip: false, b: false, i: false, u: false }];
+  let overflowDepth = 0;
+  let totalTextChars = 0;
+  let truncated = false;
   let hexBytes = [];
   let currentRuns = [];
   const paragraphs = [];
@@ -2220,19 +2228,31 @@ export function parseRtfToTextAndHtml(rawBuf) {
 
   const pushText = (txt) => {
     const st = stack[stack.length - 1];
-    if (!st || st.skip || !txt) return;
+    if (!st || st.skip || !txt || overflowDepth > 0) return;
+    const remaining = MAX_RTF_TEXT_CHARS - totalTextChars;
+    if (remaining <= 0) {
+      truncated = true;
+      return;
+    }
+    const piece = txt.length > remaining ? txt.slice(0, remaining) : txt;
+    if (piece.length < txt.length) truncated = true;
+    totalTextChars += piece.length;
     const prev = currentRuns[currentRuns.length - 1];
     if (prev && prev.b === st.b && prev.i === st.i && prev.u === st.u) {
-      prev.text += txt;
+      prev.text += piece;
     } else {
-      currentRuns.push({ text: txt, b: st.b, i: st.i, u: st.u });
+      currentRuns.push({ text: piece, b: st.b, i: st.i, u: st.u });
     }
   };
 
   const commitParagraph = () => {
     flushHex();
     if (currentRuns.length) {
-      paragraphs.push(currentRuns);
+      if (paragraphs.length < MAX_RTF_PARAGRAPHS) {
+        paragraphs.push(currentRuns);
+      } else {
+        truncated = true;
+      }
       currentRuns = [];
     }
   };
@@ -2240,18 +2260,31 @@ export function parseRtfToTextAndHtml(rawBuf) {
   let idx = 0;
   const len = src.length;
   while (idx < len) {
+    if (truncated && overflowDepth === 0) break;
     const ch = src[idx];
     const st = stack[stack.length - 1];
 
     if (ch === '{') {
       flushHex();
-      stack.push({ ...st });
+      if (overflowDepth > 0 || stack.length >= MAX_RTF_GROUP_DEPTH) {
+        overflowDepth++;
+      } else {
+        stack.push({ ...st });
+      }
       idx++;
       continue;
     }
     if (ch === '}') {
       flushHex();
-      if (stack.length > 1) stack.pop();
+      if (overflowDepth > 0) {
+        overflowDepth--;
+      } else if (stack.length > 1) {
+        stack.pop();
+      }
+      idx++;
+      continue;
+    }
+    if (overflowDepth > 0) {
       idx++;
       continue;
     }
@@ -2274,7 +2307,10 @@ export function parseRtfToTextAndHtml(rawBuf) {
     if (next === "'" && idx + 2 < len) {
       const hex = src.slice(idx + 1, idx + 3);
       const byteVal = parseInt(hex, 16);
-      if (Number.isFinite(byteVal)) hexBytes.push(byteVal);
+      if (Number.isFinite(byteVal)) {
+        if (hexBytes.length >= MAX_RTF_HEX_BYTES) flushHex();
+        hexBytes.push(byteVal);
+      }
       idx += 3;
       continue;
     }
@@ -2351,7 +2387,7 @@ export function parseRtfToTextAndHtml(rawBuf) {
       st.i = false;
       st.u = false;
     } else if (word === 'uc' && param !== null && param >= 0) {
-      st.uc = param;
+      st.uc = Math.min(param, 64);
     } else if (word === 'u' && param !== null) {
       const cp = param < 0 ? param + 65536 : param;
       if (cp > 0 && cp <= 0x10ffff) {
@@ -2394,6 +2430,7 @@ export function parseRtfToTextAndHtml(rawBuf) {
   return {
     codepage,
     plainLines,
+    truncated,
     html: htmlParas.join('\n') || '<p class="aw-doc-empty-msg">RTF 文档无可读正文。</p>',
   };
 }
@@ -2417,7 +2454,7 @@ function parseRtf(buf, filePath, stat) {
     bodyHtml: res.html,
     plainText,
     snippetLines: res.plainLines.slice(0, 14),
-    warnings: [],
+    warnings: res.truncated ? ['RTF 正文超出单次预览安全上限，仅展示前半部分内容。'] : [],
   };
 }
 
@@ -2730,29 +2767,61 @@ function parsePdfMeta(buf, filePath, stat, { snippetOnly = false } = {}) {
   };
 }
 
-// ── Main Cached Document Service ────────────────────────────────────────────
+// ── Main Cached Document Service (Byte-Bounded LRU, Never Pins Huge Base64 PDFs) ──
 
+const MAX_DOC_CACHE_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB RAM cap across all cached docs
+const MAX_SINGLE_CACHED_DOC_BYTES = 2 * 1024 * 1024; // Skip caching oversized payloads (e.g. multi-MB PDFs)
 const docRenderCache = new Map();
+let docRenderCacheBytes = 0;
+
+function estimateDocPayloadBytes(val) {
+  if (!val || typeof val !== 'object') return 0;
+  let bytes = 512;
+  if (typeof val.bodyHtml === 'string') bytes += val.bodyHtml.length * 2;
+  if (typeof val.plainText === 'string') bytes += val.plainText.length * 2;
+  if (typeof val.pdfBase64 === 'string') bytes += val.pdfBase64.length * 2;
+  return bytes;
+}
 
 function getCachedDoc(cacheKey) {
   if (!docRenderCache.has(cacheKey)) return null;
-  const val = docRenderCache.get(cacheKey);
+  const entry = docRenderCache.get(cacheKey);
   docRenderCache.delete(cacheKey);
-  docRenderCache.set(cacheKey, val);
-  return val;
+  docRenderCache.set(cacheKey, entry);
+  return entry.val;
 }
 
 function setCachedDoc(cacheKey, val) {
-  if (docRenderCache.has(cacheKey)) docRenderCache.delete(cacheKey);
-  docRenderCache.set(cacheKey, val);
-  if (docRenderCache.size > MAX_DOC_CACHE_ITEMS) {
-    const oldest = docRenderCache.keys().next().value;
-    if (oldest) docRenderCache.delete(oldest);
+  // Never pin large inline PDF Base64 blobs in process RAM (up to ~768MB under naive count-only LRU)
+  if (val?.format === 'pdf' && typeof val.pdfBase64 === 'string' && val.pdfBase64.length > 512 * 1024) {
+    return;
+  }
+  const approxBytes = estimateDocPayloadBytes(val);
+  if (approxBytes > MAX_SINGLE_CACHED_DOC_BYTES) {
+    return;
+  }
+  if (docRenderCache.has(cacheKey)) {
+    docRenderCacheBytes = Math.max(0, docRenderCacheBytes - (docRenderCache.get(cacheKey)?.bytes || 0));
+    docRenderCache.delete(cacheKey);
+  }
+  docRenderCache.set(cacheKey, { val, bytes: approxBytes });
+  docRenderCacheBytes += approxBytes;
+  while (docRenderCache.size > MAX_DOC_CACHE_ITEMS || docRenderCacheBytes > MAX_DOC_CACHE_TOTAL_BYTES) {
+    const oldestKey = docRenderCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = docRenderCache.get(oldestKey);
+    docRenderCacheBytes = Math.max(0, docRenderCacheBytes - (oldest?.bytes || 0));
+    docRenderCache.delete(oldestKey);
   }
 }
 
 export function clearDocumentCache() {
   docRenderCache.clear();
+  docRenderCacheBytes = 0;
+}
+
+export function getDocumentCacheStats() {
+  return { items: docRenderCache.size, approxBytes: docRenderCacheBytes };
 }
 
 export function renderDocument(rawPath, { snippetOnly = false } = {}) {
@@ -2959,38 +3028,67 @@ const SAFE_EXTERNAL_OPEN_EXTS = new Set([
 ]);
 
 /**
+ * Builds the OS-specific external application launcher command without shell interpolation.
+ * On Windows, PowerShell `Start-Process` accepts `-FilePath` (not `-LiteralPath`), and
+ * passes the path via `$env:AW_OPEN_PATH` so quotes/spaces/brackets are never parsed as syntax.
+ */
+export function buildExternalOpenCommand(filePath, platform = process.platform) {
+  const safePath = String(filePath || '');
+  if (platform === 'win32') {
+    return {
+      command: 'powershell.exe',
+      args: ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -FilePath $env:AW_OPEN_PATH'],
+      options: {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: { ...process.env, AW_OPEN_PATH: safePath },
+      },
+    };
+  }
+  if (platform === 'darwin') {
+    return {
+      command: 'open',
+      args: [safePath],
+      options: { detached: true, stdio: 'ignore' },
+    };
+  }
+  return {
+    command: 'xdg-open',
+    args: [safePath],
+    options: { detached: true, stdio: 'ignore' },
+  };
+}
+
+/**
  * Safely opens a local document/media file in the OS default application.
  * Blocks UNC paths, sensitive credentials, and any executable/script extensions.
  */
-export function openExternalDocument(rawPath, { dryRun = false } = {}) {
+export function openExternalDocument(rawPath, { dryRun = false, _spawn = spawn, onError = null } = {}) {
   const safe = resolveSafeReadPath(rawPath);
   if (!safe.ok) return { ok: false, error: safe.error };
   const ext = path.extname(safe.filePath).toLowerCase();
   if (!SAFE_EXTERNAL_OPEN_EXTS.has(ext)) {
     return { ok: false, error: `出于安全限制，不允许外部启动该扩展名：${ext || '无扩展名'}` };
   }
+  const spec = buildExternalOpenCommand(safe.filePath);
   if (dryRun) {
-    return { ok: true, path: safe.filePath, ext, dryRun: true };
+    return { ok: true, path: safe.filePath, ext, dryRun: true, command: spec.command, args: spec.args };
   }
   try {
-    let child;
-    if (process.platform === 'win32') {
-      child = spawn(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -LiteralPath $env:AW_OPEN_PATH'],
-        {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-          env: { ...process.env, AW_OPEN_PATH: safe.filePath },
+    const child = _spawn(spec.command, spec.args, spec.options);
+    // Attach an error handler on every platform so missing launchers (e.g., xdg-open ENOENT)
+    // never crash the Node sidecar process with an unhandled EventEmitter 'error' event.
+    if (child && typeof child.on === 'function') {
+      child.on('error', (spawnErr) => {
+        if (typeof onError === 'function') {
+          try { onError(spawnErr); } catch {}
         }
-      );
-    } else if (process.platform === 'darwin') {
-      child = spawn('open', [safe.filePath], { detached: true, stdio: 'ignore' });
-    } else {
-      child = spawn('xdg-open', [safe.filePath], { detached: true, stdio: 'ignore' });
+      });
     }
-    child.unref();
+    if (child && typeof child.unref === 'function') {
+      child.unref();
+    }
     return { ok: true, path: safe.filePath, ext };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };

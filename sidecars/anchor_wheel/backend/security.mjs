@@ -11,17 +11,29 @@ const SENSITIVE_BASENAME_RE =
 
 const SENSITIVE_EXT_RE = /\.(?:pem|key|p12|pfx|jks|keystore)$/i;
 
-const SENSITIVE_SEGMENT_RE = /(?:^|[\\/])(?:\.ssh|\.gnupg|\.aws|\.kube|shadow|passwd)(?:[\\/]|$)/i;
+const SENSITIVE_SEGMENT_RE = /(?:(?:^|[\\/])(?:\.ssh|\.gnupg|\.aws|\.kube|\.docker)(?:[\\/]|$)|(?:^|[\\/])etc[\\/](?:shadow|passwd)(?:[\\/]|$))/i;
 
-const SYSTEM_PROTECTED_PREFIXES_WIN = [
-  'c:/windows/',
-  'c:/program files/',
-  'c:/program files (x86)/',
-];
+function getWindowsSystemProtectedPrefixes() {
+  const winDir = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  return [winDir, pf, pf86]
+    .filter(Boolean)
+    .map((p) => canonicalKey(p))
+    .filter(Boolean);
+}
+
+function hasSegmentPrefix(key, prefix) {
+  if (!key || !prefix) return false;
+  const cleanPrefix = prefix.length > 1 ? prefix.replace(/\/+$/, '') : prefix;
+  return key === cleanPrefix || key.startsWith(`${cleanPrefix}/`);
+}
 
 export function isBlockedUncPath(rawInput) {
   const s = String(rawInput || '').trim();
   if (!s) return false;
+  // Block SMB/UNC shares, Windows device namespaces (\\.\, \\?\GLOBALROOT, \\?\UNC\), and protocol-relative //host paths
+  if (/^\\\\(?:\.|[?]\\(?:unc|globalroot|volume\{))/i.test(s)) return true;
   if (/^\\\\(?!\?\\[A-Za-z]:[\\/])[^\\]/.test(s)) return true;
   if (/^\/\/[^/]/.test(s)) return true;
   return false;
@@ -137,16 +149,15 @@ export function isHostProtectedWritePath(filePath) {
   const key = canonicalKey(filePath);
   if (!key) return true;
   const localAppData = canonicalKey(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'));
-  const roamingAppData = canonicalKey(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'));
   if (IS_WIN) {
-    if (key.startsWith(`${localAppData}/programs/antigravity`)) return true;
-    if (key.startsWith(`${roamingAppData}/io.github.clash-verge-rev.clash-verge-rev`)) return true;
-    for (const prefix of SYSTEM_PROTECTED_PREFIXES_WIN) {
-      if (key.startsWith(prefix)) return true;
+    if (hasSegmentPrefix(key, `${localAppData}/programs/antigravity`)) return true;
+    if (hasSegmentPrefix(key, `${localAppData}/programs/antigravity ide`)) return true;
+    for (const prefix of getWindowsSystemProtectedPrefixes()) {
+      if (hasSegmentPrefix(key, prefix)) return true;
     }
   } else {
-    if (key.startsWith('/usr/') || key.startsWith('/bin/') || key.startsWith('/sbin/') || key.startsWith('/system/')) {
-      return true;
+    for (const prefix of ['/usr', '/bin', '/sbin', '/system', '/etc']) {
+      if (hasSegmentPrefix(key, prefix)) return true;
     }
   }
   return false;
@@ -157,7 +168,8 @@ export function resolveSafeReadPath(rawPath) {
     return { ok: false, error: 'Blocked UNC or empty path' };
   }
   const normalized = normalizeFilePath(rawPath);
-  if (!normalized || !path.isAbsolute(normalized)) {
+  // Re-check UNC / device namespaces AFTER URI decoding and slash normalization (before any FS syscall)
+  if (!normalized || isBlockedUncPath(normalized) || !path.isAbsolute(normalized)) {
     return { ok: false, error: 'Absolute local file path required' };
   }
   if (isSensitiveFilePath(normalized)) {
@@ -184,7 +196,7 @@ export function resolveSafeDirPath(rawPath) {
     return { ok: false, error: 'Blocked UNC or empty path' };
   }
   const normalized = normalizeFilePath(rawPath);
-  if (!normalized || !path.isAbsolute(normalized)) {
+  if (!normalized || isBlockedUncPath(normalized) || !path.isAbsolute(normalized)) {
     return { ok: false, error: 'Absolute local directory path required' };
   }
   if (isSensitiveFilePath(normalized)) {

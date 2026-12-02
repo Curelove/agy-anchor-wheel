@@ -33,6 +33,7 @@
     btnUpdatePill: document.getElementById('aw-btn-update-pill'),
     updatePillLabel: document.getElementById('aw-update-pill-label'),
     btnFiles: document.getElementById('aw-btn-files'),
+    btnFileFinder: document.getElementById('aw-btn-file-finder'),
     btnSettings: document.getElementById('aw-btn-settings'),
     crumbText: document.getElementById('aw-crumb-text'),
     btnEdit: document.getElementById('aw-btn-edit'),
@@ -91,6 +92,45 @@
     mountRoot: document.body,
     resolveHostTheme: () => lastHostPrismTheme,
   });
+  const fileFinderModal = window.AnchorWheelFileFinder?.createFileFinderModal
+    ? window.AnchorWheelFileFinder.createFileFinderModal({
+        container: document.body,
+        getTheme: () => {
+          const t = state.settings?.theme || 'auto';
+          return t === 'auto' ? lastHostPrismTheme || 'auto' : t;
+        },
+        getClickMotion: () => Boolean(state.settings?.uiClickMotionEnabled),
+        searchFiles: async (params = {}) => {
+          const sp = new URLSearchParams();
+          if (params.category) sp.set('category', params.category);
+          if (params.extensions) sp.set('extensions', params.extensions);
+          if (params.onlyExisting !== undefined) sp.set('onlyExisting', params.onlyExisting ? '1' : '0');
+          if (params.workspace) sp.set('workspace', params.workspace);
+          if (params.timeRange) sp.set('timeRange', params.timeRange);
+          if (params.query) sp.set('query', params.query);
+          if (params.sortBy) sp.set('sortBy', params.sortBy);
+          if (params.limit) sp.set('limit', String(params.limit));
+          if (params.refresh) sp.set('refresh', '1');
+          return apiGet(`/api/search-conversation-files?${sp.toString()}`);
+        },
+        onOpenFile: async (item) => {
+          if (item?.path) await openFile(item.path, { inNewTab: true });
+        },
+        onOpenConversation: async (item) => {
+          const cid = String(item?.conversationId || '').trim();
+          if (!cid) return false;
+          try {
+            if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(cid);
+          } catch {}
+          showToast(`当前为独立工作台模式，已复制对话 ID：${cid}`);
+          return false;
+        },
+        onRevealFile: async (item) => {
+          if (item?.path) await revealInSystemExplorerUi(item.path);
+        },
+        onNotify: (msg) => showToast(msg),
+      })
+    : null;
 
   function normKey(p) {
     return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
@@ -109,6 +149,28 @@
     } else {
       document.documentElement.setAttribute('data-aw-theme', t);
     }
+    if (t !== 'auto' && state.settings?.explicitThemePanelScope === 'full_panel') {
+      document.documentElement.setAttribute('data-aw-panel-scope', 'full_panel');
+    } else {
+      document.documentElement.removeAttribute('data-aw-panel-scope');
+    }
+    if (state.settings?.uiClickMotionEnabled === true) {
+      document.documentElement.setAttribute('data-aw-click-motion', '1');
+    } else {
+      document.documentElement.removeAttribute('data-aw-click-motion');
+    }
+    fileFinderModal?.setClickMotion?.(Boolean(state.settings?.uiClickMotionEnabled));
+  }
+
+  function isVideoFullscreenActive() {
+    return Boolean(document.fullscreenElement || document.querySelector('.aw-video-stage[data-aw-fullscreen]'));
+  }
+
+  function resolveFsSideSetting(s) {
+    const side = s?.videoFullscreenStripSide;
+    if (side === 'bottom' || side === 'top' || side === 'left' || side === 'right') return side;
+    if (s?.videoFullscreenControlMode === 'side_strip') return 'right';
+    return 'bottom';
   }
 
   window.addEventListener('message', (ev) => {
@@ -653,6 +715,7 @@
       aeTree.close();
     }
     settingsModal.close();
+    fileFinderModal?.close?.();
   }
 
   function updateSubbar() {
@@ -871,12 +934,11 @@
     const wantDir = Boolean(opts.isDirectory || /[\\/]$/.test(String(rawPath || '')));
     const ext = wantDir ? '' : (rawPath.split('.').pop()?.toLowerCase() || '');
     const isImage = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico', 'avif'].includes(ext);
-    const isAudio = ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac', 'opus', 'wma', 'aiff', 'aif'].includes(ext);
     const richDocMeta = !wantDir ? window.AnchorWheelDocViewer?.classifyDocPathClient?.(rawPath) : null;
-    const isVideo = Boolean(richDocMeta?.isVideo);
+    const isMediaStudioFile = Boolean(richDocMeta?.isVideo || richDocMeta?.isAudio);
     const wantRichDoc = Boolean(
       richDocMeta &&
-      !isVideo &&
+      !isMediaStudioFile &&
       !opts.forceRawText &&
       (richDocMeta.autoRender || richDocMeta.mode2Only || (richDocMeta.optionalTable && !opts.overrideEncoding))
     );
@@ -884,15 +946,15 @@
     let doc;
     if (wantDir) {
       doc = await apiPost('/api/dir/list', { path: rawPath });
-    } else if (isVideo) {
+    } else if (isMediaStudioFile) {
       const prepared = await apiPost('/api/media/prepare', { path: rawPath });
       if (prepared?.ok) {
         doc = { ...prepared, isRichDoc: true, isBinary: true };
       } else {
         doc = prepared;
       }
-    } else if (isImage || isAudio) {
-      doc = { ok: true, path: rawPath, isMedia: true, mediaKind: isImage ? 'image' : 'audio', isBinary: true };
+    } else if (isImage) {
+      doc = { ok: true, path: rawPath, isMedia: true, mediaKind: 'image', isBinary: true };
     } else if (wantRichDoc) {
       const rendered = await apiPost('/api/doc/render', { path: rawPath });
       if (rendered?.ok) {
@@ -1024,17 +1086,115 @@
         doc.format === 'eml' ||
         Boolean(doc.optionalTable) ||
         Boolean(doc.preferWhenRawCode);
+      const isMediaFormat = doc.format === 'video' || doc.format === 'audio';
       state.docViewerInstance = window.AnchorWheelDocViewer.mountDocumentViewer(els.reader, doc, {
         paperMode: Boolean(state.settings?.richDocPaperMode),
         pdfRawUrl: doc.format === 'pdf' ? buildRawFileUrl(doc.path) : '',
         rawLabel: isRawSwitchable ? '源码视图' : '',
+        getDisplayPath: (p) => {
+          const clean = String(p || '').trim().replace(/\\/g, '/');
+          for (const r of state.workspaceRoots || []) {
+            const normRoot = String(r || '').replace(/\\/g, '/').replace(/\/+$/, '');
+            if (normRoot && clean.toLowerCase().startsWith(normRoot.toLowerCase() + '/')) {
+              return clean.slice(normRoot.length + 1);
+            }
+          }
+          return baseName(clean) || clean;
+        },
+        getTabHotkey: () => state.settings?.tabCustomHotkey || 'Tab',
         onTogglePaperMode: (nextPaper) => {
           state.settings = { ...(state.settings || {}), richDocPaperMode: Boolean(nextPaper) };
           void apiPost('/api/settings', { settings: { richDocPaperMode: Boolean(nextPaper) } });
         },
         onRequestHiRes: (p) => apiPost('/api/doc/render-hires', { path: p || doc.path }),
-        onPollVideoReady: doc.format === 'video' ? (p) => apiPost('/api/media/prepare', { path: p || doc.path }) : null,
-        onReadMediaBlob: doc.format === 'video' ? (p, mode) => apiPost('/api/media/blob', { path: p || doc.path, mode: mode || '' }) : null,
+        onPollVideoReady: isMediaFormat ? (p) => apiPost('/api/media/prepare', { path: p || doc.path }) : null,
+        onReadMediaBlob: isMediaFormat ? (p, mode) => apiPost('/api/media/blob', { path: p || doc.path, mode: mode || '' }) : null,
+        onFetchWaveform: isMediaFormat ? (p) => apiPost('/api/media/waveform', { path: p || doc.path }) : null,
+        onFetchVideoSprite: doc.format === 'video' ? (p) => apiPost('/api/media/sprite', { path: p || doc.path }) : null,
+        onCaptureVideoFrame: doc.format === 'video' ? (payload) => apiPost('/api/media/capture-frame', payload) : null,
+        onLoadAnnotations: isMediaFormat
+          ? (p, kind) => apiPost('/api/media/annotations/load', { path: p || doc.path, mediaKind: kind || doc.format })
+          : null,
+        onSaveAnnotations: isMediaFormat
+          ? (payload) => apiPost('/api/media/annotations/save', payload)
+          : null,
+        saveAnnotationsBeaconUrl: isMediaFormat
+          ? qs.get('token')
+            ? `/api/media/annotations/save?token=${encodeURIComponent(qs.get('token'))}`
+            : '/api/media/annotations/save'
+          : '',
+        onListAnnotations: isMediaFormat ? () => apiGet('/api/media/annotations/list?checkExists=1') : null,
+        onRelinkAnnotations: isMediaFormat ? (payload) => apiPost('/api/media/annotations/relink', payload) : null,
+        onDeleteAnnotations: isMediaFormat ? (recordId) => apiPost('/api/media/annotations/delete', { recordId }) : null,
+        onUpdateFullscreenPrefs:
+          doc.format === 'video'
+            ? (patch) => {
+                state.settings = { ...(state.settings || {}), ...patch };
+                void apiPost('/api/settings', { settings: patch });
+              }
+            : null,
+        videoWheelZoomEnabled: state.settings?.videoWheelZoomEnabled !== false,
+        videoFullscreenControlMode:
+          state.settings?.videoFullscreenControlMode === 'side_strip' ? 'side_strip' : 'bottom_bar',
+        videoFullscreenStripPinned: Boolean(state.settings?.videoFullscreenStripPinned),
+        videoFullscreenStripSide: resolveFsSideSetting(state.settings),
+        videoFullscreenStripOffset: state.settings?.videoFullscreenStripOffset ?? 0.5,
+        videoFullscreenToolbarCollapsed: Boolean(state.settings?.videoFullscreenToolbarCollapsed),
+        videoFullscreenStripOpacity: state.settings?.videoFullscreenStripOpacity ?? 0.92,
+        mediaShortcutsEnabled: state.settings?.mediaShortcutsEnabled !== false,
+        mediaPlayPauseHotkey:
+          state.settings?.mediaPlayPauseHotkey !== undefined ? state.settings.mediaPlayPauseHotkey : 'Space',
+        mediaAuxShortcutsEnabled: state.settings?.mediaAuxShortcutsEnabled !== false,
+        mediaSeekBackHotkey:
+          state.settings?.mediaSeekBackHotkey !== undefined ? state.settings.mediaSeekBackHotkey : 'ArrowLeft',
+        mediaSeekFwdHotkey:
+          state.settings?.mediaSeekFwdHotkey !== undefined ? state.settings.mediaSeekFwdHotkey : 'ArrowRight',
+        mediaSeekUnit: state.settings?.mediaSeekUnit === 'seconds' ? 'seconds' : 'frames',
+        mediaSeekStepBase: state.settings?.mediaSeekStepBase ?? 5,
+        mediaSeekStepShift: state.settings?.mediaSeekStepShift ?? 1,
+        mediaSeekStepCtrl: state.settings?.mediaSeekStepCtrl ?? 30,
+        mediaSeekStepAlt: state.settings?.mediaSeekStepAlt ?? 150,
+        mediaFrameBackHotkey:
+          state.settings?.mediaFrameBackHotkey !== undefined ? state.settings.mediaFrameBackHotkey : 'Comma',
+        mediaFrameFwdHotkey:
+          state.settings?.mediaFrameFwdHotkey !== undefined ? state.settings.mediaFrameFwdHotkey : 'Period',
+        mediaFullscreenHotkey:
+          state.settings?.mediaFullscreenHotkey !== undefined ? state.settings.mediaFullscreenHotkey : '',
+        mediaSpeedDownHotkey:
+          state.settings?.mediaSpeedDownHotkey !== undefined ? state.settings.mediaSpeedDownHotkey : '',
+        mediaSpeedUpHotkey:
+          state.settings?.mediaSpeedUpHotkey !== undefined ? state.settings.mediaSpeedUpHotkey : '',
+        mediaSpeedResetHotkey:
+          state.settings?.mediaSpeedResetHotkey !== undefined ? state.settings.mediaSpeedResetHotkey : '',
+        onGetFfmpegStatus: (force = false) => apiGet(`/api/ffmpeg/status${force ? '?force=1' : ''}`),
+        onDownloadFfmpeg: () => apiPost('/api/ffmpeg/download', {}),
+        onCancelFfmpegDownload: () => apiPost('/api/ffmpeg/cancel', {}),
+        onSendToAi: async (promptText, info = {}) => {
+          let copied = false;
+          try {
+            if (navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(promptText);
+              copied = true;
+            }
+          } catch {}
+          if (info.kind === 'video_annot') {
+            showToast(
+              copied
+                ? `已复制 ${info.frameCount || 1} 帧批注说明与截帧路径，可直接粘贴给 AI`
+                : `已保存 ${info.frameCount || 1} 帧批注截帧`
+            );
+          } else if (info.kind === 'video_frame') {
+            showToast(
+              info.copiedImage
+                ? '已复制截帧画面，引用文本可直接粘贴给 AI'
+                : copied
+                ? '已复制截帧路径与帧号引用，可直接粘贴给 AI'
+                : `截帧已保存：${info.capturePath || ''}`
+            );
+          } else {
+            showToast(copied ? '已复制时间点引用，可直接粘贴给 AI' : promptText);
+          }
+        },
         onNotify: (msg) => showToast(msg),
         onOpenExternal: async (p) => {
           const r = await apiPost('/api/file/open-external', { path: p || doc.path });
@@ -1191,13 +1351,7 @@
 
     if (doc.isMedia) {
       const rawUrl = buildRawFileUrl(doc.path);
-      if (doc.mediaKind === 'image') {
-        els.reader.innerHTML = `<div class="aw-media-frame"><img src="${rawUrl}" alt="${window.AnchorWheelMarkdown.esc(baseName(doc.path))}" /></div>`;
-      } else if (doc.mediaKind === 'video') {
-        els.reader.innerHTML = `<div class="aw-media-frame"><video src="${rawUrl}" controls preload="metadata"></video></div>`;
-      } else {
-        els.reader.innerHTML = `<div class="aw-media-frame"><audio src="${rawUrl}" controls style="width:100%"></audio></div>`;
-      }
+      els.reader.innerHTML = `<div class="aw-media-frame"><img src="${rawUrl}" alt="${window.AnchorWheelMarkdown.esc(baseName(doc.path))}" /></div>`;
       return;
     }
 
@@ -1779,8 +1933,29 @@
       },
       compatInfo: state.status?.compatibility || null,
       updateInfo: state.updateInfo,
+      ffmpegStatus: state.status?.ffmpegStatus || null,
       initialTab,
       focusUpdateSection: Boolean(opts.focusUpdateSection),
+      onGetFfmpegStatus: async (force = false) => {
+        const res = await apiGet(`/api/ffmpeg/status${force ? '?force=1' : ''}`);
+        if (res?.ok && state.status) state.status.ffmpegStatus = res;
+        return res;
+      },
+      onDownloadFfmpeg: async () => {
+        const res = await apiPost('/api/ffmpeg/download', {});
+        if (res?.ok && state.status) state.status.ffmpegStatus = res;
+        return res;
+      },
+      onCancelFfmpegDownload: async () => {
+        const res = await apiPost('/api/ffmpeg/cancel', {});
+        if (res?.ok && state.status) state.status.ffmpegStatus = res;
+        return res;
+      },
+      onRemoveFfmpeg: async () => {
+        const res = await apiPost('/api/ffmpeg/remove', {});
+        if (res?.ok && state.status) state.status.ffmpegStatus = res;
+        return res;
+      },
       onCheckUpdate: async (force = true) => {
         const res = await apiGet(`/api/update/check${force ? '?force=1' : ''}`);
         if (res && (res.ok || res.error)) {
@@ -1790,6 +1965,12 @@
         return res;
       },
       onIgnoreUpdate: (ver) => ignoreUpdateVersionUi(ver),
+      onOpenFileFinder: () => {
+        settingsModal.close();
+        fileFinderModal?.open?.();
+      },
+      onListAnnotations: () => apiGet('/api/media/annotations/list?checkExists=1'),
+      onPruneMissingAnnotations: () => apiPost('/api/media/annotations/prune-missing', {}),
       onGenerateLauncher: async () => {
         const res = await apiPost('/api/launcher/generate', {});
         if (res.ok) showToast(`已生成调试启动器：${res.launcherPath}`);
@@ -1803,6 +1984,38 @@
           if (state.docViewerInstance?.setPaperMode) {
             state.docViewerInstance.setPaperMode(Boolean(state.settings?.richDocPaperMode));
           }
+          const mCtrl = state.docViewerInstance?.getMediaController?.();
+          mCtrl?.setVideoWheelZoomEnabled?.(state.settings?.videoWheelZoomEnabled !== false);
+          mCtrl?.setFullscreenConfig?.({
+            videoFullscreenControlMode: state.settings?.videoFullscreenControlMode,
+            videoFullscreenStripPinned: state.settings?.videoFullscreenStripPinned,
+            videoFullscreenStripSide: resolveFsSideSetting(state.settings),
+            videoFullscreenStripOffset: state.settings?.videoFullscreenStripOffset,
+            videoFullscreenToolbarCollapsed: state.settings?.videoFullscreenToolbarCollapsed,
+            videoFullscreenStripOpacity: state.settings?.videoFullscreenStripOpacity,
+          });
+          mCtrl?.setMediaShortcutConfig?.({
+            mediaShortcutsEnabled: state.settings?.mediaShortcutsEnabled !== false,
+            mediaPlayPauseHotkey:
+              state.settings?.mediaPlayPauseHotkey !== undefined ? state.settings.mediaPlayPauseHotkey : 'Space',
+            mediaAuxShortcutsEnabled: state.settings?.mediaAuxShortcutsEnabled !== false,
+            mediaSeekBackHotkey: state.settings?.mediaSeekBackHotkey,
+            mediaSeekFwdHotkey: state.settings?.mediaSeekFwdHotkey,
+            mediaSeekUnit: state.settings?.mediaSeekUnit,
+            mediaSeekStepBase: state.settings?.mediaSeekStepBase,
+            mediaSeekStepShift: state.settings?.mediaSeekStepShift,
+            mediaSeekStepCtrl: state.settings?.mediaSeekStepCtrl,
+            mediaSeekStepAlt: state.settings?.mediaSeekStepAlt,
+            mediaFrameBackHotkey: state.settings?.mediaFrameBackHotkey,
+            mediaFrameFwdHotkey: state.settings?.mediaFrameFwdHotkey,
+            mediaFullscreenHotkey: state.settings?.mediaFullscreenHotkey,
+            mediaSpeedDownHotkey: state.settings?.mediaSpeedDownHotkey,
+            mediaSpeedUpHotkey: state.settings?.mediaSpeedUpHotkey,
+            mediaSpeedResetHotkey: state.settings?.mediaSpeedResetHotkey,
+          });
+          fileFinderModal?.setTheme?.(
+            state.settings?.theme === 'auto' ? lastHostPrismTheme || 'auto' : state.settings?.theme || 'auto'
+          );
           await refreshNavContext();
           showToast('设置已保存并刷新索引');
         }
@@ -1869,6 +2082,10 @@
       void openSettingsModalView('storage', { focusUpdateSection: true });
     });
     els.btnFiles.addEventListener('click', (e) => void openFilesPopover(e.currentTarget));
+    els.btnFileFinder?.addEventListener('click', () => {
+      closeOverlays();
+      fileFinderModal?.open?.();
+    });
     els.btnSettings.addEventListener('click', () => void openSettingsModalView('modes'));
     els.btnEdit?.addEventListener('click', () => {
       if (state.editorOpen) {
@@ -1932,14 +2149,14 @@
       'keydown',
       (ev) => {
         const tag = String(ev.target?.tagName || '').toUpperCase();
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ev.target?.isContentEditable || ev.target?.closest?.('.aw-settings-modal')) {
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ev.target?.isContentEditable || ev.target?.closest?.('.aw-settings-modal, .aw-finder-modal')) {
           return;
         }
         const tabEn = state.settings?.tabTriggerEnabled !== false && state.settings?.tabMode !== 'off';
         const hk = state.settings?.tabCustomHotkey || 'Tab';
         const matchedTabKey = S.matchesHotkeyEvent ? S.matchesHotkeyEvent(ev, hk) : (hk === 'Tab' && ev.key === 'Tab');
 
-        if (tabEn && matchedTabKey && state.activeTabPath) {
+        if (tabEn && matchedTabKey && state.activeTabPath && !isVideoFullscreenActive()) {
           ev.preventDefault();
           ev.stopPropagation();
           if (ev.repeat) return;
@@ -1950,6 +2167,21 @@
           });
           return;
         }
+
+        // Yield Alt+seek key to active media viewer when Alt seek tier is enabled
+        const mediaAltYield = (() => {
+          if (!ev.altKey || ev.ctrlKey || ev.shiftKey || ev.metaKey) return false;
+          if (!state.docViewerInstance?.getMediaController?.()) return false;
+          if (state.settings?.mediaShortcutsEnabled === false || state.settings?.mediaAuxShortcutsEnabled === false) return false;
+          if (!(Number(state.settings?.mediaSeekStepAlt ?? 150) > 0)) return false;
+          const backKey = state.settings?.mediaSeekBackHotkey !== undefined ? state.settings.mediaSeekBackHotkey : 'ArrowLeft';
+          const fwdKey = state.settings?.mediaSeekFwdHotkey !== undefined ? state.settings.mediaSeekFwdHotkey : 'ArrowRight';
+          if (S?.matchesMediaSeekKeyEvent) {
+            return S.matchesMediaSeekKeyEvent(ev, backKey) === 'alt' || S.matchesMediaSeekKeyEvent(ev, fwdKey) === 'alt';
+          }
+          return ev.key === 'ArrowLeft' || ev.key === 'ArrowRight';
+        })();
+        if (mediaAltYield) return;
 
         if ((ev.altKey && ev.key === 'ArrowLeft') || (ev.metaKey && !ev.ctrlKey && !ev.altKey && ev.key === '[')) {
           ev.preventDefault();
@@ -1993,6 +2225,7 @@
     };
 
     const openMouseHoldWheel = (info) => {
+      if (isVideoFullscreenActive()) return false;
       const midMode = state.settings?.middleMode || 'bilateral_wheel';
       if (midMode === 'off') return false;
       let opened = false;
@@ -2037,6 +2270,7 @@
     els.reader.addEventListener(
       'mousedown',
       (ev) => {
+        if (isVideoFullscreenActive()) return;
         const midMode = state.settings?.middleMode || 'bilateral_wheel';
         const trig = getTriggerMeta();
         const noMod = !ev.altKey && !ev.ctrlKey && !ev.shiftKey && !ev.metaKey;
@@ -2087,6 +2321,7 @@
     );
 
     els.reader.addEventListener('pointerdown', (ev) => {
+      if (isVideoFullscreenActive()) return;
       lastPointerPos = { x: ev.clientX, y: ev.clientY };
       const midMode = state.settings?.middleMode || 'bilateral_wheel';
       const trig = getTriggerMeta();
@@ -2245,10 +2480,15 @@
       openEncodingPopover,
       openSettingsPopover: () => openSettingsModalView('modes'),
       openSettingsModal: openSettingsModalView,
+      openFileFinderModal: (opts) => {
+        closeOverlays();
+        fileFinderModal?.open?.(opts);
+      },
       openWorkbenchEditor,
       closeWorkbenchEditor,
       triggerTabNavigator,
       syncUpdateBadge,
+      getDocViewer: () => state.docViewerInstance,
       getState: () => state,
     };
   }

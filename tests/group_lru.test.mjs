@@ -141,6 +141,55 @@ test('sanitizeSettings preserves mandatory 其他 fallback category and validate
   assert.equal(classifyFile(path.join(os.tmpdir(), 'hero.PNG'), s.categoryRules).label, '立绘');
 });
 
+test('StateStore decouples mediaPreviewStrategy, ships fresh 4-category defaults with 音频, and NEVER mutates existing user categoryRules', () => {
+  // Fresh defaults include mediaPreviewEnabled/mediaPreviewStrategy and 4 categories (图片/视频/音频/文档)
+  assert.equal(DEFAULT_SETTINGS.mediaPreviewEnabled, true);
+  assert.equal(DEFAULT_SETTINGS.mediaPreviewStrategy, 'auto_yield');
+  const freshDef = sanitizeSettings({}, DEFAULT_SETTINGS);
+  assert.deepEqual(
+    freshDef.categoryRules.map((r) => r.label),
+    ['图片', '视频', '音频', '文档']
+  );
+  assert.equal(classifyFile(path.join(os.tmpdir(), 'voice.wav'), freshDef.categoryRules).id, 'audio');
+  assert.equal(classifyFile(path.join(os.tmpdir(), 'bgm.opus'), freshDef.categoryRules).id, 'audio');
+
+  // Invalid mediaPreviewStrategy falls back cleanly; valid values persist
+  assert.equal(sanitizeSettings({ mediaPreviewStrategy: 'bogus' }, DEFAULT_SETTINGS).mediaPreviewStrategy, 'auto_yield');
+  assert.equal(sanitizeSettings({ mediaPreviewStrategy: 'always_plugin', mediaPreviewEnabled: false }, DEFAULT_SETTINGS).mediaPreviewStrategy, 'always_plugin');
+  assert.equal(sanitizeSettings({ mediaPreviewEnabled: false }, DEFAULT_SETTINGS).mediaPreviewEnabled, false);
+
+  // Existing user settings.json without mediaPreview* or 音频 category:
+  // 1) mediaPreview* safely defaults to true / 'auto_yield'
+  // 2) existing categoryRules is NEVER overwritten or auto-migrated with 音频!
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-cat-nomigrate-'));
+  try {
+    const legacySettings = {
+      theme: 'obsidian',
+      richDocPreviewEnabled: true,
+      richDocAutoStrategy: 'auto_yield',
+      categoryRules: [
+        { id: 'image', label: '图片', extensions: ['png', 'jpg'] },
+        { id: 'video', label: '视频', extensions: ['mp4', 'mov'] },
+        { id: 'doc', label: '文档', extensions: ['md', 'txt', 'js'] },
+      ],
+      _migrations: { jsInDocRulesV1: true },
+    };
+    fs.writeFileSync(path.join(tmpDir, 'settings.json'), JSON.stringify(legacySettings, null, 2), 'utf8');
+
+    const store = new StateStore(tmpDir);
+    const loaded = store.getSettings();
+    assert.equal(loaded.mediaPreviewEnabled, true);
+    assert.equal(loaded.mediaPreviewStrategy, 'auto_yield');
+    assert.deepEqual(
+      loaded.categoryRules.map((r) => r.label),
+      ['图片', '视频', '文档'],
+      'existing settings.json categoryRules must stay 100% untouched without injecting 音频'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
+  }
+});
+
 test('normalizeHotkeySpec and anti-conflict trigger settings validate modifiers, sensitivity, and safe left-button guard', () => {
   assert.equal(normalizeHotkeySpec('Tab'), 'Tab');
   assert.equal(normalizeHotkeySpec('`'), 'Backquote');

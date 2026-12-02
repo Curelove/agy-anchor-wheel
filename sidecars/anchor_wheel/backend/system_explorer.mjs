@@ -84,10 +84,12 @@ export function resolveSafeExplorerTarget(rawPath, { preferDirectory = false } =
  * Exported separately so cross-platform quoting behavior is deterministically unit-testable on any OS.
  */
 export function buildRevealCommand(targetPath, { isDirectory = false, platform = process.platform } = {}) {
-  const cleanTarget = String(targetPath || '').trim();
-  if (!cleanTarget) {
+  const rawTarget = String(targetPath || '');
+  if (!rawTarget.trim()) {
     throw new Error('Target path is required');
   }
+  // Preserve leading/trailing spaces on POSIX paths (legal on macOS/Linux); trim only on Windows.
+  const cleanTarget = platform === 'win32' ? rawTarget.trim() : rawTarget;
 
   if (platform === 'win32') {
     // Windows filenames cannot contain double quotes; strip as defense-in-depth before verbatim quoting.
@@ -114,9 +116,14 @@ export function buildRevealCommand(targetPath, { isDirectory = false, platform =
   }
 
   if (platform === 'darwin') {
+    // Launchable macOS bundles (.app, .pkg, .xcodeproj, etc.) are directories on disk;
+    // passing them directly to `open` would EXECUTE them instead of revealing in Finder!
+    const isLaunchableBundle = /\.(?:app|pkg|mpkg|prefpane|action|workflow|plugin|bundle|framework|xcodeproj|xcworkspace|rtfd|playground|appex)$/i.test(
+      cleanTarget.replace(/\/+$/, '')
+    );
     return {
       command: 'open',
-      args: isDirectory ? [cleanTarget] : ['-R', cleanTarget],
+      args: isDirectory && !isLaunchableBundle ? [cleanTarget] : ['-R', cleanTarget],
       spawnOptions: {
         detached: true,
         stdio: 'ignore',
@@ -125,8 +132,8 @@ export function buildRevealCommand(targetPath, { isDirectory = false, platform =
   }
 
   // Linux / other POSIX: always pass a directory to xdg-open so files are revealed via folder view
-  // rather than executed by their default application.
-  const dirToOpen = isDirectory ? cleanTarget : path.posix.dirname(cleanTarget.replace(/\\/g, '/'));
+  // rather than executed by their default application. Preserve literal backslashes in POSIX filenames.
+  const dirToOpen = isDirectory ? cleanTarget : path.posix.dirname(cleanTarget);
   return {
     command: 'xdg-open',
     args: [dirToOpen],

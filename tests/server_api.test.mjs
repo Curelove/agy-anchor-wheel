@@ -54,18 +54,24 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
 
   try {
     const base = `http://127.0.0.1:${inst.port}`;
+    const authHeaders = { 'X-Sidecar-Token': inst.authToken };
+    const jsonHeaders = { 'Content-Type': 'application/json', 'X-Sidecar-Token': inst.authToken };
 
     const htmlRes = await fetch(`${base}/`);
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.ok(html.includes('锚点轮盘工作台'));
 
-    const statusRes = await (await fetch(`${base}/api/status`)).json();
+    // Unauthenticated /api/status must be rejected (P0-01)
+    const unauthStatus = await fetch(`${base}/api/status`);
+    assert.equal(unauthStatus.status, 401);
+
+    const statusRes = await (await fetch(`${base}/api/status`, { headers: authHeaders })).json();
     assert.equal(statusRes.ok, true);
     assert.equal(statusRes.version, PLUGIN_VERSION);
     assert.ok(Array.isArray(statusRes.compatibility?.testedAntigravityVersions));
 
-    const updRes = await (await fetch(`${base}/api/update/check`)).json();
+    const updRes = await (await fetch(`${base}/api/update/check`, { headers: authHeaders })).json();
     assert.equal(updRes.ok, true);
     assert.equal(updRes.latestVersion, PLUGIN_VERSION);
     assert.equal(updRes.fromCache, true);
@@ -73,14 +79,14 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     // Invalid JSON returns 400 cleanly
     const badJsonRes = await fetch(`${base}/api/settings`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: jsonHeaders,
       body: '{bad json',
     });
     assert.equal(badJsonRes.status, 400);
 
     // Launcher generator writes pure 7-bit ASCII scripts on Windows
     const launchRes = await (
-      await fetch(`${base}/api/launcher/generate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      await fetch(`${base}/api/launcher/generate`, { method: 'POST', headers: jsonHeaders, body: '{}' })
     ).json();
     assert.equal(launchRes.ok, true);
     if (process.platform === 'win32') {
@@ -95,7 +101,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const readGbk = await (
       await fetch(`${base}/api/file/read`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ path: childFile }),
       })
     ).json();
@@ -104,7 +110,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     assert.equal(readGbk.text, '中文\n');
 
     const linksRes = await (
-      await fetch(`${base}/api/backlinks?path=${encodeURIComponent(childFile)}`)
+      await fetch(`${base}/api/backlinks?path=${encodeURIComponent(childFile)}`, { headers: authHeaders })
     ).json();
     assert.equal(linksRes.ok, true);
     assert.equal(linksRes.backlinks.length, 1);
@@ -113,7 +119,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const pinRes = await (
       await fetch(`${base}/api/session`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ conversationId: 't1', op: 'pinAnchor', path: mdFile, title: 'Overview' }),
       })
     ).json();
@@ -123,7 +129,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const linRes = await (
       await fetch(`${base}/api/session`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ conversationId: 't1', op: 'recordLineage', parentPath: mdFile, childPath: childFile }),
       })
     ).json();
@@ -132,7 +138,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const navRes = await (
       await fetch(`${base}/api/nav-context`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ conversationId: 't1', path: childFile }),
       })
     ).json();
@@ -142,7 +148,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const prevRes = await (
       await fetch(`${base}/api/preview`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ path: childFile }),
       })
     ).json();
@@ -156,7 +162,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const dirListRes = await (
       await fetch(`${base}/api/dir/list`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ path: wsDir }),
       })
     ).json();
@@ -169,7 +175,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const dirNavRes = await (
       await fetch(`${base}/api/nav-context`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ conversationId: 't-dir', path: wsDir, isDirectory: true }),
       })
     ).json();
@@ -181,7 +187,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const dirPrevRes = await (
       await fetch(`${base}/api/preview`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ path: wsDir }),
       })
     ).json();
@@ -195,7 +201,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const docRenderRes = await (
       await fetch(`${base}/api/doc/render`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ path: rtfFile }),
       })
     ).json();
@@ -206,7 +212,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const openExtRes = await (
       await fetch(`${base}/api/file/open-external`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ path: rtfFile, dryRun: true }),
       })
     ).json();
@@ -216,7 +222,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const revealDirRes = await (
       await fetch(`${base}/api/file/reveal`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ path: wsDir, dryRun: true }),
       })
     ).json();
@@ -227,7 +233,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const revealFileRes = await (
       await fetch(`${base}/api/file/reveal`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ path: childFile, dryRun: true }),
       })
     ).json();
@@ -238,13 +244,13 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const revealBlockedRes = await (
       await fetch(`${base}/api/file/reveal`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ path: path.join(wsDir, '.env'), dryRun: true }),
       })
     ).json();
     assert.equal(revealBlockedRes.ok, false);
 
-    for (const staticPath of ['/nav_shared.js', '/bilateral_wheel.js', '/ae_tree.js', '/settings_modal.js', '/doc_viewer.js']) {
+    for (const staticPath of ['/nav_shared.js', '/bilateral_wheel.js', '/ae_tree.js', '/settings_modal.js', '/media_studio.js', '/doc_viewer.js']) {
       const sr = await fetch(`${base}${staticPath}`);
       assert.equal(sr.status, 200);
     }
@@ -253,7 +259,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     const setBtnRes = await (
       await fetch(`${base}/api/settings`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ settings: { wheelTriggerButton: 'side_back' } }),
       })
     ).json();
@@ -276,13 +282,13 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
       }),
       'utf8'
     );
-    const stBeforeIgn = await (await fetch(`${base}/api/status`)).json();
+    const stBeforeIgn = await (await fetch(`${base}/api/status`, { headers: authHeaders })).json();
     assert.equal(stBeforeIgn.update.shouldNotify, true);
 
     const ignRes = await (
       await fetch(`${base}/api/update/ignore`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: jsonHeaders,
         body: JSON.stringify({ version: '9.9.9' }),
       })
     ).json();

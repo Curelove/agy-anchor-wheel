@@ -1,9 +1,13 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { AnnotationStore } from './backend/annotation_store.mjs';
 import { BacklinkIndex } from './backend/backlink_index.mjs';
+import { ConversationFileSearchService } from './backend/conversation_file_search.mjs';
 import { EditService } from './backend/edit_service.mjs';
+import { FfmpegManager } from './backend/ffmpeg_manager.mjs';
 import { createRouterHandlers } from './backend/http_router.mjs';
 import { PreviewService } from './backend/preview_service.mjs';
 import { normalizeFilePath } from './backend/security.mjs';
@@ -27,9 +31,9 @@ function pathToFileUrlStr(p) {
   return pathToFileURL(path.resolve(String(p))).href;
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const args = {
-    standalone: argv.includes('--standalone') || !process.env.ANTIGRAVITY_SIDECAR_WEB_PORT,
+    standalone: argv.includes('--standalone'),
     noCdp: argv.includes('--no-cdp'),
     port: 0,
     dataDir: '',
@@ -50,59 +54,247 @@ function parseCliArgs(argv) {
   return args;
 }
 
-const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024;
+const FORBIDDEN_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function resolveAllowedOrigin(req) {
+export function isAllowedLoopbackHost(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return false;
+  const m = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/.exec(raw);
+  if (!m) return false;
+  if (m[1]) {
+    const p = Number(m[1]);
+    if (!Number.isInteger(p) || p <= 0 || p > 65535) return false;
+  }
+  return true;
+}
+
+function timingSafeTokenEqual(provided, expected) {
+  const a = String(provided || '');
+  const b = String(expected || '');
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isLoopbackHttpOrigin(origin) {
+  return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d+))?$/i.exec(String(origin || '').trim());
+}
+
+function isTrustedDesktopSchemeOrigin(origin) {
+  return /^(?:vscode-file:\/\/vscode-app(?::\d+)?|vscode-webview:\/\/[a-z0-9._:-]+|antigravity(?:-ide)?:\/\/[a-z0-9._:-]+|app:\/\/[a-z0-9._:-]+)$/i.test(
+    String(origin || '').trim()
+  );
+}
+
+function resolveAllowedOrigin(
+  req,
+  activePort = 0,
+  { allowAnyLoopbackPort = false, authorizedOrigins = null } = {}
+) {
   const origin = String(req?.headers?.origin || '').trim();
   if (!origin || origin === 'null') return '';
-  if (
-    /^(?:https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?|vscode-file:\/\/[^\s]+|vscode-webview:\/\/[^\s]+|antigravity-ide:\/\/[^\s]+|app:\/\/[^\s]+)$/i.test(
-      origin
-    )
-  ) {
+  if (isTrustedDesktopSchemeOrigin(origin)) {
     return origin;
+  }
+  if (authorizedOrigins && typeof authorizedOrigins.has === 'function' && authorizedOrigins.has(origin)) {
+    return origin;
+  }
+  const m = isLoopbackHttpOrigin(origin);
+  if (m) {
+    if (allowAnyLoopbackPort || !activePort || Number(m[1] || 0) === Number(activePort)) {
+      return origin;
+    }
   }
   return '';
 }
 
-function applySafeCorsHeaders(req, res) {
-  const allowed = resolveAllowedOrigin(req);
-  if (allowed) {
-    res.setHeader('Access-Control-Allow-Origin', allowed);
-    res.setHeader('Vary', 'Origin');
+export function isAllowedRequestOrigin(
+  req,
+  activePort = 0,
+  {
+    allowCustomDesktopScheme = false,
+    allowTokenAuthenticatedMediaOrigin = false,
+    hasValidMediaToken = false,
+    allowAnyLoopbackPort = false,
+    authorizedOrigins = null,
+  } = {}
+) {
+  const origin = String(req?.headers?.origin || '').trim();
+  if (!origin) return true;
+  // Unconditionally reject external http(s) internet origins on ALL routes (even if a token is attached)
+  if (/^https?:\/\//i.test(origin) && !isLoopbackHttpOrigin(origin)) {
+    return false;
+  }
+  if (resolveAllowedOrigin(req, activePort, { allowAnyLoopbackPort, authorizedOrigins })) {
+    return true;
+  }
+  // Read-only, cookie-less, 192-bit token-authenticated media routes (/api/media/stream, /api/file/raw):
+  // Mode 1 Electron workbench pages on `file://` emit `Origin: null` for `<video crossorigin="anonymous">`,
+  // and Mode 1/Mode 2 workbench/gateway pages on another loopback port emit `http://localhost:<otherPort>`.
+  // Gate these strictly on a valid per-instance mediaToken (including OPTIONS preflight).
+  if (allowTokenAuthenticatedMediaOrigin && hasValidMediaToken) {
+    if (origin === 'null' || origin === 'file://' || isLoopbackHttpOrigin(origin)) {
+      return true;
+    }
+  }
+  if (
+    allowCustomDesktopScheme &&
+    /^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(origin) &&
+    !/^(?:https?|file|javascript|data|blob):/i.test(origin)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function createSafePayloadObject(searchParams, parsedBody = null) {
+  const data = Object.create(null);
+  if (searchParams) {
+    for (const [k, v] of searchParams.entries()) {
+      if (!FORBIDDEN_MERGE_KEYS.has(k)) {
+        data[k] = v;
+      }
+    }
+  }
+  if (parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+    for (const k of Object.keys(parsedBody)) {
+      if (!FORBIDDEN_MERGE_KEYS.has(k)) {
+        data[k] = parsedBody[k];
+      }
+    }
+  }
+  return data;
+}
+
+function applySafeCorsHeaders(
+  req,
+  res,
+  { activePort = 0, skipAllowOrigin = false, allowAnyLoopbackPort = false, authorizedOrigins = null } = {}
+) {
+  if (!skipAllowOrigin) {
+    const allowed = resolveAllowedOrigin(req, activePort, { allowAnyLoopbackPort, authorizedOrigins });
+    if (allowed) {
+      res.setHeader('Access-Control-Allow-Origin', allowed);
+      res.setHeader('Vary', 'Origin');
+    }
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sidecar-Token, Range');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sidecar-Token, Range, If-Range');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, ETag, Last-Modified');
   res.setHeader('Access-Control-Max-Age', '600');
 }
 
-function attachCorsAndMediaMiddleware(server, videoService) {
+function handleOptionsPreflight(req, res) {
+  try {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (
+      (url.pathname === '/api/media/stream' || url.pathname === '/api/file/raw') &&
+      !res.getHeader('Access-Control-Allow-Origin')
+    ) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    }
+  } catch {}
+  res.writeHead(204);
+  res.end();
+}
+
+export function attachCorsAndMediaMiddleware(server, videoService, getActivePort, getAuthorizedOrigins = null) {
   if (!server || typeof server.listeners !== 'function') return;
+  // Never kill paused loopback <video>/<audio> HTTP 206 streams after Node's 5-minute default requestTimeout
+  try { server.requestTimeout = 0; } catch {}
   const existing = server.listeners('request');
   if (!existing.length) return;
+  const sidecarUiToken = String(process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '').trim();
   server.removeAllListeners('request');
   server.on('request', (req, res) => {
-    applySafeCorsHeaders(req, res);
-    const method = String(req.method || '').toUpperCase();
-    if (method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
-    if (videoService && (method === 'GET' || method === 'HEAD')) {
+    try {
+      const port = typeof getActivePort === 'function' ? getActivePort() : 0;
+      if (!isAllowedLoopbackHost(req.headers?.host, port)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header' }));
+        return;
+      }
+      let url = null;
       try {
-        const url = new URL(req.url, 'http://127.0.0.1');
-        if (url.pathname === '/api/media/stream') {
+        url = new URL(req.url, `http://127.0.0.1:${port || 80}`);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Malformed request URL' }));
+        return;
+      }
+      const method = String(req.method || '').toUpperCase();
+      const isMediaStream = url.pathname === '/api/media/stream';
+      const isRawFile = url.pathname === '/api/file/raw';
+      const isTokenMedia = isMediaStream || isRawFile;
+      const hasValidMediaToken = Boolean(
+        isTokenMedia && videoService?.verifyMediaToken?.(url.searchParams.get('token') || '')
+      );
+      const providedUiTok = String(req.headers['x-sidecar-token'] || url.searchParams.get('token') || '').trim();
+      const hasValidSidecarUiToken = Boolean(
+        sidecarUiToken && timingSafeTokenEqual(providedUiTok, sidecarUiToken)
+      );
+      let authorizedOrigins = null;
+      if (typeof getAuthorizedOrigins === 'function') {
+        try {
+          authorizedOrigins = getAuthorizedOrigins();
+        } catch (err) {
+          console.error('[anchor-wheel] getAuthorizedOrigins failed:', err?.message || err);
+          authorizedOrigins = null;
+        }
+      }
+      // Browsers omit custom headers (like X-Sidecar-Token) on CORS OPTIONS preflight; allow loopback HTTP preflights
+      // for non-media sidecar APIs while external internet origins remain unconditionally rejected.
+      const isLoopbackApiPreflight =
+        method === 'OPTIONS' && !isTokenMedia && Boolean(isLoopbackHttpOrigin(req.headers?.origin || ''));
+      const allowAnyLoopbackPort =
+        (isTokenMedia && hasValidMediaToken) || hasValidSidecarUiToken || isLoopbackApiPreflight;
+      if (
+        !isAllowedRequestOrigin(req, port, {
+          allowCustomDesktopScheme: isTokenMedia,
+          allowTokenAuthenticatedMediaOrigin: isTokenMedia,
+          hasValidMediaToken,
+          allowAnyLoopbackPort,
+          authorizedOrigins,
+        })
+      ) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Forbidden Origin header' }));
+        return;
+      }
+      applySafeCorsHeaders(req, res, { activePort: port, allowAnyLoopbackPort, authorizedOrigins });
+      if (method === 'OPTIONS') {
+        handleOptionsPreflight(req, res);
+        return;
+      }
+      if (videoService && (method === 'GET' || method === 'HEAD')) {
+        if (isMediaStream) {
           videoService.handleMediaStreamHttp(req, res, url);
           return;
         }
-        if (url.pathname === '/api/file/raw') {
+        if (isRawFile) {
           if (videoService.handleRawFileHttp(req, res, url)) return;
         }
-      } catch {}
+      }
+      // Enforce Sidecar UI token on ALL non-media /api/* endpoints (matching sidecar_sdk header + query contract)
+      if (sidecarUiToken && url.pathname.startsWith('/api/') && !isTokenMedia) {
+        if (!hasValidSidecarUiToken) {
+          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: false, error: 'Unauthorized sidecar API request' }));
+          return;
+        }
+      }
+      for (const listener of existing) listener.call(server, req, res);
+    } catch (err) {
+      console.error('[anchor-wheel] sidecar HTTP middleware error:', err?.message || err);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Internal sidecar middleware error' }));
+      }
     }
-    for (const listener of existing) listener.call(server, req, res);
   });
 }
 
@@ -113,9 +305,21 @@ export async function startServer(options = {}) {
     path.join(PLUGIN_ROOT, 'data');
 
   const stateStore = new StateStore(dataDir);
+  const annotationStore = new AnnotationStore(dataDir);
   const previewService = new PreviewService(dataDir);
   const videoService = new VideoService(dataDir);
   const editService = new EditService(dataDir);
+  let cdpBridge = null;
+  const pushNativeSync = (payload) => cdpBridge?.pushSync?.(payload);
+  const ffmpegManager = new FfmpegManager({
+    dataDir,
+    ...(options.ffmpegOptions || {}),
+    onChanged: (status) => {
+      videoService.refreshBinaries();
+      previewService.refreshBinaries();
+      pushNativeSync({ ffmpegStatus: status });
+    },
+  });
   const updateService = new UpdateService({
     dataDir,
     pluginRoot: PLUGIN_ROOT,
@@ -129,6 +333,10 @@ export async function startServer(options = {}) {
     scanArtifacts: settings.scanArtifacts,
     brainDir: options.brainDir || undefined,
   });
+  const conversationFileSearch = new ConversationFileSearchService({
+    ...(options.fileSearchOptions || {}),
+    ...(options.brainDir && !options.fileSearchOptions?.brainDir ? { brainDir: options.brainDir } : {}),
+  });
 
   // Initial lightweight scan in background tick so boot never blocks
   setImmediate(() => {
@@ -138,18 +346,21 @@ export async function startServer(options = {}) {
   let activePort = 0;
   const getMediaBaseUrl = () => (activePort ? `http://127.0.0.1:${activePort}` : '');
 
-  let cdpBridge = null;
   if (!options.noCdp) {
     try {
       const mod = await import('./backend/cdp_bridge.mjs');
       cdpBridge = new mod.CdpBridge({
         stateStore,
+        annotationStore,
         backlinkIndex,
+        conversationFileSearch,
         previewService,
         videoService,
+        ffmpegManager,
         editService,
         updateService,
         getMediaBaseUrl,
+        ...(options.cdpPortFilePath ? { portFilePath: options.cdpPortFilePath } : {}),
       });
       cdpBridge.start();
     } catch (err) {
@@ -158,7 +369,6 @@ export async function startServer(options = {}) {
   }
 
   const getCdpStatus = () => (cdpBridge ? cdpBridge.getStatus() : { connected: false, reason: 'disabled' });
-  const pushNativeSync = (payload) => cdpBridge?.pushSync?.(payload);
 
   const runSilentUpdateCheck = async () => {
     if (stateStore.getSettings().autoCheckUpdates === false) return;
@@ -185,14 +395,27 @@ export async function startServer(options = {}) {
   }
 
   const isSidecarMode = !options.standalone && Boolean(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT);
+  if (!isSidecarMode && !options.standalone) {
+    clearTimeout(bgUpdateTimer);
+    clearInterval(bgUpdateInterval);
+    await cdpBridge?.stop?.();
+    ffmpegManager.dispose();
+    previewService.dispose();
+    videoService.dispose();
+    backlinkIndex.dispose();
+    throw new Error('ANTIGRAVITY_SIDECAR_WEB_PORT is not set; pass standalone: true (or --standalone) explicitly for standalone mode');
+  }
   if (isSidecarMode) {
     const { SidecarApp, Response } = await loadSidecarSdk();
     const app = new SidecarApp();
     const routes = createRouterHandlers({
       stateStore,
+      annotationStore,
       backlinkIndex,
+      conversationFileSearch,
       previewService,
       videoService,
+      ffmpegManager,
       editService,
       updateService,
       getCdpStatus,
@@ -214,19 +437,24 @@ export async function startServer(options = {}) {
 
     const server = await app.run();
     activePort = server.address().port;
-    attachCorsAndMediaMiddleware(server, videoService);
+    const getAuthorizedOrigins = () => cdpBridge?.getAuthorizedOrigins?.() || null;
+    attachCorsAndMediaMiddleware(server, videoService, () => activePort, getAuthorizedOrigins);
     return {
       server,
       port: activePort,
       stateStore,
+      annotationStore,
       backlinkIndex,
+      conversationFileSearch,
       videoService,
+      ffmpegManager,
       updateService,
       cdpBridge,
       async stop() {
         clearTimeout(bgUpdateTimer);
         clearInterval(bgUpdateInterval);
         await cdpBridge?.stop?.();
+        ffmpegManager.dispose();
         previewService.dispose();
         videoService.dispose();
         backlinkIndex.dispose();
@@ -236,37 +464,112 @@ export async function startServer(options = {}) {
     };
   }
 
-  // Standalone HTTP server mode (for browser preview, unit tests, and Playwright audit)
+  // Standalone HTTP server mode (for explicit --standalone local preview and automated tests)
+  const standaloneToken = crypto.randomBytes(24).toString('hex');
   const routes = createRouterHandlers({
     stateStore,
+    annotationStore,
     backlinkIndex,
+    conversationFileSearch,
     previewService,
     videoService,
+    ffmpegManager,
     editService,
     updateService,
     getCdpStatus,
     pushNativeSync,
     ResponseCtor: null,
     isStandalone: true,
+    standaloneToken,
   });
 
   const server = http.createServer((req, res) => {
-    applySafeCorsHeaders(req, res);
-    const method = String(req.method || '').toUpperCase();
-    if (method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
+    // 1. DNS Rebinding defense: verify exact loopback Host header before touching body or routing
+    if (!isAllowedLoopbackHost(req.headers?.host, activePort)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header' }));
       return;
     }
 
-    const url = new URL(req.url, 'http://127.0.0.1');
+    let url;
+    try {
+      url = new URL(req.url, `http://127.0.0.1:${activePort || 80}`);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'Malformed request URL' }));
+      return;
+    }
+
+    const method = String(req.method || '').toUpperCase();
+    const isMediaStream = url.pathname === '/api/media/stream';
+    const isRawFile = url.pathname === '/api/file/raw';
+    const isTokenMedia = isMediaStream || isRawFile;
+    const isPreload = url.pathname === '/preload.js';
+    const hasValidMediaToken = Boolean(
+      isTokenMedia && videoService?.verifyMediaToken?.(url.searchParams.get('token') || '')
+    );
+    let authorizedOrigins = null;
+    try {
+      authorizedOrigins = cdpBridge?.getAuthorizedOrigins?.() || null;
+    } catch (err) {
+      console.error('[anchor-wheel] getAuthorizedOrigins failed:', err?.message || err);
+    }
+    const allowAnyLoopbackPort = isTokenMedia && hasValidMediaToken;
+
+    // 2. Reject untrusted Origin before executing any side-effect or reading body
+    if (
+      !isAllowedRequestOrigin(req, activePort, {
+        allowCustomDesktopScheme: isTokenMedia,
+        allowTokenAuthenticatedMediaOrigin: isTokenMedia,
+        hasValidMediaToken,
+        allowAnyLoopbackPort,
+        authorizedOrigins,
+      })
+    ) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden Origin header' }));
+      return;
+    }
+
+    applySafeCorsHeaders(req, res, {
+      activePort,
+      skipAllowOrigin: isPreload,
+      allowAnyLoopbackPort,
+      authorizedOrigins,
+    });
+    if (method === 'OPTIONS') {
+      handleOptionsPreflight(req, res);
+      return;
+    }
+
+    // 3. Protect /preload.js from cross-site <script> inclusion
+    if (isPreload) {
+      const fetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+      if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden cross-site preload request');
+        return;
+      }
+    }
+
+    // 4. Token-authenticated media & raw file streaming endpoints
     if (method === 'GET' || method === 'HEAD') {
-      if (url.pathname === '/api/media/stream') {
+      if (isMediaStream) {
         videoService.handleMediaStreamHttp(req, res, url);
         return;
       }
-      if (url.pathname === '/api/file/raw') {
+      if (isRawFile) {
         if (videoService.handleRawFileHttp(req, res, url)) return;
+      }
+    }
+
+    // 5. Require per-instance session token on ALL other /api/* routes before reading body
+    if (url.pathname.startsWith('/api/')) {
+      const providedToken = String(req.headers['x-sidecar-token'] || '').trim();
+      if (!timingSafeTokenEqual(providedToken, standaloneToken)) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'Unauthorized standalone API request' }));
+        return;
       }
     }
 
@@ -274,6 +577,16 @@ export async function startServer(options = {}) {
     if (!routes.has(routeKey)) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Not found');
+      return;
+    }
+
+    // 6. Reject non-JSON POST media types (CSRF simple-request defense)
+    const contentType = String(req.headers['content-type'] || '').trim().toLowerCase();
+    const hasContentType = contentType.length > 0;
+    const isJsonContentType = contentType === 'application/json' || contentType.startsWith('application/json;');
+    if (method === 'POST' && hasContentType && !isJsonContentType) {
+      res.writeHead(415, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'Unsupported Media Type: application/json required' }));
       return;
     }
 
@@ -296,12 +609,15 @@ export async function startServer(options = {}) {
     req.on('end', async () => {
       if (tooLarge) return;
       try {
-        const data = {};
-        for (const [k, v] of url.searchParams.entries()) data[k] = v;
+        let parsed = null;
         if (chunks.length) {
           const body = Buffer.concat(chunks).toString('utf8');
           if (body.trim()) {
-            let parsed;
+            if (method === 'POST' && !isJsonContentType) {
+              res.writeHead(415, { 'Content-Type': 'application/json; charset=utf-8' });
+              res.end(JSON.stringify({ ok: false, error: 'Unsupported Media Type: application/json required' }));
+              return;
+            }
             try {
               parsed = JSON.parse(body);
             } catch {
@@ -309,11 +625,9 @@ export async function startServer(options = {}) {
               res.end(JSON.stringify({ ok: false, error: 'Invalid JSON request body' }));
               return;
             }
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              Object.assign(data, parsed);
-            }
           }
         }
+        const data = createSafePayloadObject(url.searchParams, parsed);
         const out = await handler(data);
         if (out && typeof out === 'object' && out.contentType && out.body !== undefined) {
           res.writeHead(out.status || 200, { 'Content-Type': out.contentType, ...(out.headers || {}) });
@@ -329,6 +643,7 @@ export async function startServer(options = {}) {
     });
   });
 
+  try { server.requestTimeout = 0; } catch {}
   await new Promise((resolve) => server.listen(options.port || 0, '127.0.0.1', resolve));
   activePort = server.address().port;
   console.log(`[anchor-wheel] standalone listening on http://127.0.0.1:${activePort}`);
@@ -336,15 +651,20 @@ export async function startServer(options = {}) {
   return {
     server,
     port: activePort,
+    authToken: standaloneToken,
     stateStore,
+    annotationStore,
     backlinkIndex,
+    conversationFileSearch,
     videoService,
+    ffmpegManager,
     updateService,
     cdpBridge,
     async stop() {
       clearTimeout(bgUpdateTimer);
       clearInterval(bgUpdateInterval);
       await cdpBridge?.stop?.();
+      ffmpegManager.dispose();
       previewService.dispose();
       videoService.dispose();
       backlinkIndex.dispose();
@@ -357,6 +677,10 @@ export async function startServer(options = {}) {
 const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isEntrypoint) {
   const cli = parseCliArgs(process.argv.slice(2));
+  if (!cli.standalone && !process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
+    console.error('[anchor-wheel] Refusing to start without ANTIGRAVITY_SIDECAR_WEB_PORT. Pass --standalone explicitly for local preview.');
+    process.exit(1);
+  }
   const inst = await startServer(cli);
   const shutdown = async () => {
     await inst.stop();

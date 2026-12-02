@@ -26,14 +26,19 @@ function findBrowserExe() {
   return null;
 }
 
-async function waitForPortFile(userDataDir, timeoutMs = 8000) {
+async function waitForPortFile(userDataDir, timeoutMs = 10000) {
   const portFile = path.join(userDataDir, 'DevToolsActivePort');
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     if (fs.existsSync(portFile)) {
-      const lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/);
+      const lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/).filter(Boolean);
       const port = Number(lines[0]);
-      if (Number.isInteger(port) && port > 0) return port;
+      if (lines.length >= 2 && Number.isInteger(port) && port > 0 && port <= 65535) {
+        try {
+          const probe = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(800) });
+          if (probe.ok) return port;
+        } catch {}
+      }
     }
     await new Promise((r) => setTimeout(r, 90));
   }
@@ -666,18 +671,26 @@ test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu 
 
     // 3. Test Editor: unclosed JSON pauses auto-save, closing JSON auto-saves, and "发给 AI 查看" sends diff to chat box!
     const editorCheck = await cdp.evalAsync(`(async () => {
+      const waitStatus = async (expected, timeoutMs = 3500) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          const cur = document.getElementById('aw-ed-status')?.getAttribute('data-state');
+          if (cur === expected) return cur;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return document.getElementById('aw-ed-status')?.getAttribute('data-state');
+      };
+
       const ta = document.getElementById('aw-ed-ta');
       ta.value = '{\\n  "title": "未闭合JSON';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
-      await new Promise((r) => setTimeout(r, 780));
-      const statusWhenUnclosed = document.getElementById('aw-ed-status')?.getAttribute('data-state');
+      const statusWhenUnclosed = await waitStatus('paused');
       const textWhenUnclosed = document.getElementById('aw-ed-status-text')?.textContent || '';
 
       // Now close the JSON properly -> auto-saves after debounce!
       ta.value = '{\\n  "title": "侧边栏直接编辑后的新标题",\\n  "enabled": false\\n}\\n';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
-      await new Promise((r) => setTimeout(r, 820));
-      const statusWhenClosed = document.getElementById('aw-ed-status')?.getAttribute('data-state');
+      const statusWhenClosed = await waitStatus('saved');
       const histBtnLabel = document.getElementById('aw-ed-hist-lbl')?.textContent || '';
 
       // Open history drawer & click "发给 AI 查看"
@@ -852,7 +865,12 @@ test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu 
       if (!editBtn) return { hasEditBtn: false };
       editBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
       editBtn.click();
-      await new Promise((r) => setTimeout(r, 180));
+      const waitTaEnd = Date.now() + 1500;
+      while (Date.now() < waitTaEnd) {
+        const curTa = document.getElementById('aw-ed-ta');
+        if (curTa && curTa.value && curTa.value.includes('export function greet')) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
 
       const edOv = document.getElementById('aw-native-editor-overlay');
       const edRect = edOv ? edOv.getBoundingClientRect() : null;
