@@ -2,7 +2,7 @@
   "name": "agy-anchor-wheel",
   "displayName": "锚点轮盘 · AnchorWheel",
   "description": "Upgrade Antigravity's side pane with manual Markdown Plugin Preview & 13-category local file/folder/wildcard diagnostics, 3-tier stall-free video/audio review studio & AI annotation dispatch, global cross-conversation file finder, optional unified UI click motion, in-sidebar text/JSON/code editing & AI diff ledger, three organic wheel dynamic effects, hover-preview Radial Wheel, ProRes Alpha MOV/MKV streaming, zero-dep Adobe & Office/PDF/Notebook/SQLite/3D preview, Bilateral Wheel, Tab ancestor tree, Obsidian backlinks, and auto-encoding repair.",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Curelove",

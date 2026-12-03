@@ -241,6 +241,40 @@
     return `${ref} (${formatTimecode(currentSec)} · 第 ${frameNo} 帧)`;
   }
 
+  function normalizePathForCompare(p) {
+    return String(p || '').trim().replace(/\\/g, '/').toLowerCase();
+  }
+
+  function normalizeClipboardPlainText(win, rawText) {
+    const lf = String(rawText ?? '').replace(/\r\n?/g, '\n');
+    const isWinUa = /win/i.test(String(win?.navigator?.platform || win?.navigator?.userAgent || ''));
+    return isWinUa ? lf.replace(/\n/g, '\r\n') : lf;
+  }
+
+  async function writePlainTextToClipboard(win, doc, rawText) {
+    const val = normalizeClipboardPlainText(win, rawText);
+    if (!val) return false;
+    try {
+      if (win?.navigator?.clipboard?.writeText) {
+        await win.navigator.clipboard.writeText(val);
+        return true;
+      }
+    } catch {}
+    try {
+      if (doc?.body && typeof doc.execCommand === 'function') {
+        const ta = doc.createElement('textarea');
+        ta.value = val;
+        ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+        doc.body.appendChild(ta);
+        ta.select();
+        const ok = doc.execCommand('copy');
+        ta.remove();
+        return Boolean(ok);
+      }
+    } catch {}
+    return false;
+  }
+
   function buildVideoFrameQuoteText({ relPath, filePath = '', currentSec, fps = 30, videoMeta = null, capturePath = '' }) {
     const { frameNo } = formatSmpteFrame(currentSec, fps);
     const tc = formatTimecode(currentSec);
@@ -248,11 +282,14 @@
     if (videoMeta?.width && videoMeta?.height) specParts.push(`${videoMeta.width}×${videoMeta.height}`);
     if (videoMeta?.fps || fps) specParts.push(`${videoMeta?.fps || fps} fps`);
     const specSuffix = specParts.length ? `（${specParts.join(' · ')}）` : '';
-    const pathLine = filePath && filePath !== relPath ? `\n- 原文件绝对路径：\`${filePath}\`${specSuffix}` : '';
+    const samePath =
+      Boolean(filePath) && normalizePathForCompare(filePath) === normalizePathForCompare(relPath);
+    const pathLine = filePath && !samePath ? `\n- 原文件绝对路径：\`${filePath}\`${specSuffix}` : '';
+    const inlineSpec = samePath ? specSuffix : '';
     if (capturePath) {
-      return `请先使用 read_file 读取下方截图查看当前画面：\n参考 @${relPath} (${tc} · 第 ${frameNo} 帧) 当前画面 @${capturePath}${pathLine}`;
+      return `请先使用 read_file 读取下方截图查看当前画面：\n参考 @${relPath} (${tc} · 第 ${frameNo} 帧)${inlineSpec} 当前画面 @${capturePath}${pathLine}`;
     }
-    return `参考 @${relPath} (${tc} · 第 ${frameNo} 帧) 当前画面${pathLine}：`;
+    return `参考 @${relPath} (${tc} · 第 ${frameNo} 帧)${inlineSpec} 当前画面${pathLine}：`;
   }
 
   // ── Video Annotation Math: RDP Simplify, Closed Cubic Bezier, 9-Grid Locator, Hit-Test & Translate ──
@@ -635,7 +672,7 @@
       lines.push('');
     }
 
-    lines.push(`- 原${isAud ? '音频' : '视频'}文件：\`${displayPath}\`${specText}${relPath && relPath !== displayPath ? `（@${relPath}）` : ''}`);
+    lines.push(`- 原${isAud ? '音频' : '视频'}文件：\`${displayPath}\`${specText}`);
     if (captureList.length > 0) {
       lines.push('- 标注截图（同帧多批注已合并为同一张图）：');
       for (const cap of captureList) {
@@ -2347,6 +2384,7 @@
     let manualReloadNeeded = false;
     let seekingUiActive = false;
     let streamRecoverToken = 0;
+    let crossOriginDegraded = false;
 
     // Configurable media shortcuts (PotPlayer-style seek + optional keys)
     let mediaShortcutsEnabled = opts.mediaShortcutsEnabled !== false;
@@ -3894,7 +3932,7 @@
           copiedImage: copiedImg,
         });
       } else {
-        try { await win.navigator?.clipboard?.writeText?.(promptText); } catch {}
+        await writePlainTextToClipboard(win, doc, promptText);
         opts.onNotify?.(copiedImg ? '已复制截帧与引用文本，可直接粘贴给 AI' : '已复制截帧路径引用，可直接粘贴给 AI');
       }
     }
@@ -4040,7 +4078,7 @@
           copiedImage: copiedImg,
         });
       } else {
-        try { await win.navigator?.clipboard?.writeText?.(promptText); } catch {}
+        await writePlainTextToClipboard(win, doc, promptText);
         opts.onNotify?.(`已复制 ${pending.length} 条批注，可直接粘贴给 AI`);
       }
 
@@ -4071,7 +4109,7 @@
       if (typeof opts.onSendToAi === 'function') {
         await opts.onSendToAi(text, { kind: isAudio ? 'audio_time' : 'video_time' });
       } else {
-        try { await win.navigator?.clipboard?.writeText?.(text); } catch {}
+        await writePlainTextToClipboard(win, doc, text);
         opts.onNotify?.(`已复制时间码引用：${text}`);
       }
     }
@@ -5563,11 +5601,13 @@
       else stage.removeAttribute('data-aw-seeking');
     }
 
-    function showBufferPill(text, { spinner = true, showRetry = false } = {}) {
+    function showBufferPill(text, { spinner = true, showRetry = false, title = '' } = {}) {
       const pill = hostEl.querySelector('.aw-media-buffer-pill');
       if (!pill) return;
       pill.hidden = false;
       pill.setAttribute('data-interactive', showRetry ? '1' : '0');
+      if (title) pill.title = String(title);
+      else pill.removeAttribute('title');
       pill.innerHTML = `${spinner ? '<span class="aw-media-buffer-pill-spin" aria-hidden="true"></span>' : ''}<span>${esc(text || (isAudio ? '正在缓冲音频…' : '正在定位画面…'))}</span>${showRetry ? '<button type="button" class="aw-media-buffer-retry" data-aw-media-reload="1">重试加载</button>' : ''}`;
       if (showRetry) {
         pill.querySelector('[data-aw-media-reload="1"]')?.addEventListener('click', (e) => {
@@ -5712,6 +5752,90 @@
       }, 450);
     }
 
+    async function probeStreamDiagnostics(streamUrl, { reason = '', errCode = 0, errMsg = '' } = {}) {
+      let streamHost = '';
+      try {
+        streamHost = new URL(streamUrl, win?.location?.href || 'http://127.0.0.1').host;
+      } catch {}
+      let httpProbe = 'skipped';
+      let pillText = '媒体流暂时无法连接';
+      if (streamUrl && typeof win?.fetch === 'function') {
+        const ac = typeof win.AbortController === 'function' ? new win.AbortController() : null;
+        const tm = ac ? setTimeout(() => { try { ac.abort(); } catch {} }, 2500) : null;
+        try {
+          const resp = await win.fetch(streamUrl, {
+            method: 'HEAD',
+            cache: 'no-store',
+            ...(ac ? { signal: ac.signal } : {}),
+          });
+          httpProbe = `head_${resp.status}`;
+          if (resp.status === 403) {
+            pillText = '媒体流鉴权或跨域受限（HTTP 403）';
+          } else if (resp.status === 404) {
+            pillText = '原媒体文件未找到或已移动（HTTP 404）';
+          } else if (resp.status === 409) {
+            pillText = '媒体仍在后台准备中，请稍候重试';
+          } else if (resp.ok || resp.status === 206) {
+            pillText =
+              errCode === 4
+                ? '媒体流可达但当前解码器拒绝加载'
+                : '本地流可达但播放器解码未响应（可重启 AGY 或点重试）';
+          } else {
+            pillText = `媒体流响应异常（HTTP ${resp.status}）`;
+          }
+        } catch (fetchErr) {
+          const fMsg = String(fetchErr?.name || fetchErr?.message || 'fetch_err').slice(0, 60);
+          httpProbe = `head_err:${fMsg}`;
+          // Distinguish CORS rejection from unreachable loopback port using an opaque no-cors probe
+          try {
+            const ac2 = typeof win.AbortController === 'function' ? new win.AbortController() : null;
+            const tm2 = ac2 ? setTimeout(() => { try { ac2.abort(); } catch {} }, 2000) : null;
+            try {
+              const r2 = await win.fetch(streamUrl, {
+                method: 'HEAD',
+                mode: 'no-cors',
+                cache: 'no-store',
+                ...(ac2 ? { signal: ac2.signal } : {}),
+              });
+              if (r2) {
+                httpProbe += '|nocors_ok';
+                pillText = '本地流跨域校验受限，请点重试加载';
+              }
+            } finally {
+              if (tm2) clearTimeout(tm2);
+            }
+          } catch {
+            httpProbe += '|nocors_err';
+            pillText = '本地媒体端口暂不可达（可切换重启插件）';
+          }
+        } finally {
+          if (tm) clearTimeout(tm);
+        }
+      } else if (errCode) {
+        pillText = `媒体流暂时无法连接（错误码 ${errCode}）`;
+      }
+
+      const diag = {
+        reason: String(reason || ''),
+        path: String(curData?.path || ''),
+        readyState: Number(mediaEl?.readyState ?? -1),
+        networkState: Number(mediaEl?.networkState ?? -1),
+        errorCode: Number(errCode || mediaEl?.error?.code || 0),
+        errorMessage: String(errMsg || mediaEl?.error?.message || ''),
+        httpProbe,
+        crossOriginDegraded,
+        origin: String(win?.location?.origin || ''),
+        streamHost,
+      };
+      if (typeof opts.onLogMediaDiag === 'function') {
+        try {
+          void Promise.resolve(opts.onLogMediaDiag(diag)).catch(() => {});
+        } catch {}
+      }
+      const detailTip = `诊断信息：reason=${diag.reason} | http=${diag.httpProbe} | rs=${diag.readyState} | ns=${diag.networkState} | err=${diag.errorCode}${diag.errorMessage ? ` (${diag.errorMessage})` : ''} | corsOff=${diag.crossOriginDegraded ? '1' : '0'}`;
+      return { pillText, detailTip, diag };
+    }
+
     async function recoverStalledMediaStream(reason = 'stall', { resetAttempts = false, forcePlay = false } = {}) {
       if (disposed || !mediaEl || !hasRecoverableHttpStream()) return false;
       if (recoveryInFlight) return false;
@@ -5773,6 +5897,16 @@
         return false;
       }
 
+      // On 2nd recovery attempt (or after a media_error), drop `crossorigin="anonymous"` so any
+      // Electron cross-origin / CORS restriction immediately falls back to plain no-CORS streaming.
+      if ((autoRecoveryAttempts >= 2 || reason === 'media_error') && mediaEl.hasAttribute('crossorigin')) {
+        try {
+          mediaEl.removeAttribute('crossorigin');
+          mediaEl.crossOrigin = null;
+          crossOriginDegraded = true;
+        } catch {}
+      }
+
       const bustedUrl = appendStreamCacheBuster(freshSrc, ++streamReloadSeq);
       try { mediaEl.pause(); } catch {}
       syncPlayBtnUi();
@@ -5782,6 +5916,8 @@
       mediaEl.loop = loopEnabled;
       gainEngine.setGain(gainEngine.getGain(), mediaEl);
 
+      let loadErrCode = 0;
+      let loadErrMsg = '';
       await new Promise((resolve) => {
         let settled = false;
         const finish = () => {
@@ -5796,7 +5932,11 @@
           resolve();
         };
         const onMeta = () => finish();
-        const onErr = () => finish();
+        const onErr = () => {
+          loadErrCode = Number(mediaEl?.error?.code || 0);
+          loadErrMsg = String(mediaEl?.error?.message || '');
+          finish();
+        };
         const metaTimer = setTimeout(finish, Math.max(5000, stallWatchdogMs + 2000));
         if (mediaEl.readyState >= 1) {
           finish();
@@ -5816,6 +5956,15 @@
         if (autoRecoveryAttempts >= 2) {
           manualReloadNeeded = true;
           showBufferPill('媒体流暂时无法连接', { spinner: false, showRetry: true });
+          void probeStreamDiagnostics(freshSrc, {
+            reason: `${reason}_attempt${autoRecoveryAttempts}`,
+            errCode: loadErrCode,
+            errMsg: loadErrMsg,
+          }).then(({ pillText, detailTip }) => {
+            if (!disposed && manualReloadNeeded && mediaEl && mediaEl.readyState < 1) {
+              showBufferPill(pillText, { spinner: false, showRetry: true, title: detailTip });
+            }
+          });
         } else {
           armSeekWatchdog(targetSec, Math.max(stallWatchdogMs, 4000));
         }
@@ -8446,6 +8595,7 @@
       lastSeekTargetSec = null;
       recoveryAnchorSec = null;
       streamRecoverToken += 1;
+      crossOriginDegraded = false;
       activeQuality = normalizeQuality(d.quality || activeQuality);
       gainEngine.resetElement();
       closeAllMediaPopovers({ immediate: true, includeAttachedScrub: true, includeDetachedScrub: true });
@@ -8881,6 +9031,21 @@
             void recoverStalledMediaStream('media_error');
             return;
           }
+          // Before giving up on initial load, if `crossorigin="anonymous"` was active, retry once without
+          // CORS mode (handles Electron cross-origin media rejection while preserving playback).
+          if (!hadLoadedOnce && !crossOriginDegraded && hasRecoverableHttpStream() && mediaEl.hasAttribute('crossorigin')) {
+            crossOriginDegraded = true;
+            const curSrc = String(curData?.streamUrl || curData?.relStreamUrl || mediaEl.currentSrc || mediaEl.src || '');
+            if (curSrc) {
+              try {
+                mediaEl.removeAttribute('crossorigin');
+                mediaEl.crossOrigin = null;
+                mediaEl.src = appendStreamCacheBuster(curSrc, ++streamReloadSeq);
+                mediaEl.load();
+                return;
+              } catch {}
+            }
+          }
           // Even before initial playback loads, if sidecar rotated its mediaToken or restarted,
           // check once via onPollVideoReady whether a fresh streamUrl is available before giving up.
           if (!hadLoadedOnce && hasRecoverableHttpStream() && autoRecoveryAttempts < 1 && typeof opts.onPollVideoReady === 'function' && curData?.path) {
@@ -8904,7 +9069,19 @@
               if (disposed || !mediaEl) return;
               clearAllMediaWatchdogs();
               const code = mediaEl?.error?.code;
-              const hint = !d.ffmpegAvailable
+              const errMsg = mediaEl?.error?.message || '';
+              const diagRes = await probeStreamDiagnostics(curSrcBefore, {
+                reason: 'initial_media_error',
+                errCode: code,
+                errMsg,
+              });
+              if (disposed) return;
+              const isTransportDiag =
+                diagRes?.diag?.httpProbe &&
+                !/^(skipped|head_200|head_206)$/.test(diagRes.diag.httpProbe);
+              const hint = isTransportDiag
+                ? `${diagRes.pillText}（${diagRes.diag.httpProbe}）`
+                : !d.ffmpegAvailable
                 ? '本机未检测到 ffmpeg，无法自动转码该编码格式；可安装 ffmpeg 或使用系统播放器打开。'
                 : code === 4
                 ? `当前${isAudio ? '音频' : '视频'}编码或容器不受内置解码器支持，请使用系统播放器打开。`
@@ -8915,12 +9092,27 @@
           }
           clearAllMediaWatchdogs();
           const code = mediaEl?.error?.code;
-          const hint = !d.ffmpegAvailable
-            ? '本机未检测到 ffmpeg，无法自动转码该编码格式；可安装 ffmpeg 或使用系统播放器打开。'
-            : code === 4
-            ? `当前${isAudio ? '音频' : '视频'}编码或容器不受内置解码器支持，请使用系统播放器打开。`
-            : `${isAudio ? '音频' : '视频'}流加载失败，请重试或使用系统播放器打开。`;
-          void tryBlobFallbackOrError(hint);
+          const errMsg = mediaEl?.error?.message || '';
+          const failSrc = String(mediaEl.currentSrc || mediaEl.src || curData?.streamUrl || curData?.relStreamUrl || '');
+          void (async () => {
+            const diagRes = await probeStreamDiagnostics(failSrc, {
+              reason: 'terminal_media_error',
+              errCode: code,
+              errMsg,
+            });
+            if (disposed) return;
+            const isTransportDiag =
+              diagRes?.diag?.httpProbe &&
+              !/^(skipped|head_200|head_206)$/.test(diagRes.diag.httpProbe);
+            const hint = isTransportDiag
+              ? `${diagRes.pillText}（${diagRes.diag.httpProbe}）`
+              : !d.ffmpegAvailable
+              ? '本机未检测到 ffmpeg，无法自动转码该编码格式；可安装 ffmpeg 或使用系统播放器打开。'
+              : code === 4
+              ? `当前${isAudio ? '音频' : '视频'}编码或容器不受内置解码器支持，请使用系统播放器打开。`
+              : `${isAudio ? '音频' : '视频'}流加载失败，请重试或使用系统播放器打开。`;
+            void tryBlobFallbackOrError(hint);
+          })();
         });
       }
 

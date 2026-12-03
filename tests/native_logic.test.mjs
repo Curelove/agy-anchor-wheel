@@ -4080,8 +4080,10 @@ test('Mode 1 native_enhancer: Media Studio decoupled strategy, zero-double-audio
     assert.equal(res.abChipVisible, true);
     assert.equal(res.volPopoverHas200, true);
     assert.ok(
-      res.composerAfterAudioQuote.includes('audio/voice_take.wav') && res.composerAfterAudioQuote.includes(' - '),
-      `Expected audio A-B quote in composer, got: ${res.composerAfterAudioQuote}`
+      /audio[\\/]voice_take\.wav/.test(res.composerAfterAudioQuote) &&
+        res.composerAfterAudioQuote.includes(' - ') &&
+        !res.composerAfterAudioQuote.includes('（@'),
+      `Expected clean audio A-B quote without duplicate (@path) in composer, got: ${res.composerAfterAudioQuote}`
     );
     assert.equal(res.iframeRestoredAfterRaw, true);
     assert.equal(res.docxStillYieldedToCompanion, true);

@@ -838,6 +838,18 @@ export class CdpBridge {
         const quality = req.quality || this.stateStore.getSettings().mediaPreviewQuality || 'balanced';
         return this.videoService.readMediaBlob(req.path || '', { mode: req.mode || '', quality });
       }
+      case 'logMediaDiag': {
+        const clean = (v, max = 160) =>
+          String(v ?? '')
+            .replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, ' ')
+            .replace(/\?[^\s"']*/g, '?<redacted>')
+            .trim()
+            .slice(0, max);
+        console.error(
+          `[anchor-wheel:media-diag] reason=${clean(req.reason, 48)} file=${clean(path.basename(String(req.path || '')), 80)} rs=${Number(req.readyState || 0)} ns=${Number(req.networkState || 0)} err=${Number(req.errorCode || 0)} errMsg="${clean(req.errorMessage, 120)}" http=${clean(req.httpProbe, 64)} corsOff=${Boolean(req.crossOriginDegraded)} origin=${clean(req.origin, 80)} host=${clean(req.streamHost, 64)}`
+        );
+        return { ok: true };
+      }
       case 'loadMediaAnnotations':
         if (!this.annotationStore) return { ok: false, error: 'Annotation store unavailable' };
         return this.annotationStore.loadForFile(req.path || '', { mediaKind: req.mediaKind || '' });

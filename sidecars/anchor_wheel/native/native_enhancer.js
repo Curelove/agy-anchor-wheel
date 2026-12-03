@@ -56,6 +56,11 @@
   let editorRenderSeq = 0;
   let docOverlayDismissedKey = '';
   let docOverlayManualForceKey = '';
+  const stickyMdPreviewKeys = new Set();
+  const docScrollMemory = new Map();
+  const mdSnapshotCache = new Map();
+  let docScrollListenerCleanup = null;
+  let pendingSkipScrollRestoreKey = '';
   let docRenderSeq = 0;
   let docViewerInstance = null;
   let lastRenderedDocKey = '';
@@ -921,8 +926,11 @@
     return fb;
   }
 
+  function getTheme() {
+    return settings?.theme || 'auto';
+  }
+
   function ensureSharedInstances() {
-    const getTheme = () => settings?.theme || 'auto';
     const getDynamicCfg = () =>
       W.AnchorWheelSoundwave?.resolveWheelDynamicConfig
         ? W.AnchorWheelSoundwave.resolveWheelDynamicConfig(settings)
@@ -1661,13 +1669,76 @@
     if (res.ok && res.session) session = res.session;
   }
 
-  async function pushCurrentScroll() {
-    const sc = findScrollContainer(getRightPaneColumn());
-    if (sc && activeFilePath) {
-      if (localHistory.index >= 0 && localHistory.entries[localHistory.index]) {
-        localHistory.entries[localHistory.index].scrollTop = sc.scrollTop;
+  function saveFileScrollTop(filePathOrKey, top) {
+    const key = normKey(filePathOrKey);
+    const val = Math.max(0, Math.round(Number(top)));
+    if (!key || !Number.isFinite(val)) return;
+    if (docScrollMemory.has(key)) docScrollMemory.delete(key);
+    docScrollMemory.set(key, val);
+    while (docScrollMemory.size > 80) {
+      const oldest = docScrollMemory.keys().next().value;
+      if (oldest === undefined) break;
+      docScrollMemory.delete(oldest);
+    }
+  }
+
+  function getSavedFileScrollTop(filePathOrKey) {
+    const key = normKey(filePathOrKey);
+    if (!key) return 0;
+    if (docScrollMemory.has(key)) {
+      return Number(docScrollMemory.get(key) || 0);
+    }
+    const hist = getEffectiveHistory();
+    if (Array.isArray(hist?.entries)) {
+      for (let i = hist.entries.length - 1; i >= 0; i--) {
+        const e = hist.entries[i];
+        if (e?.path && normKey(e.path) === key && Number(e.scrollTop || 0) > 0) {
+          return Math.round(Number(e.scrollTop));
+        }
       }
-      await callRpc('sessionOp', { op: 'history', historyAction: 'updateScroll', scrollTop: sc.scrollTop });
+    }
+    return 0;
+  }
+
+  function computeMdRefSignature(refMap) {
+    if (!refMap || typeof refMap !== 'object') return '';
+    const keys = Object.keys(refMap).sort();
+    const parts = [];
+    for (const k of keys) {
+      const r = refMap[k];
+      parts.push(
+        `${k}|${r?.category || ''}|${r?.openable ? '1' : '0'}|${r?.resolvedPath || ''}|${r?.matchedFiles?.length || 0}|${r?.candidates?.length || 0}`
+      );
+    }
+    return parts.join(';');
+  }
+
+  function rememberMdSnapshot(fileKey, data) {
+    if (!fileKey || !data || data.format !== 'markdown') return;
+    if (mdSnapshotCache.has(fileKey)) mdSnapshotCache.delete(fileKey);
+    mdSnapshotCache.set(fileKey, {
+      data,
+      refSig: computeMdRefSignature(data.refMap),
+      savedAt: Date.now(),
+    });
+    while (mdSnapshotCache.size > 24) {
+      const oldest = mdSnapshotCache.keys().next().value;
+      if (oldest === undefined) break;
+      mdSnapshotCache.delete(oldest);
+    }
+  }
+
+  async function pushCurrentScroll() {
+    const sc = docViewerInstance?.getScrollEl?.() || findScrollContainer(getRightPaneColumn());
+    if (sc && activeFilePath) {
+      const top = Math.max(0, Math.round(Number(sc.scrollTop || 0)));
+      if (top > 0 || (sc.offsetParent !== null && sc.scrollHeight > sc.clientHeight)) {
+        saveFileScrollTop(activeFilePath, top);
+      }
+      if (localHistory.index >= 0 && localHistory.entries[localHistory.index]) {
+        localHistory.entries[localHistory.index].scrollTop = top;
+      }
+      await callRpc('sessionOp', { op: 'history', historyAction: 'updateScroll', scrollTop: top });
     }
   }
 
@@ -1694,6 +1765,9 @@
     }
 
     if (targetEntry?.path) {
+      if (!isSameFilePath(targetEntry.path, activeFilePath) || Boolean(targetEntry.isDirectory) !== activeIsDirectory) {
+        teardownActiveFileOverlaysForSwitch();
+      }
       activeFilePath = targetEntry.path;
       activeIsDirectory = Boolean(targetEntry.isDirectory);
       openPathInNativeTab(targetEntry.path, { isDirectory: activeIsDirectory });
@@ -1826,8 +1900,14 @@
     return false;
   }
 
+  function normalizeClipboardPlainText(rawText) {
+    const lf = String(rawText ?? '').replace(/\r\n?/g, '\n');
+    const isWinUa = /win/i.test(String(W?.navigator?.platform || W?.navigator?.userAgent || ''));
+    return isWinUa ? lf.replace(/\n/g, '\r\n') : lf;
+  }
+
   async function copyTextToClipboardUi(text, successMsg = '已复制内容') {
-    const val = String(text ?? '');
+    const val = normalizeClipboardPlainText(text);
     if (!val) return false;
     try {
       if (W.navigator?.clipboard?.writeText) {
@@ -1868,7 +1948,7 @@
   }
 
   function insertTextIntoHostChatComposer(snippet) {
-    const text = String(snippet || '');
+    const text = String(snippet || '').replace(/\r\n?/g, '\n');
     if (!text) return false;
     const ce =
       D.querySelector('[data-testid="agent-input-box"] [contenteditable="true"]') ||
@@ -1922,6 +2002,9 @@
           range.collapse(false);
           sel.removeAllRanges();
           sel.addRange(range);
+          try {
+            D.dispatchEvent(new W.Event('selectionchange'));
+          } catch {}
         }
       } catch {}
     };
@@ -1929,32 +2012,76 @@
     const targetContainer = resolveAppendContainer();
     placeCaretAtEnd(targetContainer);
 
+    const beforeLen = existing.length;
+    const beforeHtml = String(ce.innerHTML || '');
+    const hasDomMutated = () =>
+      String(ce.textContent || '').length !== beforeLen || String(ce.innerHTML || '') !== beforeHtml;
+
+    // 1. Primary path for rich-text (Lexical / Slate / ProseMirror) composers:
+    //    Dispatch a pure `text/plain` ClipboardEvent('paste') so the editor splits `\n` into real
+    //    paragraphs/line-breaks cleanly instead of flattening multi-line text onto a single line.
+    //    If the editor calls preventDefault() or mutates DOM, STOP immediately (never double-insert!).
+    try {
+      if (typeof W.ClipboardEvent === 'function' && typeof W.DataTransfer === 'function') {
+        const dt = new W.DataTransfer();
+        dt.setData('text/plain', payload);
+        const pasteEv = new W.ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        ce.dispatchEvent(pasteEv);
+        if (pasteEv.defaultPrevented || hasDomMutated()) {
+          return true;
+        }
+      }
+    } catch {}
+
+    // 2. Fallback for bare contenteditable without an `onPaste` handler:
+    //    Insert line-by-line via `insertText` + `insertLineBreak` (never pass raw `\n` to a single `insertText`).
     let inserted = false;
     try {
       if (typeof D.execCommand === 'function') {
-        const beforeLen = existing.length;
-        const ok = D.execCommand('insertText', false, payload);
+        const lines = payload.split('\n');
+        let anyExecOk = false;
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i]) {
+            if (D.execCommand('insertText', false, lines[i])) anyExecOk = true;
+          }
+          if (i < lines.length - 1) {
+            const brOk = D.execCommand('insertLineBreak') || D.execCommand('insertHTML', false, '<br>');
+            if (brOk) anyExecOk = true;
+          }
+        }
         const afterText = String(ce.textContent || '');
         const afterPills = Array.from(ce.querySelectorAll?.(pillSelector) || []);
         const pillsIntact =
           beforePills.length === 0 ||
           (afterPills.length >= beforePills.length &&
             beforePillTexts.every((t, idx) => String(afterPills[idx]?.textContent || '') === t));
-        if (ok && afterText.length > beforeLen && pillsIntact) {
+        // Anti-duplication guard: if DOM mutated at all, never append a second fallback copy!
+        if (hasDomMutated() || (anyExecOk && afterText.length > beforeLen && pillsIntact)) {
           inserted = true;
         }
       }
     } catch {}
 
-    if (!inserted) {
-      // Lossless DOM fallback: NEVER overwrite ce.textContent, append text node to preserve pills & formatting
+    if (!inserted && !hasDomMutated()) {
+      // 3. Lossless DOM fallback (only when Steps 1 & 2 left DOM completely untouched):
+      //    Preserve line breaks via explicit `<br>` elements without touching existing pills.
       const appendHost = resolveAppendContainer();
-      appendHost.appendChild(D.createTextNode(payload));
+      const frag = D.createDocumentFragment();
+      const lines = payload.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i]) frag.appendChild(D.createTextNode(lines[i]));
+        if (i < lines.length - 1) frag.appendChild(D.createElement('br'));
+      }
+      appendHost.appendChild(frag);
       placeCaretAtEnd(appendHost);
       try {
         const EvCtor = W.InputEvent || W.Event;
         if (typeof EvCtor === 'function') {
-          ce.dispatchEvent(new EvCtor('input', { bubbles: true, cancelable: false, data: payload, inputType: 'insertText' }));
+          ce.dispatchEvent(new EvCtor('input', { bubbles: true, cancelable: false, data: payload, inputType: 'insertFromPaste' }));
         }
       } catch {}
     }
@@ -2157,7 +2284,7 @@
   }
 
   async function copyPathToClipboard(text, label = '') {
-    const val = String(text || '');
+    const val = normalizeClipboardPlainText(text);
     if (!val) return false;
     try {
       if (W.navigator?.clipboard?.writeText) {
@@ -2819,9 +2946,7 @@
         const codeText = copyBtn.closest('.aw-md-codewrap, .aw-code-block')?.querySelector('pre code, pre')?.textContent || '';
         if (codeText) {
           void (async () => {
-            try {
-              if (W.navigator?.clipboard?.writeText) await W.navigator.clipboard.writeText(codeText);
-            } catch {}
+            await copyTextToClipboardUi(codeText, '');
             const prevTxt = copyBtn.textContent;
             copyBtn.textContent = '已复制';
             showToast('代码已复制');
@@ -3349,6 +3474,20 @@
     docRenderSeq++;
     clearTimeout(docProbeTimer);
     docProbeTimer = null;
+    const prevTargetKey = docOverlayTargetKey;
+    try {
+      const curSc = docViewerInstance?.getScrollEl?.();
+      if (
+        prevTargetKey &&
+        curSc &&
+        curSc.isConnected &&
+        (curSc.scrollTop > 0 || (curSc.offsetParent !== null && curSc.scrollHeight > curSc.clientHeight))
+      ) {
+        saveFileScrollTop(prevTargetKey, curSc.scrollTop);
+      }
+    } catch {}
+    try { docScrollListenerCleanup?.(); } catch {}
+    docScrollListenerCleanup = null;
     try { W.AnchorWheelDocViewer?.closeActiveRefDiagnosticPopover?.(); } catch {}
     try { docViewerInstance?.destroy?.(); } catch {}
     docViewerInstance = null;
@@ -3358,13 +3497,36 @@
     }
     docOverlayVisible = false;
     docOverlayTargetKey = '';
-    if (dismiss && activeFilePath) {
-      docOverlayDismissedKey = normKey(activeFilePath);
+    if (dismiss) {
+      const k = activeFilePath ? normKey(activeFilePath) : prevTargetKey;
+      if (k) {
+        docOverlayDismissedKey = k;
+        stickyMdPreviewKeys.delete(k);
+      }
+      if (prevTargetKey) stickyMdPreviewKeys.delete(prevTargetKey);
       docOverlayManualForceKey = '';
     }
     if (!encodingOverlayVisible) {
       restoreNativeContentSiblings(getContentContainer(getRightPaneColumn()));
     }
+  }
+
+  function teardownActiveFileOverlaysForSwitch() {
+    if (editorInstance?.isDirty?.()) void editorInstance.flushIfValid?.();
+    closeEditorOverlay({ restoreSiblings: true });
+    const oldOv = D.getElementById(OVERLAY_ID);
+    if (oldOv) void toggleEncodingRepairOverlay('');
+    closeDocOverlay({ dismiss: false });
+    docOverlayDismissedKey = '';
+    docOverlayManualForceKey = '';
+    lastRenderedDocKey = '';
+    lastRenderedDocData = null;
+    activeVideoCompatKey = '';
+    activeVideoCompat = null;
+    lastHostPreviewState = 'unknown';
+    docProbeCount = 0;
+    clearTimeout(docProbeTimer);
+    docProbeTimer = null;
   }
 
   async function openDocOverlay({ force = false } = {}) {
@@ -3379,6 +3541,9 @@
     if (force) {
       docOverlayDismissedKey = '';
       docOverlayManualForceKey = targetKey;
+      if (meta.optionalMarkdown && targetKey) {
+        stickyMdPreviewKeys.add(targetKey);
+      }
     }
 
     // Ensure encoding overlay isn't simultaneously active
@@ -3409,52 +3574,71 @@
     const hadPriorSameKey = lastRenderedDocKey === targetKey && Boolean(lastRenderedDocData);
     const mediaTarget = isMediaMeta(meta);
     const mdTarget = Boolean(meta.optionalMarkdown);
-    if (!hadPriorSameKey || mdTarget) {
-      const loadingPrefix = meta.isAudio
-        ? '正在加载音频插件预览'
-        : meta.isVideo
-        ? '正在准备视频插件预览'
-        : mdTarget
-        ? '正在加载 Markdown 插件预览'
-        : '正在加载插件预览';
-      host.innerHTML = `<div class="aw-doc-loading-card">${loadingPrefix} ${S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath)} ...</div>`;
-    }
-    const rpcAction = meta.isAudio ? 'prepareMedia' : meta.isVideo ? 'prepareVideo' : 'renderDocument';
-    const mediaQualityPref = settings.mediaPreviewQuality || 'balanced';
-    const rpcPayload = mdTarget
-      ? { path: targetPath, workspaceRoots: discoverWorkspaceRoots(discoverHostBridge().reduxStore) }
-      : mediaTarget
-      ? { path: targetPath, quality: mediaQualityPref }
-      : { path: targetPath };
-    let res = await callRpc(rpcAction, rpcPayload, 18000);
-    if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
-      return false;
-    }
-    if (!res || (!res.ok && (res.offline || res.timeout))) {
-      if (!hadPriorSameKey || mdTarget) {
-        const safeName = S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath);
-        const retryHint = res?.offline
-          ? `正在重新连接后台服务，自动重试 ${safeName} ...`
-          : `后台服务响应较慢，正在自动重试 ${safeName} ...`;
-        host.innerHTML = `<div class="aw-doc-loading-card">${retryHint}</div>`;
+    const skipRestore = Boolean(pendingSkipScrollRestoreKey && pendingSkipScrollRestoreKey === targetKey);
+    if (skipRestore) pendingSkipScrollRestoreKey = '';
+    const initialSavedScrollTop = skipRestore ? 0 : getSavedFileScrollTop(targetKey);
+    const cachedMdSnap = mdTarget ? mdSnapshotCache.get(targetKey) || null : null;
+
+    const bindAndRestoreViewerScroll = (sc, restoreTop) => {
+      try { docScrollListenerCleanup?.(); } catch {}
+      docScrollListenerCleanup = null;
+      if (!sc || mediaTarget) return;
+      let userScrolled = false;
+      let restoreTimer = null;
+      let restoreRaf = 0;
+      let ignoreProgrammaticUntil = 0;
+      const onUserIntent = () => {
+        userScrolled = true;
+      };
+      const onUserScroll = () => {
+        if (destroyed || !docOverlayVisible || docOverlayTargetKey !== targetKey) return;
+        const curTop = Math.max(0, Math.round(Number(sc.scrollTop || 0)));
+        if (Date.now() > ignoreProgrammaticUntil || Math.abs(curTop - restoreTop) > 2) {
+          userScrolled = true;
+        }
+        saveFileScrollTop(targetKey, curTop);
+      };
+      sc.addEventListener('wheel', onUserIntent, { passive: true });
+      sc.addEventListener('pointerdown', onUserIntent, { passive: true });
+      sc.addEventListener('scroll', onUserScroll, { passive: true });
+      const applyScroll = () => {
+        if (destroyed || userScrolled || !docOverlayVisible || docOverlayTargetKey !== targetKey || !sc.isConnected) return;
+        ignoreProgrammaticUntil = Date.now() + 100;
+        try {
+          sc.scrollTop = restoreTop;
+        } catch {}
+      };
+      if (restoreTop > 0) {
+        applyScroll();
+        if (typeof W.requestAnimationFrame === 'function') {
+          restoreRaf = W.requestAnimationFrame(() => {
+            restoreRaf = 0;
+            applyScroll();
+          });
+        }
+        restoreTimer = setTimeout(() => {
+          restoreTimer = null;
+          if (!userScrolled && Math.abs((sc.scrollTop || 0) - restoreTop) > 2) {
+            applyScroll();
+          }
+        }, 65);
       }
-      await new Promise((resolve) => setTimeout(resolve, res?.offline ? 350 : 120));
-      if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
-        return false;
-      }
-      res = await callRpc(rpcAction, rpcPayload, 22000);
-      if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
-        return false;
-      }
-    }
-    if (!res || !res.ok) {
-      const rawErr = String(res?.error || '');
-      const isTransientBackend = Boolean(res?.offline || res?.timeout);
-      const friendlyErr = /Unknown action/i.test(rawErr)
-        ? '插件后端刚完成本地更新，请在左侧插件管理面板将「锚点轮盘」关闭再开启一次即可启用新功能。'
-        : isTransientBackend
-        ? '插件后台服务暂时无响应或正在重连，请点击下方「重试」或切回官方预览。'
-        : rawErr || '格式暂不支持或文件受加密保护';
+      docScrollListenerCleanup = () => {
+        if (restoreRaf && typeof W.cancelAnimationFrame === 'function') {
+          try { W.cancelAnimationFrame(restoreRaf); } catch {}
+          restoreRaf = 0;
+        }
+        if (restoreTimer) {
+          clearTimeout(restoreTimer);
+          restoreTimer = null;
+        }
+        try { sc.removeEventListener('wheel', onUserIntent); } catch {}
+        try { sc.removeEventListener('pointerdown', onUserIntent); } catch {}
+        try { sc.removeEventListener('scroll', onUserScroll); } catch {}
+      };
+    };
+
+    const renderDocErrorCard = (friendlyErr) => {
       host.innerHTML = `
         <div class="aw-doc-loading-card">
           <div style="margin-bottom:10px;color:var(--aw-fg);font-weight:600">无法在侧边栏直接渲染此文件</div>
@@ -3479,210 +3663,308 @@
         renderStrip();
       });
       renderStrip();
+    };
+
+    const mountViewerPayload = (docData, restoreTop) => {
+      lastRenderedDocKey = targetKey;
+      lastRenderedDocData = docData;
+      try {
+        const mdPreviewCtrl =
+          mdTarget && S?.createPreviewController
+            ? S.createPreviewController({
+                document: D,
+                mountRoot: getPortalRoot(),
+                fetchPreview,
+                getTheme,
+                isEnabled: () => settings.hoverPreviewEnabled !== false,
+                getDelayMs: () => settings.hoverPreviewDelayMs ?? 250,
+                getAnimated: () => settings.videoPreviewAnimated !== false,
+                isOwnerOpen: () => Boolean(docOverlayVisible && docOverlayTargetKey === targetKey),
+              })
+            : null;
+
+        try { docScrollListenerCleanup?.(); } catch {}
+        docScrollListenerCleanup = null;
+        try { docViewerInstance?.destroy?.(); } catch {}
+        docViewerInstance = W.AnchorWheelDocViewer.mountDocumentViewer(host, docData, {
+          paperMode: Boolean(settings.richDocPaperMode),
+          compactChrome: Boolean(hasNativeHeader),
+          rawLabel: meta.optionalTable ? '源码视图' : '官方预览',
+          portalRoot: getPortalRoot(),
+          previewCtrl: mdPreviewCtrl,
+          onResolveMdRef: mdTarget
+            ? (payload) =>
+                callRpc(
+                  'resolveMdRef',
+                  {
+                    ...payload,
+                    workspaceRoots: discoverWorkspaceRoots(discoverHostBridge().reduxStore),
+                  },
+                  6000
+                )
+            : null,
+          onOpenLocalRef: mdTarget
+            ? (refInfo, actOpts) =>
+                void handleLinkActivation(
+                  {
+                    path: refInfo.resolvedPath,
+                    title: refInfo.label || baseName(refInfo.resolvedPath),
+                    lineStart: refInfo.lineStart || null,
+                    isDirectory: Boolean(refInfo.isDirectory),
+                  },
+                  { background: Boolean(actOpts?.background) }
+                )
+            : null,
+          onRevealPath: mdTarget ? (p, rOpts) => void revealPathInExplorer(p, rOpts || {}) : null,
+          onSearchFileName: mdTarget ? (name) => openFileFinderModal({ query: name, category: 'all' }) : null,
+          onStartDragLocalRef: mdTarget ? (payload) => { dragPayload = payload; } : null,
+          getDisplayPath: (p) => computeDisplayRelativePath(p),
+          getTabHotkey: () => settings.tabCustomHotkey || 'Tab',
+          mediaAlwaysPlugin: (settings.mediaPreviewStrategy || 'auto_yield') === 'always_plugin',
+          onToggleMediaAlwaysPlugin: mediaTarget
+            ? (nextAlways) => {
+                const nextStrat = nextAlways ? 'always_plugin' : 'auto_yield';
+                settings = { ...settings, mediaPreviewStrategy: nextStrat };
+                void callRpc('updateSettings', { settings: { mediaPreviewStrategy: nextStrat } });
+                showToast(
+                  nextAlways
+                    ? '已设为以后打开音视频始终默认进入插件预览'
+                    : '已切换为音视频官方优先模式'
+                );
+              }
+            : null,
+          onTogglePaperMode: (nextPaper) => {
+            settings = { ...settings, richDocPaperMode: Boolean(nextPaper) };
+            void callRpc('updateSettings', { settings: { richDocPaperMode: Boolean(nextPaper) } });
+          },
+          onRequestHiRes: (p) => callRpc('renderSlidesHiRes', { path: p || targetPath }, 32000),
+          mediaPreviewQuality: settings.mediaPreviewQuality || 'balanced',
+          onSwitchMediaQuality: mediaTarget
+            ? (p, q) => callRpc(meta.isAudio ? 'prepareMedia' : 'prepareVideo', { path: p || targetPath, quality: q }, 15000)
+            : null,
+          onSaveDefaultMediaQuality: mediaTarget
+            ? (q) => {
+                settings = { ...settings, mediaPreviewQuality: q };
+                void callRpc('updateSettings', { settings: { mediaPreviewQuality: q } });
+                const lbl = q === 'fast' ? '极速流畅' : q === 'high' ? '原画高保真' : '均衡标准';
+                showToast(`已将「${lbl}」设为全局默认音视频预览画质`);
+              }
+            : null,
+          onPollVideoReady: mediaTarget
+            ? (p, qOpts) =>
+                callRpc(
+                  meta.isAudio ? 'prepareMedia' : 'prepareVideo',
+                  { path: p || targetPath, quality: qOpts?.quality || settings.mediaPreviewQuality || 'balanced' },
+                  12000
+                )
+            : null,
+          onReadMediaBlob: mediaTarget
+            ? (p, mode) =>
+                callRpc(
+                  'readMediaBlob',
+                  { path: p || targetPath, mode: mode || '', quality: settings.mediaPreviewQuality || 'balanced' },
+                  15000
+                )
+            : null,
+          onFetchWaveform: mediaTarget
+            ? (p, qOpts) =>
+                callRpc(
+                  'getMediaWaveform',
+                  { path: p || targetPath, quality: qOpts?.quality || settings.mediaPreviewQuality || 'balanced' },
+                  25000
+                )
+            : null,
+          onFetchVideoSprite: meta.isVideo
+            ? (p, qOpts) =>
+                callRpc(
+                  'getVideoSprite',
+                  { path: p || targetPath, quality: qOpts?.quality || settings.mediaPreviewQuality || 'balanced' },
+                  25000
+                )
+            : null,
+          onCaptureVideoFrame: meta.isVideo
+            ? (payload) => callRpc('captureVideoFrame', payload, 15000)
+            : null,
+          onLogMediaDiag: mediaTarget
+            ? (payload) => callRpc('logMediaDiag', payload, 4000)
+            : null,
+          onLoadAnnotations: mediaTarget
+            ? (p, kind) => callRpc('loadMediaAnnotations', { path: p || targetPath, mediaKind: kind || (meta.isAudio ? 'audio' : 'video') }, 8000)
+            : null,
+          onSaveAnnotations: mediaTarget
+            ? (payload) => callRpc('saveMediaAnnotations', payload, 8000)
+            : null,
+          onListAnnotations: mediaTarget
+            ? () => callRpc('listMediaAnnotations', { checkExists: true }, 8000)
+            : null,
+          onRelinkAnnotations: mediaTarget
+            ? (payload) => callRpc('relinkMediaAnnotations', payload, 8000)
+            : null,
+          onDeleteAnnotations: mediaTarget
+            ? (recordId) => callRpc('deleteMediaAnnotations', { recordId }, 8000)
+            : null,
+          onUpdateFullscreenPrefs: meta.isVideo
+            ? (patch) => {
+                settings = { ...settings, ...patch };
+                void callRpc('updateSettings', { settings: patch });
+              }
+            : null,
+          videoWheelZoomEnabled: settings.videoWheelZoomEnabled !== false,
+          videoFullscreenControlMode: settings.videoFullscreenControlMode === 'side_strip' ? 'side_strip' : 'bottom_bar',
+          videoFullscreenStripPinned: Boolean(settings.videoFullscreenStripPinned),
+          videoFullscreenStripSide: resolveFsSideSetting(settings),
+          videoFullscreenStripOffset: settings.videoFullscreenStripOffset ?? 0.5,
+          videoFullscreenToolbarCollapsed: Boolean(settings.videoFullscreenToolbarCollapsed),
+          videoFullscreenStripOpacity: settings.videoFullscreenStripOpacity ?? 0.92,
+          videoFullscreenScrubState: settings.videoFullscreenScrubState || null,
+          videoFullscreenAnnotPanelLayout: settings.videoFullscreenAnnotPanelLayout || null,
+          mediaShortcutsEnabled: settings.mediaShortcutsEnabled !== false,
+          mediaPlayPauseHotkey:
+            settings.mediaPlayPauseHotkey !== undefined ? settings.mediaPlayPauseHotkey : 'Space',
+          mediaAuxShortcutsEnabled: settings.mediaAuxShortcutsEnabled !== false,
+          mediaSeekBackHotkey: settings.mediaSeekBackHotkey !== undefined ? settings.mediaSeekBackHotkey : 'ArrowLeft',
+          mediaSeekFwdHotkey: settings.mediaSeekFwdHotkey !== undefined ? settings.mediaSeekFwdHotkey : 'ArrowRight',
+          mediaSeekUnit: settings.mediaSeekUnit === 'seconds' ? 'seconds' : 'frames',
+          mediaSeekStepBase: settings.mediaSeekStepBase ?? 5,
+          mediaSeekStepShift: settings.mediaSeekStepShift ?? 1,
+          mediaSeekStepCtrl: settings.mediaSeekStepCtrl ?? 30,
+          mediaSeekStepAlt: settings.mediaSeekStepAlt ?? 150,
+          mediaFrameBackHotkey: settings.mediaFrameBackHotkey !== undefined ? settings.mediaFrameBackHotkey : 'Comma',
+          mediaFrameFwdHotkey: settings.mediaFrameFwdHotkey !== undefined ? settings.mediaFrameFwdHotkey : 'Period',
+          mediaFullscreenHotkey: settings.mediaFullscreenHotkey !== undefined ? settings.mediaFullscreenHotkey : '',
+          mediaSpeedDownHotkey: settings.mediaSpeedDownHotkey !== undefined ? settings.mediaSpeedDownHotkey : '',
+          mediaSpeedUpHotkey: settings.mediaSpeedUpHotkey !== undefined ? settings.mediaSpeedUpHotkey : '',
+          mediaSpeedResetHotkey: settings.mediaSpeedResetHotkey !== undefined ? settings.mediaSpeedResetHotkey : '',
+          onGetFfmpegStatus: (force = false) => callRpc('getFfmpegStatus', { force: Boolean(force) }, 6000),
+          onDownloadFfmpeg: () => callRpc('downloadFfmpeg', {}, 15000),
+          onCancelFfmpegDownload: () => callRpc('cancelFfmpegDownload', {}, 8000),
+          onSendToAi: async (promptText, info = {}) => {
+            if (insertTextIntoHostChatComposer(promptText)) {
+              showToast(
+                info.kind === 'video_annot'
+                  ? `已将 ${info.frameCount || 1} 帧批注截帧与坐标说明追加填入左侧对话输入框`
+                  : info.kind === 'video_frame'
+                  ? info.copiedImage
+                    ? '已将高清截帧复制到剪贴板，并将引用追加填入左侧对话输入框'
+                    : '已将截帧路径与帧号引用追加填入左侧对话输入框'
+                  : '已将时间点引用追加填入左侧对话输入框'
+              );
+            } else {
+              await copyTextToClipboardUi(
+                promptText,
+                info.kind === 'video_annot'
+                  ? `已复制 ${info.frameCount || 1} 帧批注说明，可直接粘贴给 AI`
+                  : info.kind === 'video_frame'
+                  ? '已复制截帧与时间引用，可直接粘贴给 AI'
+                  : '已复制时间点引用，可直接粘贴给 AI'
+              );
+            }
+          },
+          onNotify: (msg) => showToast(msg),
+          onOpenExternal: async (p) => {
+            const extRes = await callRpc('openExternal', { path: p || targetPath });
+            if (extRes?.ok) showToast('已调用系统默认应用打开');
+            else showToast(`外部打开失败：${extRes?.error || '未知错误'}`);
+          },
+          onSwitchToRaw: () => {
+            closeDocOverlay({ dismiss: true });
+            renderStrip();
+          },
+        });
+        bindAndRestoreViewerScroll(docViewerInstance?.getScrollEl?.(), restoreTop);
+        renderStrip();
+        return true;
+      } catch (mountErr) {
+        try {
+          console.error('[anchor-wheel] mountDocumentViewer failed:', mountErr);
+        } catch {}
+        renderDocErrorCard(`视图挂载异常：${String(mountErr?.message || mountErr || '未知错误')}`);
+        return false;
+      }
+    };
+
+    // Instant zero-flash restore when returning to a previously opened Markdown Plugin Preview:
+    // Paint cached Markdown at the exact saved scrollTop immediately, then silently verify disk freshness.
+    let instantMdMounted = false;
+    if (mdTarget && cachedMdSnap?.data) {
+      instantMdMounted = mountViewerPayload(cachedMdSnap.data, initialSavedScrollTop);
+    } else if (!hadPriorSameKey || mdTarget) {
+      const loadingPrefix = meta.isAudio
+        ? '正在加载音频插件预览'
+        : meta.isVideo
+        ? '正在准备视频插件预览'
+        : mdTarget
+        ? '正在加载 Markdown 插件预览'
+        : '正在加载插件预览';
+      host.innerHTML = `<div class="aw-doc-loading-card">${loadingPrefix} ${S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath)} ...</div>`;
+    }
+    const rpcAction = meta.isAudio ? 'prepareMedia' : meta.isVideo ? 'prepareVideo' : 'renderDocument';
+    const mediaQualityPref = settings.mediaPreviewQuality || 'balanced';
+    const rpcPayload = mdTarget
+      ? { path: targetPath, workspaceRoots: discoverWorkspaceRoots(discoverHostBridge().reduxStore) }
+      : mediaTarget
+      ? { path: targetPath, quality: mediaQualityPref }
+      : { path: targetPath };
+    let res = await callRpc(rpcAction, rpcPayload, 18000);
+    if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
       return false;
     }
-    const docData = res;
-    lastRenderedDocKey = targetKey;
-    lastRenderedDocData = res;
+    if (!res || (!res.ok && (res.offline || res.timeout))) {
+      if (!instantMdMounted && (!hadPriorSameKey || mdTarget)) {
+        const safeName = S?.esc ? S.esc(baseName(targetPath)) : baseName(targetPath);
+        const retryHint = res?.offline
+          ? `正在重新连接后台服务，自动重试 ${safeName} ...`
+          : `后台服务响应较慢，正在自动重试 ${safeName} ...`;
+        host.innerHTML = `<div class="aw-doc-loading-card">${retryHint}</div>`;
+      }
+      await new Promise((resolve) => setTimeout(resolve, res?.offline ? 350 : 120));
+      if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
+        return false;
+      }
+      res = await callRpc(rpcAction, rpcPayload, 22000);
+      if (destroyed || mySeq !== docRenderSeq || normKey(activeFilePath) !== targetKey) {
+        return false;
+      }
+    }
 
-    const mdPreviewCtrl =
-      mdTarget && S?.createPreviewController
-        ? S.createPreviewController({
-            document: D,
-            mountRoot: getPortalRoot(),
-            fetchPreview,
-            getTheme,
-            getDelayMs: () => settings.hoverPreviewDelayMs ?? 250,
-            getAnimated: () => settings.videoPreviewAnimated !== false,
-            isOwnerOpen: () => Boolean(docOverlayVisible && docOverlayTargetKey === targetKey),
-          })
-        : null;
+    if (!res || !res.ok) {
+      // If cached Markdown is already mounted cleanly, keep it intact on transient background refresh errors
+      if (instantMdMounted) return true;
+      const rawErr = String(res?.error || '');
+      const isTransientBackend = Boolean(res?.offline || res?.timeout);
+      const friendlyErr = /Unknown action/i.test(rawErr)
+        ? '插件后端刚完成本地更新，请在左侧插件管理面板将「锚点轮盘」关闭再开启一次即可启用新功能。'
+        : isTransientBackend
+        ? '插件后台服务暂时无响应或正在重连，请点击下方「重试」或切回官方预览。'
+        : rawErr || '格式暂不支持或文件受加密保护';
+      renderDocErrorCard(friendlyErr);
+      return false;
+    }
 
-    try { docViewerInstance?.destroy?.(); } catch {}
-    docViewerInstance = W.AnchorWheelDocViewer.mountDocumentViewer(host, docData, {
-      paperMode: Boolean(settings.richDocPaperMode),
-      compactChrome: Boolean(hasNativeHeader),
-      rawLabel: meta.optionalTable ? '源码视图' : '官方预览',
-      portalRoot: getPortalRoot(),
-      previewCtrl: mdPreviewCtrl,
-      onResolveMdRef: mdTarget
-        ? (payload) =>
-            callRpc(
-              'resolveMdRef',
-              {
-                ...payload,
-                workspaceRoots: discoverWorkspaceRoots(discoverHostBridge().reduxStore),
-              },
-              6000
-            )
-        : null,
-      onOpenLocalRef: mdTarget
-        ? (refInfo, actOpts) =>
-            void handleLinkActivation(
-              {
-                path: refInfo.resolvedPath,
-                title: refInfo.label || baseName(refInfo.resolvedPath),
-                lineStart: refInfo.lineStart || null,
-                isDirectory: Boolean(refInfo.isDirectory),
-              },
-              { background: Boolean(actOpts?.background) }
-            )
-        : null,
-      onRevealPath: mdTarget ? (p, rOpts) => void revealPathInExplorer(p, rOpts || {}) : null,
-      onSearchFileName: mdTarget ? (name) => openFileFinderModal({ query: name, category: 'all' }) : null,
-      onStartDragLocalRef: mdTarget ? (payload) => { dragPayload = payload; } : null,
-      getDisplayPath: (p) => computeDisplayRelativePath(p),
-      getTabHotkey: () => settings.tabCustomHotkey || 'Tab',
-      mediaAlwaysPlugin: (settings.mediaPreviewStrategy || 'auto_yield') === 'always_plugin',
-      onToggleMediaAlwaysPlugin: mediaTarget
-        ? (nextAlways) => {
-            const nextStrat = nextAlways ? 'always_plugin' : 'auto_yield';
-            settings = { ...settings, mediaPreviewStrategy: nextStrat };
-            void callRpc('updateSettings', { settings: { mediaPreviewStrategy: nextStrat } });
-            showToast(
-              nextAlways
-                ? '已设为以后打开音视频始终默认进入插件预览'
-                : '已切换为音视频官方优先模式'
-            );
-          }
-        : null,
-      onTogglePaperMode: (nextPaper) => {
-        settings = { ...settings, richDocPaperMode: Boolean(nextPaper) };
-        void callRpc('updateSettings', { settings: { richDocPaperMode: Boolean(nextPaper) } });
-      },
-      onRequestHiRes: (p) => callRpc('renderSlidesHiRes', { path: p || targetPath }, 32000),
-      mediaPreviewQuality: settings.mediaPreviewQuality || 'balanced',
-      onSwitchMediaQuality: mediaTarget
-        ? (p, q) => callRpc(meta.isAudio ? 'prepareMedia' : 'prepareVideo', { path: p || targetPath, quality: q }, 15000)
-        : null,
-      onSaveDefaultMediaQuality: mediaTarget
-        ? (q) => {
-            settings = { ...settings, mediaPreviewQuality: q };
-            void callRpc('updateSettings', { settings: { mediaPreviewQuality: q } });
-            const lbl = q === 'fast' ? '极速流畅' : q === 'high' ? '原画高保真' : '均衡标准';
-            showToast(`已将「${lbl}」设为全局默认音视频预览画质`);
-          }
-        : null,
-      onPollVideoReady: mediaTarget
-        ? (p, qOpts) =>
-            callRpc(
-              meta.isAudio ? 'prepareMedia' : 'prepareVideo',
-              { path: p || targetPath, quality: qOpts?.quality || settings.mediaPreviewQuality || 'balanced' },
-              12000
-            )
-        : null,
-      onReadMediaBlob: mediaTarget
-        ? (p, mode) =>
-            callRpc(
-              'readMediaBlob',
-              { path: p || targetPath, mode: mode || '', quality: settings.mediaPreviewQuality || 'balanced' },
-              15000
-            )
-        : null,
-      onFetchWaveform: mediaTarget
-        ? (p, qOpts) =>
-            callRpc(
-              'getMediaWaveform',
-              { path: p || targetPath, quality: qOpts?.quality || settings.mediaPreviewQuality || 'balanced' },
-              25000
-            )
-        : null,
-      onFetchVideoSprite: meta.isVideo
-        ? (p, qOpts) =>
-            callRpc(
-              'getVideoSprite',
-              { path: p || targetPath, quality: qOpts?.quality || settings.mediaPreviewQuality || 'balanced' },
-              25000
-            )
-        : null,
-      onCaptureVideoFrame: meta.isVideo
-        ? (payload) => callRpc('captureVideoFrame', payload, 15000)
-        : null,
-      onLoadAnnotations: mediaTarget
-        ? (p, kind) => callRpc('loadMediaAnnotations', { path: p || targetPath, mediaKind: kind || (meta.isAudio ? 'audio' : 'video') }, 8000)
-        : null,
-      onSaveAnnotations: mediaTarget
-        ? (payload) => callRpc('saveMediaAnnotations', payload, 8000)
-        : null,
-      onListAnnotations: mediaTarget
-        ? () => callRpc('listMediaAnnotations', { checkExists: true }, 8000)
-        : null,
-      onRelinkAnnotations: mediaTarget
-        ? (payload) => callRpc('relinkMediaAnnotations', payload, 8000)
-        : null,
-      onDeleteAnnotations: mediaTarget
-        ? (recordId) => callRpc('deleteMediaAnnotations', { recordId }, 8000)
-        : null,
-      onUpdateFullscreenPrefs: meta.isVideo
-        ? (patch) => {
-            settings = { ...settings, ...patch };
-            void callRpc('updateSettings', { settings: patch });
-          }
-        : null,
-      videoWheelZoomEnabled: settings.videoWheelZoomEnabled !== false,
-      videoFullscreenControlMode: settings.videoFullscreenControlMode === 'side_strip' ? 'side_strip' : 'bottom_bar',
-      videoFullscreenStripPinned: Boolean(settings.videoFullscreenStripPinned),
-      videoFullscreenStripSide: resolveFsSideSetting(settings),
-      videoFullscreenStripOffset: settings.videoFullscreenStripOffset ?? 0.5,
-      videoFullscreenToolbarCollapsed: Boolean(settings.videoFullscreenToolbarCollapsed),
-      videoFullscreenStripOpacity: settings.videoFullscreenStripOpacity ?? 0.92,
-      videoFullscreenScrubState: settings.videoFullscreenScrubState || null,
-      videoFullscreenAnnotPanelLayout: settings.videoFullscreenAnnotPanelLayout || null,
-      mediaShortcutsEnabled: settings.mediaShortcutsEnabled !== false,
-      mediaPlayPauseHotkey:
-        settings.mediaPlayPauseHotkey !== undefined ? settings.mediaPlayPauseHotkey : 'Space',
-      mediaAuxShortcutsEnabled: settings.mediaAuxShortcutsEnabled !== false,
-      mediaSeekBackHotkey: settings.mediaSeekBackHotkey !== undefined ? settings.mediaSeekBackHotkey : 'ArrowLeft',
-      mediaSeekFwdHotkey: settings.mediaSeekFwdHotkey !== undefined ? settings.mediaSeekFwdHotkey : 'ArrowRight',
-      mediaSeekUnit: settings.mediaSeekUnit === 'seconds' ? 'seconds' : 'frames',
-      mediaSeekStepBase: settings.mediaSeekStepBase ?? 5,
-      mediaSeekStepShift: settings.mediaSeekStepShift ?? 1,
-      mediaSeekStepCtrl: settings.mediaSeekStepCtrl ?? 30,
-      mediaSeekStepAlt: settings.mediaSeekStepAlt ?? 150,
-      mediaFrameBackHotkey: settings.mediaFrameBackHotkey !== undefined ? settings.mediaFrameBackHotkey : 'Comma',
-      mediaFrameFwdHotkey: settings.mediaFrameFwdHotkey !== undefined ? settings.mediaFrameFwdHotkey : 'Period',
-      mediaFullscreenHotkey: settings.mediaFullscreenHotkey !== undefined ? settings.mediaFullscreenHotkey : '',
-      mediaSpeedDownHotkey: settings.mediaSpeedDownHotkey !== undefined ? settings.mediaSpeedDownHotkey : '',
-      mediaSpeedUpHotkey: settings.mediaSpeedUpHotkey !== undefined ? settings.mediaSpeedUpHotkey : '',
-      mediaSpeedResetHotkey: settings.mediaSpeedResetHotkey !== undefined ? settings.mediaSpeedResetHotkey : '',
-      onGetFfmpegStatus: (force = false) => callRpc('getFfmpegStatus', { force: Boolean(force) }, 6000),
-      onDownloadFfmpeg: () => callRpc('downloadFfmpeg', {}, 15000),
-      onCancelFfmpegDownload: () => callRpc('cancelFfmpegDownload', {}, 8000),
-      onSendToAi: async (promptText, info = {}) => {
-        if (insertTextIntoHostChatComposer(promptText)) {
-          showToast(
-            info.kind === 'video_annot'
-              ? `已将 ${info.frameCount || 1} 帧批注截帧与坐标说明追加填入左侧对话输入框`
-              : info.kind === 'video_frame'
-              ? info.copiedImage
-                ? '已将高清截帧复制到剪贴板，并将引用追加填入左侧对话输入框'
-                : '已将截帧路径与帧号引用追加填入左侧对话输入框'
-              : '已将时间点引用追加填入左侧对话输入框'
-          );
-        } else {
-          await copyTextToClipboardUi(
-            promptText,
-            info.kind === 'video_annot'
-              ? `已复制 ${info.frameCount || 1} 帧批注说明，可直接粘贴给 AI`
-              : info.kind === 'video_frame'
-              ? '已复制截帧与时间引用，可直接粘贴给 AI'
-              : '已复制时间点引用，可直接粘贴给 AI'
-          );
-        }
-      },
-      onNotify: (msg) => showToast(msg),
-      onOpenExternal: async (p) => {
-        const extRes = await callRpc('openExternal', { path: p || targetPath });
-        if (extRes?.ok) showToast('已调用系统默认应用打开');
-        else showToast(`外部打开失败：${extRes?.error || '未知错误'}`);
-      },
-      onSwitchToRaw: () => {
-        closeDocOverlay({ dismiss: true });
-        renderStrip();
-      },
-    });
-    renderStrip();
-    return true;
+    if (mdTarget) {
+      const freshRefSig = computeMdRefSignature(res.refMap);
+      const unchanged = Boolean(
+        instantMdMounted &&
+          cachedMdSnap?.data &&
+          cachedMdSnap.data.text === res.text &&
+          cachedMdSnap.data.mtimeMs === res.mtimeMs &&
+          cachedMdSnap.refSig === freshRefSig
+      );
+      rememberMdSnapshot(targetKey, res);
+      if (unchanged) {
+        lastRenderedDocKey = targetKey;
+        lastRenderedDocData = res;
+        return true;
+      }
+      if (instantMdMounted) {
+        const liveSc = docViewerInstance?.getScrollEl?.();
+        const preserveTop =
+          liveSc && liveSc.isConnected ? Math.max(0, Math.round(Number(liveSc.scrollTop || 0))) : getSavedFileScrollTop(targetKey);
+        return mountViewerPayload(res, preserveTop);
+      }
+    }
+
+    return mountViewerPayload(res, initialSavedScrollTop);
   }
 
   function getHostCompatibilityDiag() {
@@ -3966,15 +4248,20 @@
         });
         applyNonDestructiveTabFolding();
         const activeMetaNow = getActiveRichDocMeta();
-        if (docOverlayVisible && activeMetaNow && (!isPreviewEnabledForMeta(activeMetaNow) || getPreviewStrategyForMeta(activeMetaNow) === 'manual_only')) {
+        const manuallyForcedNow = Boolean(activeFilePath && docOverlayManualForceKey === normKey(activeFilePath));
+        if (
+          docOverlayVisible &&
+          activeMetaNow &&
+          (!isPreviewEnabledForMeta(activeMetaNow) ||
+            (!manuallyForcedNow && getPreviewStrategyForMeta(activeMetaNow) === 'manual_only'))
+        ) {
           closeDocOverlay({ dismiss: false });
         } else if (docOverlayVisible && docViewerInstance?.setPaperMode) {
           docViewerInstance.setPaperMode(Boolean(settings.richDocPaperMode));
           const contentWrap = getContentContainer(getRightPaneColumn());
           const hostState = inspectHostFileViewState(contentWrap);
           const meta = activeMetaNow;
-          const manuallyForced = Boolean(activeFilePath && docOverlayManualForceKey === normKey(activeFilePath));
-          if (!manuallyForced && meta && getPreviewStrategyForMeta(meta) === 'auto_yield' && hostState === 'native_rich' && !meta?.preferWhenRawCode) {
+          if (!manuallyForcedNow && meta && getPreviewStrategyForMeta(meta) === 'auto_yield' && hostState === 'native_rich' && !meta?.preferWhenRawCode) {
             closeDocOverlay({ dismiss: false });
           }
         } else if (!docOverlayVisible && activeMetaNow && isPreviewEnabledForMeta(activeMetaNow)) {
@@ -4332,6 +4619,9 @@
       closeDocOverlay({ dismiss: false });
       docOverlayDismissedKey = '';
       docOverlayManualForceKey = '';
+      stickyMdPreviewKeys.clear();
+      docScrollMemory.clear();
+      mdSnapshotCache.clear();
       lastRenderedDocKey = '';
       lastRenderedDocData = null;
       activeVideoCompatKey = '';
@@ -4394,23 +4684,11 @@
 
     const prevPath = activeFilePath;
     const prevIsDir = activeIsDirectory;
+    const curFileNormKey = normKey(curFile);
     const changedFile = !isSameFilePath(curFile, activeFilePath) || curIsDir !== activeIsDirectory;
-    if (changedFile) {
-      if (editorInstance?.isDirty?.()) void editorInstance.flushIfValid?.();
-      closeEditorOverlay({ restoreSiblings: true });
-      const oldOv = D.getElementById(OVERLAY_ID);
-      if (oldOv) void toggleEncodingRepairOverlay('');
-      closeDocOverlay({ dismiss: false });
-      docOverlayDismissedKey = '';
-      docOverlayManualForceKey = '';
-      lastRenderedDocKey = '';
-      lastRenderedDocData = null;
-      activeVideoCompatKey = '';
-      activeVideoCompat = null;
-      lastHostPreviewState = 'unknown';
-      docProbeCount = 0;
-      clearTimeout(docProbeTimer);
-      docProbeTimer = null;
+    const staleDocOverlay = Boolean(docOverlayVisible && docOverlayTargetKey && docOverlayTargetKey !== curFileNormKey);
+    if (changedFile || staleDocOverlay) {
+      teardownActiveFileOverlaysForSwitch();
       activeFilePath = curFile;
       activeIsDirectory = curIsDir;
     }
@@ -4480,7 +4758,10 @@
       }
     }
 
-    if (activeFilePath && (changedFile || !activeFileLinks.path)) {
+    if (
+      activeFilePath &&
+      (changedFile || !activeFileLinks.path || !isSameFilePath(activeFileLinks.path, activeFilePath))
+    ) {
       const [linksRes, encRes] = await Promise.all([
         callRpc('getBacklinks', { path: activeFilePath, workspaceRoots: wsRoots }),
         !activeIsDirectory && !activeDocMeta?.isBinaryDoc && settings.encodingAutoDetect !== false
@@ -4601,7 +4882,26 @@
       ) {
         closeDocOverlay({ dismiss: false });
       }
-    } else if (!activeDocMeta && docOverlayVisible) {
+    } else if (
+      activeDocMeta &&
+      activeDocMeta.optionalMarkdown &&
+      curFileKey &&
+      stickyMdPreviewKeys.has(curFileKey) &&
+      docOverlayDismissedKey !== curFileKey
+    ) {
+      const { mountParent } = resolveDocMountLayout(contentWrap);
+      const curOverlay = D.getElementById(DOC_OVERLAY_ID);
+      if (
+        !docOverlayVisible ||
+        !curOverlay ||
+        curOverlay.parentElement !== mountParent ||
+        docOverlayTargetKey !== curFileKey
+      ) {
+        void openDocOverlay({ force: true });
+      } else {
+        hideNativeContentSiblings(mountParent, new Set([DOC_OVERLAY_ID]));
+      }
+    } else if (docOverlayVisible && (!activeDocMeta || (docOverlayTargetKey && docOverlayTargetKey !== curFileKey))) {
       closeDocOverlay({ dismiss: false });
     }
 
@@ -4797,7 +5097,7 @@
     const role = findGroupRole(openerPath);
     if (role) {
       targetGroupId = role.group.id;
-    } else if (settings.autoAnchorSummaryMd && openerPath && !openerIsDir && /\.(md|mdx)$/i.test(openerPath) && (activeFileLinks.outlinks?.length || 0) >= 3) {
+    } else if (settings.autoAnchorSummaryMd && openerPath && !openerIsDir && /\.(md|mdx|markdown)$/i.test(openerPath) && (activeFileLinks.outlinks?.length || 0) >= 3) {
       const pinRes = await callRpc('sessionOp', { op: 'pinAnchor', path: openerPath, title: openerTitle, isDirectory: false });
       if (pinRes.ok && pinRes.session) {
         session = pinRes.session;
@@ -4820,6 +5120,11 @@
       if (adoptRes.evicted?.length) closeNativeTabsByKeys(adoptRes.evicted.map((x) => x.path));
     }
 
+    if (!background && (!isSameFilePath(meta.path, activeFilePath) || targetIsDir !== activeIsDirectory)) {
+      pendingSkipScrollRestoreKey = Number(meta?.lineStart || 0) > 0 ? normKey(meta.path) : '';
+      teardownActiveFileOverlaysForSwitch();
+    }
+
     openPathInNativeTab(meta.path, {
       background,
       lineStart: meta.lineStart,
@@ -4840,6 +5145,18 @@
         isDirectory: targetIsDir,
       });
       await refreshState();
+      // Restore native scroll position when returning to an Official Preview tab (no active doc overlay)
+      if (!docOverlayVisible && !meta.lineStart) {
+        const savedNativeTop = getSavedFileScrollTop(meta.path);
+        if (savedNativeTop > 0) {
+          const targetNorm = normKey(meta.path);
+          setTimeout(() => {
+            if (destroyed || docOverlayVisible || normKey(activeFilePath) !== targetNorm) return;
+            const sc = findScrollContainer(getRightPaneColumn());
+            if (sc) sc.scrollTop = savedNativeTop;
+          }, 100);
+        }
+      }
     }
   }
 
@@ -5075,6 +5392,9 @@
     ev.stopPropagation();
     const dropped = dragPayload;
     dragPayload = null;
+    if (!isSameFilePath(dropped.path, activeFilePath) || Boolean(dropped.isDirectory) !== activeIsDirectory) {
+      teardownActiveFileOverlaysForSwitch();
+    }
     openPathInNativeTab(dropped.path, { background: false, lineStart: dropped.lineStart, isDirectory: Boolean(dropped.isDirectory) });
     activeFilePath = dropped.path;
     activeIsDirectory = Boolean(dropped.isDirectory);
@@ -5579,10 +5899,12 @@
           mediaSpeedResetHotkey: settings.mediaSpeedResetHotkey,
         });
         const activeMetaSync = getActiveRichDocMeta();
+        const manuallyForcedSync = Boolean(activeFilePath && docOverlayManualForceKey === normKey(activeFilePath));
         if (
           docOverlayVisible &&
           activeMetaSync &&
-          (!isPreviewEnabledForMeta(activeMetaSync) || getPreviewStrategyForMeta(activeMetaSync) === 'manual_only')
+          (!isPreviewEnabledForMeta(activeMetaSync) ||
+            (!manuallyForcedSync && getPreviewStrategyForMeta(activeMetaSync) === 'manual_only'))
         ) {
           closeDocOverlay({ dismiss: false });
         } else if (docOverlayVisible && docViewerInstance?.setPaperMode) {
@@ -5647,6 +5969,9 @@
       domObserver?.disconnect?.();
       closeEditorOverlay({ restoreSiblings: false });
       closeDocOverlay({ dismiss: false });
+      stickyMdPreviewKeys.clear();
+      docScrollMemory.clear();
+      mdSnapshotCache.clear();
       closeAllNavigators();
       closeUpdatePushCard();
       settingsModalInstance?.close?.();

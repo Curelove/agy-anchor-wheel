@@ -873,16 +873,21 @@
     els.encodingBanner.hidden = true;
     updateSubbar();
 
+    const normalizeClipPlain = (raw) => {
+      const lf = String(raw ?? '').replace(/\r\n?/g, '\n');
+      return /win/i.test(String(navigator?.platform || navigator?.userAgent || '')) ? lf.replace(/\n/g, '\r\n') : lf;
+    };
     const copyTxt = async (txt, msg = '已复制到剪贴板') => {
+      const val = normalizeClipPlain(txt);
       try {
         if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(txt);
+          await navigator.clipboard.writeText(val);
           showToast(msg);
           return;
         }
       } catch {}
       const ta = document.createElement('textarea');
-      ta.value = txt;
+      ta.value = val;
       ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
       document.body.appendChild(ta);
       ta.select();
@@ -1214,12 +1219,25 @@
         onCancelFfmpegDownload: () => apiPost('/api/ffmpeg/cancel', {}),
         onSendToAi: async (promptText, info = {}) => {
           let copied = false;
+          const lf = String(promptText ?? '').replace(/\r\n?/g, '\n');
+          const plainVal = /win/i.test(String(navigator?.platform || navigator?.userAgent || '')) ? lf.replace(/\n/g, '\r\n') : lf;
           try {
             if (navigator.clipboard?.writeText) {
-              await navigator.clipboard.writeText(promptText);
+              await navigator.clipboard.writeText(plainVal);
               copied = true;
             }
           } catch {}
+          if (!copied) {
+            try {
+              const ta = document.createElement('textarea');
+              ta.value = plainVal;
+              ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
+              document.body.appendChild(ta);
+              ta.select();
+              copied = Boolean(document.execCommand('copy'));
+              ta.remove();
+            } catch {}
+          }
           if (info.kind === 'video_annot') {
             showToast(
               copied
@@ -1516,8 +1534,12 @@
       for (const copyBtn of els.reader.querySelectorAll('[data-aw-copy-code]')) {
         copyBtn.addEventListener('click', () => {
           const pre = copyBtn.closest('.aw-md-codewrap')?.querySelector('pre');
-          if (pre && navigator.clipboard?.writeText) {
-            void navigator.clipboard.writeText(pre.textContent || '');
+          const rawCode = String(pre?.textContent || '').replace(/\r\n?/g, '\n');
+          const plainCode = /win/i.test(String(navigator?.platform || navigator?.userAgent || ''))
+            ? rawCode.replace(/\n/g, '\r\n')
+            : rawCode;
+          if (plainCode && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(plainCode);
             copyBtn.textContent = '已复制';
             setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
           }

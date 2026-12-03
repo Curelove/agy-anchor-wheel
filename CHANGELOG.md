@@ -4,6 +4,16 @@
 
 ---
 
+## [v0.17.1](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.17.1) · 修复 MD 插件预览加载卡死、轮盘母页返回保留滚动位置与零闪烁秒回、批注换行去重及媒体流防缓存锁死
+
+> 详细说明：[docs/releases/v0.17.1.md](./docs/releases/v0.17.1.md)
+
+- **修复「MD 插件预览」加载卡死与切回母页体验**：修复 `native_enhancer.js` 中 `getTheme` 作用域错误导致的 Markdown 插件预览永久停在加载提示的问题，补齐视图挂载异常兜底卡片；修复从子文件（视频/文档等）经轮盘母页或后退返回 Markdown 时旧预览浮层未卸载、状态条链接数残留的缺陷；新增会话级「MD 插件预览」记忆、每页滚动位置实时记忆（抗隐藏归零）与缓存快照零闪烁秒回（后台静默复核磁盘更新并保持滚动位置不回顶）。
+- **修复批注发给 AI 换行被压扁/重插与首行重复路径**：向 Antigravity 富文本输入框写入多行批注改为纯 `text/plain` 粘贴事件并附防重插守卫（裸 `contenteditable` 改为逐行插 `<br>`），同时统一全插件剪贴板为 Windows `\r\n` 纯文本；移除批注开头行与单帧截帧引用中重复拼接的 `（@c:/...）` 路径副本。
+- **本地音视频流防磁盘缓存锁死、实时诊断与后端加固**：`/api/media/stream` 返回 `Cache-Control: no-store, no-transform`（保留 `ETag`/`Last-Modified` 兼容 `If-Range`）、不再截断浏览器显式 `Range: bytes=start-end`、改为端口与中间件完全就绪后再启动 CDP 注入，支持 `crossorigin` 自动降级重试及 HTTP 403/404/409/端口不可达实时探测日志；同步落地单文件描述符原子流控（`openSync + fstatSync`）、活跃流与 3 路实时转码并发回收、PNA 预检路由收敛及日志控制字符/查询串脱敏。
+
+---
+
 ## [v0.17.0](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.17.0) · 手动 Markdown 插件预览与 13 类引用诊断、音视频卡顿首帧回跳根治与三档预览画质
 
 > 详细说明：[docs/releases/v0.17.0.md](./docs/releases/v0.17.0.md)

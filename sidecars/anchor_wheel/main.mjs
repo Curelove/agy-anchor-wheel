@@ -187,15 +187,27 @@ function applySafeCorsHeaders(
   res.setHeader('Access-Control-Max-Age', '600');
 }
 
+function sanitizeLogField(val, maxLen = 96) {
+  return String(val ?? '')
+    .replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, ' ')
+    .replace(/\?[^\s"']*/g, '?<redacted>')
+    .trim()
+    .slice(0, maxLen);
+}
+
 function handleOptionsPreflight(req, res) {
   try {
     const url = new URL(req.url, 'http://127.0.0.1');
-    if (
-      (url.pathname === '/api/media/stream' || url.pathname === '/api/file/raw') &&
-      !res.getHeader('Access-Control-Allow-Origin')
-    ) {
+    const isMediaOrRaw = url.pathname === '/api/media/stream' || url.pathname === '/api/file/raw';
+    if (isMediaOrRaw && !res.getHeader('Access-Control-Allow-Origin')) {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    }
+    const wantsPna = String(req.headers?.['access-control-request-private-network'] || '').trim().toLowerCase() === 'true';
+    const reqMethod = String(req.headers?.['access-control-request-method'] || '').trim().toUpperCase();
+    const pnaMethodAllowed = !isMediaOrRaw || !reqMethod || reqMethod === 'GET' || reqMethod === 'HEAD';
+    if (wantsPna && (isMediaOrRaw || url.pathname.startsWith('/api/')) && pnaMethodAllowed) {
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
     }
   } catch {}
   res.writeHead(204);
@@ -214,6 +226,9 @@ export function attachCorsAndMediaMiddleware(server, videoService, getActivePort
     try {
       const port = typeof getActivePort === 'function' ? getActivePort() : 0;
       if (!isAllowedLoopbackHost(req.headers?.host, port)) {
+        if (String(req.url || '').startsWith('/api/media/stream')) {
+          console.error(`[anchor-wheel:media] rejected 403 reason=forbidden_host host=${sanitizeLogField(req.headers?.host, 64)}`);
+        }
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header' }));
         return;
@@ -261,6 +276,11 @@ export function attachCorsAndMediaMiddleware(server, videoService, getActivePort
           authorizedOrigins,
         })
       ) {
+        if (isMediaStream) {
+          console.error(
+            `[anchor-wheel:media] rejected 403 reason=forbidden_origin origin=${sanitizeLogField(req.headers?.origin, 80)} method=${sanitizeLogField(method, 12)} validTok=${hasValidMediaToken}`
+          );
+        }
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: 'Forbidden Origin header' }));
         return;
@@ -375,9 +395,8 @@ export async function startServer(options = {}) {
         getMediaBaseUrl,
         ...(options.cdpPortFilePath ? { portFilePath: options.cdpPortFilePath } : {}),
       });
-      cdpBridge.start();
     } catch (err) {
-      console.error('[anchor-wheel] cdp_bridge start skipped:', err?.message || err);
+      console.error('[anchor-wheel] cdp_bridge init skipped:', err?.message || err);
     }
   }
 
@@ -452,6 +471,11 @@ export async function startServer(options = {}) {
     activePort = server.address().port;
     const getAuthorizedOrigins = () => cdpBridge?.getAuthorizedOrigins?.() || null;
     attachCorsAndMediaMiddleware(server, videoService, () => activePort, getAuthorizedOrigins);
+    try {
+      cdpBridge?.start?.();
+    } catch (err) {
+      console.error('[anchor-wheel] cdp_bridge start skipped:', err?.message || err);
+    }
     return {
       server,
       port: activePort,
@@ -706,6 +730,11 @@ export async function startServer(options = {}) {
     throw new Error(`Failed to allocate a non-restricted ephemeral loopback port after retries (last=${activePort})`);
   }
   console.log(`[anchor-wheel] standalone listening on http://127.0.0.1:${activePort}`);
+  try {
+    cdpBridge?.start?.();
+  } catch (err) {
+    console.error('[anchor-wheel] cdp_bridge start skipped:', err?.message || err);
+  }
 
   return {
     server,

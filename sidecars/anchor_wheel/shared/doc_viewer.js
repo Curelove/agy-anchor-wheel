@@ -1028,13 +1028,17 @@
     }
 
     function copyPlainTextReliable(text) {
+      const lf = String(text ?? '').replace(/\r\n?/g, '\n');
+      const val = /win/i.test(String(win?.navigator?.platform || win?.navigator?.userAgent || ''))
+        ? lf.replace(/\n/g, '\r\n')
+        : lf;
       if (win?.navigator?.clipboard?.writeText) {
-        return win.navigator.clipboard.writeText(text).then(
+        return win.navigator.clipboard.writeText(val).then(
           () => true,
           () => {
             try {
               const ta = doc.createElement('textarea');
-              ta.value = text;
+              ta.value = val;
               ta.setAttribute('readonly', 'readonly');
               ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
               doc.body.appendChild(ta);
@@ -1050,7 +1054,7 @@
       }
       try {
         const ta = doc.createElement('textarea');
-        ta.value = text;
+        ta.value = val;
         ta.setAttribute('readonly', 'readonly');
         ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
         doc.body.appendChild(ta);

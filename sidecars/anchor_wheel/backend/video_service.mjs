@@ -925,6 +925,8 @@ export class VideoService {
     this.inflightSprites = new Map();
     this.failedJobs = new Map();
     this.activeProcs = new Set();
+    this.activeStreams = new Set();
+    this.activeLiveTranscodes = new Set();
     this.disposed = false;
   }
 
@@ -944,10 +946,15 @@ export class VideoService {
 
   dispose() {
     this.disposed = true;
+    for (const stream of this.activeStreams) {
+      try { stream.destroy(); } catch {}
+    }
+    this.activeStreams.clear();
     for (const child of this.activeProcs) {
       try { child.kill(); } catch {}
     }
     this.activeProcs.clear();
+    this.activeLiveTranscodes.clear();
   }
 
   #ensureCacheDir() {
@@ -2144,15 +2151,41 @@ export class VideoService {
     };
   }
 
-  #sendFileRange(req, res, filePath, contentType, extraHeaders = null, { openEndChunkBytes = 0 } = {}) {
+  #sendFileRange(
+    req,
+    res,
+    filePath,
+    contentType,
+    extraHeaders = null,
+    { openEndChunkBytes = 0, disableHttpCache = false } = {}
+  ) {
+    let fd = null;
     let st;
     try {
-      st = fs.statSync(filePath);
+      fd = fs.openSync(filePath, 'r');
+      st = fs.fstatSync(fd);
+      if (!st.isFile()) {
+        try { fs.closeSync(fd); } catch {}
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('File not found');
+        return;
+      }
     } catch {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('File not found');
       return;
     }
+
+    const closeFdSafe = () => {
+      if (fd !== null) {
+        const cur = fd;
+        fd = null;
+        try { fs.closeSync(cur); } catch {}
+      }
+    };
 
     const totalSize = st.size;
     const etag = `"${totalSize.toString(16)}-${Math.floor(st.mtimeMs || 0).toString(16)}"`;
@@ -2160,7 +2193,7 @@ export class VideoService {
     const baseHeaders = {
       'Content-Type': contentType,
       'Accept-Ranges': 'bytes',
-      'Cache-Control': 'private, max-age=3600',
+      'Cache-Control': disableHttpCache ? 'no-store, no-transform' : 'private, max-age=3600',
       'X-Content-Type-Options': 'nosniff',
       ETag: etag,
       'Last-Modified': lastModified,
@@ -2173,13 +2206,31 @@ export class VideoService {
     const ifRangeMatches = !ifRange || ifRange === etag || ifRange === lastModified;
     const isHead = String(req.method || 'GET').toUpperCase() === 'HEAD';
 
-    const pipeStream = (stream) => {
+    const pipeFdStream = (opts) => {
+      const streamFd = fd;
+      fd = null;
+      let stream;
+      try {
+        stream = fs.createReadStream('', { fd: streamFd, autoClose: true, highWaterMark: 256 * 1024, ...opts });
+      } catch {
+        try { fs.closeSync(streamFd); } catch {}
+        try { res.destroy(); } catch {}
+        return;
+      }
+      this.activeStreams.add(stream);
       let cleaned = false;
       const cleanup = () => {
         if (cleaned) return;
         cleaned = true;
+        this.activeStreams.delete(stream);
         try { stream.destroy(); } catch {}
       };
+      stream.on('close', () => {
+        this.activeStreams.delete(stream);
+      });
+      stream.on('end', () => {
+        this.activeStreams.delete(stream);
+      });
       stream.on('error', () => {
         cleanup();
         try { res.destroy(); } catch {}
@@ -2189,12 +2240,14 @@ export class VideoService {
       stream.pipe(res);
     };
 
-    if (rangeHeader && ifRangeMatches) {
+    if (!isHead && rangeHeader && ifRangeMatches) {
       const parsed = parseHttpRangeHeader(rangeHeader, totalSize, {
         maxOpenEndBytes: openEndChunkBytes,
-        maxExplicitBytes: openEndChunkBytes > 0 ? MAX_EXPLICIT_RANGE_BYTES : 0,
+        // Never silently truncate explicit browser Range requests (prevents Chromium sparse-cache / Range stalls)
+        maxExplicitBytes: 0,
       });
       if (!parsed || parsed.invalid) {
+        closeFdSafe();
         res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${totalSize}` });
         res.end();
         return;
@@ -2204,11 +2257,7 @@ export class VideoService {
         'Content-Range': `bytes ${parsed.start}-${parsed.end}/${totalSize}`,
         'Content-Length': String(parsed.chunkSize),
       });
-      if (isHead) {
-        res.end();
-        return;
-      }
-      pipeStream(fs.createReadStream(filePath, { start: parsed.start, end: parsed.end, highWaterMark: 256 * 1024 }));
+      pipeFdStream({ start: parsed.start, end: parsed.end });
       return;
     }
 
@@ -2216,17 +2265,24 @@ export class VideoService {
       ...baseHeaders,
       'Content-Length': String(totalSize),
     });
-    if (isHead) {
+    if (isHead || totalSize === 0) {
+      closeFdSafe();
       res.end();
       return;
     }
-    pipeStream(fs.createReadStream(filePath, { highWaterMark: 256 * 1024 }));
+    pipeFdStream({});
   }
 
   #streamLiveTranscode(req, res, filePath, startSec = 0, { hasAlpha = false, audioOnly = false, quality = 'balanced' } = {}) {
     if (!this.ffmpegBin) {
       res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('ffmpeg unavailable');
+      return;
+    }
+    const isHead = String(req.method || 'GET').toUpperCase() === 'HEAD';
+    if (!isHead && this.activeLiveTranscodes.size >= 3) {
+      res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '2' });
+      res.end('Too many concurrent live transcodes');
       return;
     }
     const args = audioOnly
@@ -2241,13 +2297,14 @@ export class VideoService {
       ...corsHeaders,
     });
 
-    if (String(req.method || 'GET').toUpperCase() === 'HEAD') {
+    if (isHead) {
       res.end();
       return;
     }
 
     const child = spawn(this.ffmpegBin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     this.activeProcs.add(child);
+    this.activeLiveTranscodes.add(child);
 
     let cleaned = false;
     let killEscalateTimer = null;
@@ -2260,6 +2317,7 @@ export class VideoService {
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
+      this.activeLiveTranscodes.delete(child);
       try {
         if (child.exitCode === null && !child.killed) {
           child.kill();
@@ -2289,11 +2347,13 @@ export class VideoService {
     child.on('close', () => {
       clearEscalate();
       this.activeProcs.delete(child);
+      this.activeLiveTranscodes.delete(child);
       cleanup();
     });
     child.on('error', () => {
       clearEscalate();
       this.activeProcs.delete(child);
+      this.activeLiveTranscodes.delete(child);
       cleanup();
       try { res.end(); } catch {}
     });
@@ -2312,6 +2372,7 @@ export class VideoService {
 
     const token = url.searchParams.get('token') || '';
     if (!timingSafeTokenEquals(token, this.mediaToken)) {
+      console.error(`[anchor-wheel:media] rejected 403 reason=invalid_token method=${method}`);
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Invalid media token');
       return;
@@ -2382,7 +2443,10 @@ export class VideoService {
     if (mode === 'transcode_audio_cached') {
       const cached = this.#getCachedAudioPath(hash, quality);
       if (fs.existsSync(cached) && fs.statSync(cached).size > 256) {
-        this.#sendFileRange(req, res, cached, 'audio/mp4', corsHeaders, { openEndChunkBytes: qProf.chunkBytes });
+        this.#sendFileRange(req, res, cached, 'audio/mp4', corsHeaders, {
+          openEndChunkBytes: qProf.chunkBytes,
+          disableHttpCache: true,
+        });
         return;
       }
       res.writeHead(409, { 'Content-Type': 'text/plain; charset=utf-8', ...corsHeaders });
@@ -2393,7 +2457,10 @@ export class VideoService {
     if (mode === 'remux' || mode === 'transcode_cached') {
       const resolvedCached = this.#resolveReadyCachedMp4Path(hash, mode, hasAlpha, quality);
       if (resolvedCached) {
-        this.#sendFileRange(req, res, resolvedCached, 'video/mp4', corsHeaders, { openEndChunkBytes: qProf.chunkBytes });
+        this.#sendFileRange(req, res, resolvedCached, 'video/mp4', corsHeaders, {
+          openEndChunkBytes: qProf.chunkBytes,
+          disableHttpCache: true,
+        });
         return;
       }
       res.writeHead(409, { 'Content-Type': 'text/plain; charset=utf-8', ...corsHeaders });
@@ -2401,7 +2468,10 @@ export class VideoService {
       return;
     }
 
-    this.#sendFileRange(req, res, safe.filePath, getMediaMimeForExt(ext), corsHeaders, { openEndChunkBytes: qProf.chunkBytes });
+    this.#sendFileRange(req, res, safe.filePath, getMediaMimeForExt(ext), corsHeaders, {
+      openEndChunkBytes: qProf.chunkBytes,
+      disableHttpCache: true,
+    });
   }
 
   handleRawFileHttp(req, res, url) {
