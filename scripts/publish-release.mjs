@@ -213,7 +213,7 @@ function runReleaseCli() {
 
   if (!opts.skipTest) {
     console.log('[release:publish] Running npm test...');
-    execFileSync(process.execPath, ['--test',
+    execFileSync(process.execPath, ['--test', '--test-concurrency=2',
       'tests/encoding.test.mjs',
       'tests/backlink_index.test.mjs',
       'tests/group_lru.test.mjs',
@@ -234,6 +234,8 @@ function runReleaseCli() {
       'tests/security_batch1.test.mjs',
       'tests/security_batch2.test.mjs',
       'tests/security_batch3.test.mjs',
+      'tests/md_refs_and_media_quality.test.mjs',
+      'tests/entity_actions_and_p1.test.mjs',
     ], { cwd: REPO_ROOT, stdio: 'inherit' });
   }
 

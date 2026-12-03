@@ -64,30 +64,36 @@
     return parts.join('');
   }
 
-  function buildRefElementHtml(rawTarget, displayHtml, { refMeta = null, kind = 'inline_path', isCodeChip = false, deadTargetSet = null } = {}) {
+  function buildRefElementHtml(
+    rawTarget,
+    displayHtml,
+    { refMeta = null, kind = 'inline_path', isCodeChip = false, deadTargetSet = null, lineNo = null } = {}
+  ) {
     const clean = String(rawTarget || '').trim();
     const baseCls = isCodeChip ? 'aw-md-file-chip' : 'aw-md-file-link';
+    const lineAttr = Number.isFinite(Number(lineNo)) && Number(lineNo) > 0 ? ` data-aw-ref-line="${Number(lineNo)}"` : '';
 
     if (refMeta) {
       const cat = String(refMeta.category || '');
       if (refMeta.openable) {
         const iconHtml = isCodeChip ? pickChipIcon(refMeta) : '';
         const tip = refMeta.reasonTitle || (refMeta.isDirectory ? '点击在侧边栏浏览目录' : '点击在侧边栏打开');
-        return `<a class="${baseCls} aw-md-ref" href="#" draggable="true" data-aw-link="${esc(clean)}" data-aw-ref-key="${esc(clean)}" data-aw-ref-kind="${esc(kind)}" data-aw-ref-cat="${esc(cat)}" data-aw-openable="1" data-aw-resolved="${esc(refMeta.resolvedPath || '')}" data-aw-dir="${refMeta.isDirectory ? '1' : '0'}" data-dead="0" title="${esc(tip)}">${iconHtml}<span class="aw-md-ref-txt">${displayHtml}</span></a>`;
+        return `<a class="${baseCls} aw-md-ref" href="#" draggable="true" data-aw-link="${esc(clean)}" data-aw-ref-key="${esc(clean)}" data-aw-ref-kind="${esc(kind)}" data-aw-ref-cat="${esc(cat)}"${lineAttr} data-aw-openable="1" data-aw-resolved="${esc(refMeta.resolvedPath || '')}" data-aw-dir="${refMeta.isDirectory ? '1' : '0'}" data-dead="0" title="${esc(tip)}">${iconHtml}<span class="aw-md-ref-txt">${displayHtml}</span></a>`;
       }
       const tipPrefix = refMeta.badge ? `[${refMeta.badge}] ` : '';
       const tip = `${tipPrefix}${refMeta.reasonTitle || '暂无法在侧边栏打开（点击查看原因）'}`;
-      return `<button type="button" class="${baseCls} aw-md-ref aw-md-ref-unopenable" data-aw-link="${esc(clean)}" data-aw-ref-key="${esc(clean)}" data-aw-ref-kind="${esc(kind)}" data-aw-ref-cat="${esc(cat)}" data-aw-openable="0" data-dead="1" title="${esc(tip)}"><span class="aw-md-ref-txt">${displayHtml}</span></button>`;
+      return `<button type="button" class="${baseCls} aw-md-ref aw-md-ref-unopenable" data-aw-link="${esc(clean)}" data-aw-ref-key="${esc(clean)}" data-aw-ref-kind="${esc(kind)}" data-aw-ref-cat="${esc(cat)}"${lineAttr} data-aw-openable="0" data-dead="1" title="${esc(tip)}"><span class="aw-md-ref-txt">${displayHtml}</span></button>`;
     }
 
     // Legacy fallback when caller does not supply refMap
     const isDead = Boolean(deadTargetSet?.has(clean));
-    return `<a class="${baseCls} aw-md-ref" href="#" draggable="true" data-aw-link="${esc(clean)}" data-aw-ref-key="${esc(clean)}" data-aw-ref-kind="${esc(kind)}" data-aw-openable="${isDead ? '0' : '1'}" data-dead="${isDead ? '1' : '0'}">${displayHtml}</a>`;
+    return `<a class="${baseCls} aw-md-ref" href="#" draggable="true" data-aw-link="${esc(clean)}" data-aw-ref-key="${esc(clean)}" data-aw-ref-kind="${esc(kind)}"${lineAttr} data-aw-openable="${isDead ? '0' : '1'}" data-dead="${isDead ? '1' : '0'}">${displayHtml}</a>`;
   }
 
-  function renderInline(rawText, opts = {}) {
+  function renderInline(rawText, opts = {}, lineNo = null) {
     const deadTargetSet = opts.deadSet || null;
     const refMap = opts.refMap && typeof opts.refMap === 'object' ? opts.refMap : null;
+    const effLineNo = Number.isFinite(Number(lineNo)) && Number(lineNo) > 0 ? Number(lineNo) : Number(opts.lineNo || 0) || null;
     const lookupRef = (k) => (refMap && Object.prototype.hasOwnProperty.call(refMap, k) ? refMap[k] : null);
     const tokens = [];
     const stash = (html) => {
@@ -120,6 +126,7 @@
           kind: 'markdown',
           isCodeChip: false,
           deadTargetSet,
+          lineNo: effLineNo,
         })
       );
     });
@@ -135,6 +142,7 @@
           kind: 'wikilink',
           isCodeChip: false,
           deadTargetSet,
+          lineNo: effLineNo,
         })
       );
     });
@@ -156,6 +164,7 @@
               kind: 'inline_path',
               isCodeChip: true,
               deadTargetSet,
+              lineNo: effLineNo,
             })
           );
         }
@@ -175,6 +184,7 @@
             kind: 'inline_path',
             isCodeChip: true,
             deadTargetSet,
+            lineNo: effLineNo,
           })
         );
       }
@@ -201,6 +211,7 @@
             kind: 'bare_path',
             isCodeChip: true,
             deadTargetSet,
+            lineNo: effLineNo,
           })
         )}${suffix}`;
       }
@@ -211,6 +222,7 @@
             kind: 'bare_path',
             isCodeChip: true,
             deadTargetSet,
+            lineNo: effLineNo,
           })
         )}${suffix}`;
       }
@@ -246,14 +258,16 @@
       const line = lines[i];
       const lineNo = i + 1;
 
-      // Fenced code block
+      // Fenced code block (respects N-backtick / N-tilde opening length for nested fences)
       const fence = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
-      if (fence) {
+      if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
         const marker = fence[1][0];
+        const fenceLen = fence[1].length;
         const lang = fence[2].trim();
+        const closeRe = new RegExp(`^\\s*${marker}{${fenceLen},}\\s*$`);
         const codeLines = [];
         i++;
-        while (i < lines.length && !new RegExp(`^\\s*${marker}{3,}\\s*$`).test(lines[i])) {
+        while (i < lines.length && !closeRe.test(lines[i])) {
           codeLines.push(lines[i]);
           i++;
         }
@@ -275,7 +289,7 @@
       if (h) {
         const level = h[1].length;
         headingSeq += 1;
-        out.push(`<h${level} id="aw-md-h-${headingSeq}" data-aw-line="${lineNo}">${renderInline(h[2], inlineOpts)}</h${level}>`);
+        out.push(`<h${level} id="aw-md-h-${headingSeq}" data-aw-line="${lineNo}">${renderInline(h[2], inlineOpts, lineNo)}</h${level}>`);
         i++;
         continue;
       }
@@ -297,15 +311,16 @@
             .split('|')
             .map((c) => c.trim());
         const headers = splitCells(line);
+        const headerLine = lineNo;
         i += 2;
         const rows = [];
         while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
           rows.push({ lineNo: i + 1, cells: splitCells(lines[i]) });
           i++;
         }
-        const thead = `<thead><tr>${headers.map((c) => `<th>${renderInline(c, inlineOpts)}</th>`).join('')}</tr></thead>`;
+        const thead = `<thead><tr>${headers.map((c) => `<th>${renderInline(c, inlineOpts, headerLine)}</th>`).join('')}</tr></thead>`;
         const tbody = `<tbody>${rows
-          .map((r) => `<tr data-aw-line="${r.lineNo}">${r.cells.map((c) => `<td>${renderInline(c, inlineOpts)}</td>`).join('')}</tr>`)
+          .map((r) => `<tr data-aw-line="${r.lineNo}">${r.cells.map((c) => `<td>${renderInline(c, inlineOpts, r.lineNo)}</td>`).join('')}</tr>`)
           .join('')}</tbody>`;
         out.push(`<div class="aw-md-tablewrap"><table>${thead}${tbody}</table></div>`);
         continue;
@@ -316,10 +331,10 @@
         const qLines = [];
         const startLine = lineNo;
         while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
-          qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+          qLines.push({ lineNo: i + 1, text: lines[i].replace(/^\s*>\s?/, '') });
           i++;
         }
-        out.push(`<blockquote data-aw-line="${startLine}">${qLines.map((l) => renderInline(l, inlineOpts)).join('<br/>')}</blockquote>`);
+        out.push(`<blockquote data-aw-line="${startLine}">${qLines.map((l) => renderInline(l.text, inlineOpts, l.lineNo)).join('<br/>')}</blockquote>`);
         continue;
       }
 
@@ -335,10 +350,10 @@
           if (taskMatch) {
             const checked = taskMatch[1].toLowerCase() === 'x';
             items.push(
-              `<li data-aw-line="${itemLine}"><span class="aw-task-box" data-checked="${checked ? '1' : '0'}">${checked ? '✓' : ''}</span>${renderInline(taskMatch[2], inlineOpts)}</li>`
+              `<li data-aw-line="${itemLine}"><span class="aw-task-box" data-checked="${checked ? '1' : '0'}">${checked ? '✓' : ''}</span>${renderInline(taskMatch[2], inlineOpts, itemLine)}</li>`
             );
           } else {
-            items.push(`<li data-aw-line="${itemLine}">${renderInline(body, inlineOpts)}</li>`);
+            items.push(`<li data-aw-line="${itemLine}">${renderInline(body, inlineOpts, itemLine)}</li>`);
           }
           i++;
         }
@@ -354,10 +369,10 @@
         lines[i].trim() &&
         !/^\s*(?:#{1,6}\s+|`{3,}|~{3,}|>\s?|[-*+]\s+|\d+\.\s+|---+|\*\*\*+)/.test(lines[i])
       ) {
-        pLines.push(lines[i]);
+        pLines.push({ lineNo: i + 1, text: lines[i] });
         i++;
       }
-      out.push(`<p data-aw-line="${pStart}">${pLines.map((l) => renderInline(l, inlineOpts)).join('<br/>')}</p>`);
+      out.push(`<p data-aw-line="${pStart}">${pLines.map((l) => renderInline(l.text, inlineOpts, l.lineNo)).join('<br/>')}</p>`);
     }
 
     return out.join('\n');

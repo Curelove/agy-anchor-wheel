@@ -589,6 +589,18 @@
     return null;
   }
 
+  function resolveEntityActions() {
+    if (typeof globalThis !== 'undefined' && globalThis.AnchorWheelEntityActions) {
+      return globalThis.AnchorWheelEntityActions;
+    }
+    if (typeof module !== 'undefined' && module.exports) {
+      try {
+        return require('./entity_actions.js');
+      } catch {}
+    }
+    return null;
+  }
+
   let activeRefDiagCleanup = null;
 
   function closeActiveRefDiagnosticPopover() {
@@ -679,9 +691,37 @@
         </div>`
       : '';
 
+    const EA = resolveEntityActions();
+    const wsRoots = typeof handlers.getWorkspaceRoots === 'function' ? handlers.getWorkspaceRoots() || [] : [];
+    const diagEntity = {
+      kind: 'unresolved_ref',
+      category: cat,
+      openable: false,
+      rawTarget,
+      resolvedPath,
+      path: resolvedPath,
+      sourcePath: handlers.sourcePath || refInfo.sourcePath || '',
+      sourceLine: handlers.sourceLine || refInfo.sourceLine || refInfo.line || null,
+      candidates,
+      matchedFiles,
+      parentDirExists: Boolean(refInfo.parentDirExists),
+      parentDirPath: refInfo.parentDirPath || '',
+      canOpenExternal: Boolean(refInfo.canOpenExternal),
+      canReveal: Boolean(refInfo.canReveal),
+      isDirectory: Boolean(refInfo.isDirectory),
+      title: rawTarget || resolvedPath,
+    };
+    const diagQuoteText =
+      cat !== 'blocked_sensitive' && cat !== 'blocked_unc_or_device' && EA?.formatEntityForComposer
+        ? EA.formatEntityForComposer(diagEntity, wsRoots)
+        : '';
+
     const actions = [];
     if (refInfo.canOpenExternal && resolvedPath && typeof handlers.onOpenExternal === 'function') {
       actions.push(`<button type="button" class="aw-primary-btn aw-md-ref-act" data-aw-ref-act="external">用系统软件打开</button>`);
+    }
+    if (diagQuoteText && typeof handlers.onQuoteToComposer === 'function') {
+      actions.push(`<button type="button" class="aw-ghost-btn aw-md-ref-act aw-md-ref-act-quote" data-aw-ref-act="quote">引用到输入框</button>`);
     }
     if (
       (cat === 'missing_file' || cat === 'wildcard_pattern' || cat === 'broken_symlink') &&
@@ -697,7 +737,7 @@
     if (cat === 'missing_file' && typeof handlers.onSearchFileName === 'function') {
       actions.push(`<button type="button" class="aw-ghost-btn aw-md-ref-act" data-aw-ref-act="search">全局文件检索</button>`);
     }
-    if (displayPath) {
+    if (displayPath && cat !== 'blocked_sensitive') {
       actions.push(`<button type="button" class="aw-ghost-btn aw-md-ref-act" data-aw-ref-act="copy">复制路径</button>`);
     }
 
@@ -729,12 +769,14 @@
     };
     const onKeyDown = (ev) => {
       if (ev.key === 'Escape') {
+        if (EA?.isMenuOpen?.()) return;
         ev.preventDefault();
         ev.stopPropagation();
         close();
       }
     };
     const onDocDown = (ev) => {
+      if (ev.target?.closest?.('.aw-ctx-menu')) return;
       if (!pop.contains(ev.target)) {
         close();
       }
@@ -761,6 +803,75 @@
           { background: Boolean(e.ctrlKey || e.metaKey) }
         );
       });
+      itemBtn.addEventListener('contextmenu', (e) => {
+        if (e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) return;
+        if (!EA?.openEntityContextMenu) return;
+        e.preventDefault();
+        e.stopPropagation();
+        handlers.previewCtrl?.hide?.();
+        const candEntity = {
+          kind: item.isDirectory ? 'directory' : 'file',
+          path: item.path,
+          resolvedPath: item.path,
+          title: item.name || item.path,
+          isDirectory: Boolean(item.isDirectory),
+          openable: true,
+        };
+        if (typeof handlers.onContextMenuEntity === 'function') {
+          handlers.onContextMenuEntity(candEntity, e, itemBtn);
+          return;
+        }
+        EA.openEntityContextMenu({
+          doc,
+          entity: candEntity,
+          x: e.clientX,
+          y: e.clientY,
+          workspaceRoots: typeof handlers.getWorkspaceRoots === 'function' ? handlers.getWorkspaceRoots() || [] : [],
+          theme: themeVal,
+          handlers: {
+            onQuoteToComposer: handlers.onQuoteToComposer
+              ? (qTxt, ent) => {
+                  close();
+                  return handlers.onQuoteToComposer(qTxt, ent);
+                }
+              : null,
+            onOpenTab: handlers.onOpenLocalRef
+              ? (ent) => {
+                  close();
+                  handlers.onOpenLocalRef(
+                    { resolvedPath: ent.path, isDirectory: Boolean(ent.isDirectory), label: ent.title },
+                    { background: false }
+                  );
+                }
+              : null,
+            onOpenBgTab: handlers.onOpenLocalRef
+              ? (ent) => {
+                  close();
+                  handlers.onOpenLocalRef(
+                    { resolvedPath: ent.path, isDirectory: Boolean(ent.isDirectory), label: ent.title },
+                    { background: true }
+                  );
+                }
+              : null,
+            onReveal: handlers.onRevealPath
+              ? (p, rOpts) => {
+                  close();
+                  return handlers.onRevealPath(p, rOpts);
+                }
+              : null,
+            onOpenParent: handlers.onRevealPath
+              ? (p) => {
+                  close();
+                  return handlers.onRevealPath(p, { isDirectory: true, preferDirectory: true });
+                }
+              : null,
+            onCopyPath: async (p) => {
+              const ok = await copyReliable(p);
+              if (ok) handlers.onNotify?.('已复制目标路径');
+            },
+          },
+        });
+      });
       if (handlers.previewCtrl?.scheduleShow) {
         itemBtn.addEventListener('mouseenter', () => {
           handlers.previewCtrl.scheduleShow(
@@ -776,6 +887,10 @@
     pop.querySelector('[data-aw-ref-act="external"]')?.addEventListener('click', () => {
       close();
       handlers.onOpenExternal?.(resolvedPath);
+    });
+    pop.querySelector('[data-aw-ref-act="quote"]')?.addEventListener('click', () => {
+      close();
+      if (diagQuoteText) handlers.onQuoteToComposer?.(diagQuoteText, diagEntity);
     });
     pop.querySelector('[data-aw-ref-act="open-parent"]')?.addEventListener('click', () => {
       close();
@@ -886,6 +1001,7 @@
     const shell = mark(doc.createElement('div'));
     shell.className = 'aw-doc-viewer';
     shell.setAttribute('data-aw-doc-format', format);
+    if (docData.path) shell.setAttribute('data-aw-doc-path', String(docData.path));
     shell.setAttribute('data-aw-paper', paperMode ? '1' : '0');
 
     const mdRefSummary = isMarkdownDoc ? docData.refSummary || null : null;
@@ -1129,7 +1245,7 @@
           const cards = hiresCache.slides
             .map(
               (sl, idx) => `
-              <section class="aw-slide-frame-wrap" id="aw-slide-${idx + 1}">
+              <section class="aw-slide-frame-wrap" id="aw-slide-${idx + 1}" data-slide-no="${idx + 1}">
                 <div class="aw-slide-meta-line">
                   <span class="aw-slide-idx">${String(idx + 1).padStart(2, '0')} / ${String(hiresCache.slides.length).padStart(2, '0')}</span>
                   <span class="aw-slide-caption">${esc(outline[idx]?.title?.replace(/^\d+\.\s*/, '') || `第 ${idx + 1} 页`)}</span>
@@ -1210,7 +1326,13 @@
             return;
           }
           opts.previewCtrl?.hide?.();
+          const refLineNo = Number(refEl.getAttribute('data-aw-ref-line') || 0) || info.line || null;
           openRefDiagnosticPopover(doc, refEl, info, {
+            sourcePath: docData.path || '',
+            sourceLine: refLineNo,
+            getWorkspaceRoots: opts.getWorkspaceRoots,
+            onQuoteToComposer: opts.onQuoteToComposer,
+            onContextMenuEntity: opts.onContextMenuEntity,
             onOpenLocalRef: opts.onOpenLocalRef,
             onOpenExternal: opts.onOpenExternal,
             onRevealPath: opts.onRevealPath,
@@ -1219,6 +1341,134 @@
             previewCtrl: opts.previewCtrl,
             themeHost: shell.closest?.('[data-aw-theme]') || shell,
             portalRoot: opts.portalRoot || doc.body,
+          });
+        };
+
+        const openMdRefContextMenu = async (refEl, ev) => {
+          const EA = resolveEntityActions();
+          const rawKey = refEl.getAttribute('data-aw-ref-key') || refEl.getAttribute('data-aw-link') || '';
+          if (!rawKey) return;
+          const clientX = ev.clientX;
+          const clientY = ev.clientY;
+          const evTarget = ev.target;
+          const kind = refEl.getAttribute('data-aw-ref-kind') || 'inline_path';
+          const refLine = Number(refEl.getAttribute('data-aw-ref-line') || 0) || null;
+          let info = refMap[rawKey] || null;
+          if ((!info || !info.openable) && typeof opts.onResolveMdRef === 'function') {
+            try {
+              const live = await opts.onResolveMdRef({
+                sourcePath: docData.path || '',
+                rawTarget: rawKey,
+                kind,
+              });
+              if (live && live.ok && live.ref) {
+                info = live.ref;
+                refMap[rawKey] = info;
+                refEl.setAttribute('data-aw-openable', info.openable ? '1' : '0');
+                refEl.setAttribute('data-aw-ref-cat', String(info.category || ''));
+                refEl.setAttribute('data-dead', info.openable ? '0' : '1');
+                if (info.openable) {
+                  refEl.classList.remove('aw-md-ref-unopenable');
+                  refEl.setAttribute('data-aw-resolved', info.resolvedPath || '');
+                  refEl.setAttribute('data-aw-dir', info.isDirectory ? '1' : '0');
+                } else {
+                  refEl.classList.add('aw-md-ref-unopenable');
+                }
+              }
+            } catch {}
+          }
+          if (!shell.isConnected) return;
+          const openable = info ? Boolean(info.openable) : refEl.getAttribute('data-aw-openable') === '1';
+          const resolvedPath = info?.resolvedPath || refEl.getAttribute('data-aw-resolved') || '';
+          const isDir = info ? Boolean(info.isDirectory) : refEl.getAttribute('data-aw-dir') === '1';
+          const cat = info?.category || refEl.getAttribute('data-aw-ref-cat') || (openable ? (isDir ? 'local_dir' : 'local_file_previewable') : 'missing_file');
+          const entity = openable
+            ? {
+                kind: isDir ? 'directory' : 'file',
+                category: cat,
+                openable: true,
+                path: resolvedPath || rawKey,
+                resolvedPath: resolvedPath || rawKey,
+                rawTarget: rawKey,
+                title: info?.label || refEl.textContent?.trim() || rawKey,
+                isDirectory: isDir,
+                lineStart: info?.lineStart || null,
+                canOpenExternal: Boolean(info?.canOpenExternal),
+                canReveal: info?.canReveal !== false,
+                sourcePath: docData.path || '',
+                sourceLine: refLine || info?.line || null,
+              }
+            : {
+                kind: 'unresolved_ref',
+                category: cat,
+                openable: false,
+                path: resolvedPath,
+                resolvedPath,
+                rawTarget: rawKey,
+                title: refEl.textContent?.trim() || rawKey,
+                isDirectory: isDir,
+                candidates: Array.isArray(info?.candidates) ? info.candidates : [],
+                matchedFiles: Array.isArray(info?.matchedFiles) ? info.matchedFiles : [],
+                parentDirExists: Boolean(info?.parentDirExists),
+                parentDirPath: info?.parentDirPath || '',
+                canOpenExternal: Boolean(info?.canOpenExternal),
+                canReveal: Boolean(info?.canReveal),
+                sourcePath: docData.path || '',
+                sourceLine: refLine || info?.line || null,
+              };
+          opts.previewCtrl?.hide?.();
+          if (typeof opts.onContextMenuEntity === 'function') {
+            opts.onContextMenuEntity(entity, { clientX, clientY, target: evTarget }, refEl);
+            return;
+          }
+          if (!EA?.openEntityContextMenu) return;
+          const themeHost = shell.closest?.('[data-aw-theme]') || shell;
+          EA.openEntityContextMenu({
+            doc,
+            entity,
+            x: clientX,
+            y: clientY,
+            workspaceRoots: typeof opts.getWorkspaceRoots === 'function' ? opts.getWorkspaceRoots() || [] : [],
+            activeFilePath: docData.path || '',
+            theme: themeHost?.getAttribute?.('data-aw-theme') || '',
+            handlers: {
+              onQuoteToComposer: opts.onQuoteToComposer,
+              onOpenTab: opts.onOpenLocalRef
+                ? (ent) =>
+                    opts.onOpenLocalRef(
+                      { resolvedPath: ent.path, isDirectory: Boolean(ent.isDirectory), label: ent.title, lineStart: ent.lineStart || null },
+                      { background: false }
+                    )
+                : null,
+              onOpenBgTab: opts.onOpenLocalRef
+                ? (ent) =>
+                    opts.onOpenLocalRef(
+                      { resolvedPath: ent.path, isDirectory: Boolean(ent.isDirectory), label: ent.title, lineStart: ent.lineStart || null },
+                      { background: true }
+                    )
+                : null,
+              onOpenParentTab: opts.onOpenLocalRef
+                ? (dirPath) =>
+                    opts.onOpenLocalRef(
+                      { resolvedPath: dirPath, isDirectory: true, label: dirPath.split(/[\\/]/).filter(Boolean).pop() || dirPath },
+                      { background: false }
+                    )
+                : null,
+              onOpenExternal: opts.onOpenExternal,
+              onReveal: opts.onRevealPath,
+              onOpenParent: opts.onRevealPath
+                ? (p) => opts.onRevealPath(p, { isDirectory: true, preferDirectory: true })
+                : null,
+              onSearchFileName: opts.onSearchFileName,
+              onCopyPath: async (p) => {
+                const ok = await copyPlainTextReliable(p);
+                if (ok) opts.onNotify?.('已复制目标路径');
+              },
+              onCopyText: async (txt, msg) => {
+                const ok = await copyPlainTextReliable(txt);
+                if (ok && msg) opts.onNotify?.(msg);
+              },
+            },
           });
         };
 
@@ -1250,6 +1500,12 @@
             ev.preventDefault();
             ev.stopPropagation();
             void handleMdRefActivate(refEl, { background: true });
+          });
+          refEl.addEventListener('contextmenu', (ev) => {
+            if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            void openMdRefContextMenu(refEl, ev);
           });
           refEl.addEventListener('dragstart', (ev) => {
             const resolved = refEl.getAttribute('data-aw-resolved') || '';
@@ -1283,14 +1539,27 @@
       } else if (hasSections && (isSpreadsheet || isEpub)) {
         const sec = docData.sections[activeSectionIdx] || docData.sections[0];
         canvasEl.className = isSpreadsheet ? 'aw-doc-canvas aw-doc-canvas-sheet' : 'aw-doc-canvas aw-doc-canvas-article';
+        if (isSpreadsheet) {
+          canvasEl.setAttribute('data-aw-sheet-name', String(sec?.title || ''));
+          canvasEl.removeAttribute('data-aw-section-title');
+        } else {
+          canvasEl.setAttribute('data-aw-section-title', String(sec?.title || ''));
+          canvasEl.removeAttribute('data-aw-sheet-name');
+        }
         canvasEl.innerHTML = sec?.html || '<p class="aw-doc-empty-msg">内容为空。</p>';
       } else if (isCsvLike || format === 'zip' || format === 'adobe') {
+        canvasEl.removeAttribute('data-aw-sheet-name');
+        canvasEl.removeAttribute('data-aw-section-title');
         canvasEl.className = 'aw-doc-canvas aw-doc-canvas-sheet';
         canvasEl.innerHTML = docData.bodyHtml || '<p class="aw-doc-empty-msg">内容为空。</p>';
       } else if (isPresentation) {
+        canvasEl.removeAttribute('data-aw-sheet-name');
+        canvasEl.removeAttribute('data-aw-section-title');
         canvasEl.className = 'aw-doc-canvas aw-doc-canvas-slides';
         canvasEl.innerHTML = docData.bodyHtml || '<p class="aw-doc-empty-msg">演示文稿为空。</p>';
       } else {
+        canvasEl.removeAttribute('data-aw-sheet-name');
+        canvasEl.removeAttribute('data-aw-section-title');
         canvasEl.className = 'aw-doc-canvas aw-doc-canvas-article';
         canvasEl.innerHTML = docData.bodyHtml || '<p class="aw-doc-empty-msg">文档正文为空。</p>';
       }
@@ -1651,6 +1920,63 @@
       focusFindHit(findIdx + 1);
     });
     shell.querySelector('[data-aw-find-nav="close"]')?.addEventListener('click', () => toggleFindBar(false));
+
+    // Cross-format coordinate right-click menu (slides, sheet rows, subtitle cues, archive entries, DOCX/EPUB headings)
+    canvasEl?.addEventListener('contextmenu', (ev) => {
+      if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+      if (ev.defaultPrevented) return;
+      const target = ev.target && ev.target.nodeType === 1 ? ev.target : ev.target?.parentElement;
+      if (!target) return;
+      if (target.closest?.('[data-aw-ref-key], button, a[href], input, select, textarea, .aw-media-stage, .aw-3d-stage')) {
+        return;
+      }
+      // If user has an active text selection inside the document, yield to selection context menu (which also carries coordinates)
+      try {
+        const sel = win?.getSelection?.();
+        if (sel && !sel.isCollapsed && String(sel.toString() || '').trim() && canvasEl.contains(sel.anchorNode)) {
+          return;
+        }
+      } catch {}
+      const EA = resolveEntityActions();
+      if (!EA?.extractDocCoordinateFromNode) return;
+      const coord = EA.extractDocCoordinateFromNode(target, {
+        filePath: docData.path || '',
+        format,
+        sheetName: canvasEl.getAttribute('data-aw-sheet-name') || '',
+        sectionTitle: canvasEl.getAttribute('data-aw-section-title') || '',
+        forSelection: false,
+      });
+      if (!coord) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (typeof opts.onContextMenuEntity === 'function') {
+        opts.onContextMenuEntity(coord, ev, target);
+        return;
+      }
+      if (!EA.openEntityContextMenu) return;
+      const themeHost = shell.closest?.('[data-aw-theme]') || shell;
+      EA.openEntityContextMenu({
+        doc,
+        entity: coord,
+        x: ev.clientX,
+        y: ev.clientY,
+        workspaceRoots: typeof opts.getWorkspaceRoots === 'function' ? opts.getWorkspaceRoots() || [] : [],
+        activeFilePath: docData.path || '',
+        theme: themeHost?.getAttribute?.('data-aw-theme') || '',
+        handlers: {
+          onQuoteToComposer: opts.onQuoteToComposer,
+          onReveal: opts.onRevealPath,
+          onCopyPath: async (p) => {
+            const ok = await copyPlainTextReliable(p);
+            if (ok) opts.onNotify?.('已复制文件路径');
+          },
+          onCopyText: async (txt, msg) => {
+            const ok = await copyPlainTextReliable(txt);
+            if (ok && msg) opts.onNotify?.(msg);
+          },
+        },
+      });
+    });
 
     renderActiveBody();
     updateEpubControls();

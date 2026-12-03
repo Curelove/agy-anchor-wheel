@@ -3938,14 +3938,26 @@ mark.aw-doc-hit[data-current="1"] {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+  flex: 1;
 }
 
-/* Native Side-Pane Right-Click Context Menu (Tree / Directory Row / Breadcrumb) */
+.aw-ctx-kbd {
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 12px;
+  font-family: var(--aw-font-mono);
+  color: var(--muted-foreground, var(--aw-fg-muted));
+  opacity: 0.78;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Native Side-Pane Right-Click Context Menu (Unified Entity & Selection Menu) */
 .aw-ctx-menu {
   position: fixed;
-  z-index: 2147483050;
+  z-index: 2147483647;
   min-width: 204px;
-  max-width: 280px;
+  max-width: 296px;
   padding: 4px;
   border-radius: 10px;
   background: var(--card, var(--aw-popover));
@@ -3994,6 +4006,119 @@ mark.aw-doc-hit[data-current="1"] {
 
 .aw-native-strip {
   container-type: inline-size;
+}
+
+.aw-native-strip .aw-tray,
+.aw-native-strip .aw-tray-btn {
+  flex-shrink: 0;
+}
+
+.aw-native-strip .aw-strip-spacer {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.aw-native-strip .aw-anchor-pill {
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.aw-native-strip .aw-status-pill {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aw-native-strip[data-aw-strip-tier="full"] {
+  gap: 5px;
+  padding: 4px 8px;
+}
+
+.aw-native-strip[data-aw-strip-tier="full"] .aw-status-pill {
+  padding: 0 7px;
+  gap: 4px;
+}
+
+.aw-native-strip[data-aw-strip-tier="full"] .aw-anchor-pill {
+  max-width: 148px;
+  padding: 0 7px;
+}
+
+.aw-native-strip[data-aw-strip-tier="compact"] {
+  gap: 3px;
+  padding: 4px 6px;
+}
+
+.aw-native-strip[data-aw-strip-tier="compact"] .aw-strip-compact-hide {
+  display: none;
+}
+
+.aw-native-strip[data-aw-strip-tier="compact"] .aw-status-pill {
+  padding: 0 6px;
+  font-size: 12px;
+  gap: 3px;
+}
+
+.aw-native-strip[data-aw-strip-tier="compact"] .aw-anchor-pill {
+  max-width: 96px;
+  padding: 0 6px;
+  gap: 4px;
+}
+
+.aw-native-strip[data-aw-strip-tier="compact"] .aw-anchor-pill-name {
+  max-width: 56px;
+}
+
+.aw-native-strip[data-aw-strip-tier="compact"] .aw-tray-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.aw-native-strip[data-aw-strip-tier="narrow"] {
+  gap: 4px;
+  padding: 4px 6px;
+}
+
+.aw-native-strip[data-aw-strip-tier="narrow"] .aw-anchor-pill {
+  max-width: 108px;
+  min-width: 0;
+  flex-shrink: 1;
+  padding: 0 6px;
+  gap: 4px;
+}
+
+.aw-native-strip[data-aw-strip-tier="narrow"] .aw-anchor-pill-name {
+  max-width: 64px;
+}
+
+.aw-native-strip[data-aw-strip-tier="narrow"] .aw-status-pill {
+  max-width: 116px;
+  min-width: 0;
+  flex-shrink: 1;
+  padding: 0 7px;
+  font-size: 12px;
+}
+
+.aw-native-strip[data-aw-strip-tier="narrow"] .aw-strip-spacer {
+  min-width: 2px;
+}
+
+.aw-strip-more-btn {
+  position: relative;
+}
+
+.aw-strip-more-btn[data-has-update="1"]::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--aw-accent);
+  box-shadow: 0 0 0 1.5px var(--background, var(--aw-bg));
 }
 
 @container (max-width: 440px) {
@@ -9758,6 +9883,19 @@ mark.aw-doc-hit[data-current="1"] {
   color: var(--primary-foreground, #ffffff);
 }
 
+.aw-finder-btn-quote {
+  gap: 3px;
+  padding: 0 8px;
+  font-weight: 500;
+  color: var(--aw-fg);
+}
+
+.aw-finder-btn-quote:hover:not(:disabled) {
+  background: var(--aw-accent-soft);
+  border-color: color-mix(in srgb, var(--aw-accent) 48%, transparent);
+  color: var(--aw-accent);
+}
+
 .aw-finder-icon-act {
   display: inline-flex;
   align-items: center;
@@ -11596,6 +11734,16 @@ button.aw-md-file-link.aw-md-ref-unopenable {
 .aw-md-ref-act {
   font-size: 12px;
   padding: 4px 10px;
+}
+
+.aw-md-ref-act-quote {
+  border-color: color-mix(in srgb, var(--aw-accent) 36%, var(--aw-border));
+  color: var(--aw-accent);
+}
+
+.aw-md-ref-act-quote:hover {
+  background: var(--aw-accent-soft);
+  border-color: var(--aw-accent);
 }
 
 /* Media Preview Quality Selector Pill & Popover */

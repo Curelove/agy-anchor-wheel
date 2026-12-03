@@ -250,7 +250,7 @@ test('standalone HTTP API serves UI assets, session ops, backlinks, and encoding
     ).json();
     assert.equal(revealBlockedRes.ok, false);
 
-    for (const staticPath of ['/nav_shared.js', '/bilateral_wheel.js', '/ae_tree.js', '/settings_modal.js', '/media_studio.js', '/doc_viewer.js']) {
+    for (const staticPath of ['/nav_shared.js', '/entity_actions.js', '/bilateral_wheel.js', '/ae_tree.js', '/settings_modal.js', '/media_studio.js', '/doc_viewer.js']) {
       const sr = await fetch(`${base}${staticPath}`);
       assert.equal(sr.status, 200);
     }

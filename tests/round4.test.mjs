@@ -502,7 +502,7 @@ test('Round 4 Integration 3: Standalone HTTP routes /api/media/annotations/* han
     assert.equal(deleted.deleted, true);
   } finally {
     await inst.stop();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
   }
 });
 
@@ -1522,7 +1522,7 @@ test('Round 4 E2E 5 (Headless Chromium): Full-module bidirectional click motion 
       });
     }
     await inst.stop();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
   }
 });
 

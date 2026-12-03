@@ -80,6 +80,7 @@ export function createRouterHandlers({
   updateService,
   getCdpStatus,
   pushNativeSync,
+  insertIntoComposer,
   ResponseCtor,
   isStandalone = false,
   standaloneToken = '',
@@ -121,6 +122,7 @@ export function createRouterHandlers({
     ['/app.js', 'frontend/app.js', 'application/javascript; charset=utf-8'],
     ['/wheel.css', 'shared/wheel_styles.css', 'text/css; charset=utf-8'],
     ['/nav_shared.js', 'shared/nav_shared.js', 'application/javascript; charset=utf-8'],
+    ['/entity_actions.js', 'shared/entity_actions.js', 'application/javascript; charset=utf-8'],
     ['/soundwave_orb.js', 'shared/soundwave_orb.js', 'application/javascript; charset=utf-8'],
     ['/wheel.js', 'shared/radial_wheel.js', 'application/javascript; charset=utf-8'],
     ['/bilateral_wheel.js', 'shared/bilateral_wheel.js', 'application/javascript; charset=utf-8'],
@@ -250,7 +252,7 @@ export function createRouterHandlers({
     if (typeof pushNativeSync === 'function') {
       try { pushNativeSync({ settings: next, updateInfo }); } catch {}
     }
-    return { ok: true, settings: next, update: updateInfo };
+    return { ok: true, settings: next, update: updateInfo, updateInfo };
   });
 
   routes.set('GET /api/session', (data) => {
@@ -625,6 +627,38 @@ export function createRouterHandlers({
     });
   });
 
+  routes.set('POST /api/composer/insert', async (data) => {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return makeResp(
+        JSON.stringify({ ok: false, inserted: false, error: 'JSON object body required' }),
+        'application/json; charset=utf-8',
+        400
+      );
+    }
+    const text = typeof data.text === 'string' ? data.text : '';
+    if (!text || !text.trim()) {
+      return makeResp(
+        JSON.stringify({ ok: false, inserted: false, error: 'Empty text' }),
+        'application/json; charset=utf-8',
+        400
+      );
+    }
+    if (text.length > 32768 || Buffer.byteLength(text, 'utf8') > 131072) {
+      return makeResp(
+        JSON.stringify({ ok: false, inserted: false, error: 'Text exceeds maximum length of 32768 characters' }),
+        'application/json; charset=utf-8',
+        413
+      );
+    }
+    if (typeof insertIntoComposer !== 'function') {
+      return { ok: false, inserted: false, reason: 'cdp_disconnected' };
+    }
+    return insertIntoComposer({
+      text,
+      conversationId: typeof data.conversationId === 'string' ? data.conversationId.trim() : '',
+    });
+  });
+
   routes.set('POST /api/launcher/generate', () => {
     const dataDir = stateStore.dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -673,13 +707,27 @@ export function createRouterHandlers({
     }
     const safe = resolveSafeReadPath(data?.path);
     if (!safe.ok) return makeResp(safe.error, 'text/plain; charset=utf-8', 404);
-    if (safe.stat.size > MAX_RAW_SERVE_BYTES) {
-      return makeResp('File too large for direct raw serve', 'text/plain; charset=utf-8', 413);
-    }
     const ext = path.extname(safe.filePath).toLowerCase();
     const contentType = getMediaMimeForExt(ext);
+    let fd = null;
     try {
-      const buf = fs.readFileSync(safe.filePath);
+      fd = fs.openSync(safe.filePath, 'r');
+      const fdStat = fs.fstatSync(fd);
+      if (!fdStat.isFile()) {
+        return makeResp('Target is not a regular file', 'text/plain; charset=utf-8', 404);
+      }
+      if (fdStat.size > MAX_RAW_SERVE_BYTES) {
+        return makeResp('File too large for direct raw serve', 'text/plain; charset=utf-8', 413);
+      }
+      const targetLen = fdStat.size;
+      const buf = Buffer.allocUnsafe(targetLen);
+      let offset = 0;
+      while (offset < targetLen) {
+        const readBytes = fs.readSync(fd, buf, offset, targetLen - offset, offset);
+        if (readBytes <= 0) break;
+        offset += readBytes;
+      }
+      const finalBuf = offset === targetLen ? buf : buf.subarray(0, offset);
       const isCrossOriginMedia = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|mp4|m4v|webm|mov|mkv|avi|mp3|wav|ogg|opus|flac|m4a|aac)$/i.test(ext);
       const secHeaders = {
         'Cache-Control': 'private, max-age=60',
@@ -690,9 +738,13 @@ export function createRouterHandlers({
       if (ext === '.svg') {
         secHeaders['Content-Disposition'] = 'attachment';
       }
-      return makeResp(buf, contentType, 200, secHeaders);
+      return makeResp(finalBuf, contentType, 200, secHeaders);
     } catch (err) {
       return makeResp(String(err?.message || err), 'text/plain; charset=utf-8', 500);
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
     }
   });
 

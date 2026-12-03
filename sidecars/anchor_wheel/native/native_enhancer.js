@@ -76,6 +76,10 @@
   let dragPayload = null;
   let domObserver = null;
   let obsThrottle = null;
+  let stripResizeObserver = null;
+  let stripResizeObservedEl = null;
+  let stripResizeRaf = 0;
+  let lastStripTier = 'full';
   let syncTimer = null;
   let bgUpdateTimer = null;
   let suppressAuxTimer = null;
@@ -975,6 +979,22 @@
       aeTreeInstance = W.AnchorWheelTree.createAeTree({
         ...sharedPreviewOpts,
         getHotkey,
+        onContextMenuNode: (node, ev) => {
+          if (!node?.path) return;
+          openUnifiedEntityMenu(
+            {
+              kind: node.isDirectory ? 'directory' : 'file',
+              path: node.path,
+              resolvedPath: node.path,
+              title: node.title || baseName(node.path),
+              isDirectory: Boolean(node.isDirectory),
+              openable: true,
+            },
+            ev.clientX,
+            ev.clientY,
+            { keepTree: true }
+          );
+        },
       });
     }
     if (!settingsModalInstance && W.AnchorWheelSettingsModal) {
@@ -985,16 +1005,48 @@
         container: D.body,
         getTheme: () => settings?.theme || 'auto',
         getClickMotion: () => Boolean(settings?.uiClickMotionEnabled),
+        getWorkspaceRoots: () => getCurrentWorkspaceRoots(),
         searchFiles: (params = {}) => callRpc('searchConversationFiles', params, 20000),
         onOpenFile: async (item) => {
           if (!item?.path) return;
           const ok = openPathInNativeTab(item.path);
           if (!ok) showToast('未能打开目标文件标签');
         },
+        onQuoteFile: async (item, formatted) => {
+          const text =
+            formatted ||
+            W.AnchorWheelEntityActions?.formatEntityForComposer?.(
+              { kind: 'file', path: item?.path || '', isDirectory: false },
+              getCurrentWorkspaceRoots()
+            ) ||
+            '';
+          if (!text) return false;
+          await quoteTextToHostComposer(text, `已引用到输入框：${baseName(item?.path || '')}`);
+          return true;
+        },
+        onPinAnchor: async (item) => {
+          if (!item?.path) return;
+          const res = await callRpc('sessionOp', {
+            op: 'pinAnchor',
+            path: item.path,
+            title: item.name || baseName(item.path),
+            isDirectory: false,
+          });
+          if (res?.ok && res.session) {
+            session = res.session;
+            applyNonDestructiveTabFolding();
+            renderStrip();
+            showToast(`已固定为母页：${baseName(item.path)}`);
+          }
+        },
         onOpenConversation: async (item) => openConversationById(item?.conversationId),
         onRevealFile: async (item) => {
           if (!item?.path) return;
-          const res = await callRpc('revealInExplorer', { path: item.path }, 8000);
+          const res = await callRpc(
+            'revealInExplorer',
+            { path: item.path, preferDirectory: Boolean(item.preferDirectory) },
+            8000
+          );
           if (!res?.ok) showToast(`定位文件夹失败：${res?.error || '未知错误'}`);
         },
         onNotify: (msg) => showToast(msg),
@@ -1601,6 +1653,7 @@
   }
 
   function closePopover() {
+    try { W.AnchorWheelEntityActions?.closeMenu?.(); } catch {}
     const portal = D.getElementById(PORTAL_ID);
     if (portal) portal.innerHTML = '';
     activePopoverName = '';
@@ -1932,11 +1985,18 @@
     }
   }
 
+  function getCurrentWorkspaceRoots() {
+    const { reduxStore } = discoverHostBridge();
+    return discoverWorkspaceRoots(reduxStore);
+  }
+
   function computeDisplayRelativePath(absPath) {
+    const roots = getCurrentWorkspaceRoots();
+    if (W.AnchorWheelEntityActions?.formatDisplayPath) {
+      return W.AnchorWheelEntityActions.formatDisplayPath(absPath, roots);
+    }
     const clean = String(absPath || '').trim().replace(/\\/g, '/');
     if (!clean) return '';
-    const { reduxStore } = discoverHostBridge();
-    const roots = discoverWorkspaceRoots(reduxStore);
     for (const r of roots) {
       const normRoot = String(r || '').replace(/\\/g, '/').replace(/\/+$/, '');
       if (!normRoot) continue;
@@ -1947,14 +2007,57 @@
     return clean;
   }
 
+  async function quoteTextToHostComposer(formattedText, okMsg = '已将引用填入对话输入框') {
+    const txt = String(formattedText || '');
+    if (!txt) return false;
+    if (insertTextIntoHostChatComposer(txt)) {
+      if (okMsg) showToast(okMsg);
+      return true;
+    }
+    await copyTextToClipboardUi(txt, '已复制引用内容，可直接粘贴到对话框');
+    return false;
+  }
+
+  function findHostChatComposer() {
+    return (
+      D.querySelector('[data-testid="agent-input-box"] [contenteditable="true"]') ||
+      D.querySelector('#antigravity\\.agentSidePanelInputBox [contenteditable="true"]') ||
+      D.querySelector('[data-testid="agent-input-box"] textarea')
+    );
+  }
+
   function insertTextIntoHostChatComposer(snippet) {
     const text = String(snippet || '').replace(/\r\n?/g, '\n');
     if (!text) return false;
-    const ce =
-      D.querySelector('[data-testid="agent-input-box"] [contenteditable="true"]') ||
-      D.querySelector('#antigravity\\.agentSidePanelInputBox [contenteditable="true"]') ||
-      D.querySelector('[data-testid="agent-input-box"] textarea');
+    const ce = findHostChatComposer();
     if (!ce) return false;
+
+    // Snapshot right-pane reading scroll positions BEFORE focusing the left chat composer
+    const rightCol = getRightPaneColumn();
+    const rightContent = getContentContainer(rightCol);
+    const rightScroll = docViewerInstance?.getScrollEl?.() || findScrollContainer(rightCol);
+    const savedScrollPairs = [];
+    const seenScrollEls = new Set();
+    for (const el of [rightScroll, rightContent, D.getElementById(OVERLAY_ID)]) {
+      if (el && el.isConnected && !seenScrollEls.has(el)) {
+        seenScrollEls.add(el);
+        savedScrollPairs.push([el, el.scrollTop]);
+      }
+    }
+    const restoreRightScroll = () => {
+      for (const [el, top] of savedScrollPairs) {
+        try {
+          if (el.isConnected && el.scrollTop !== top) el.scrollTop = top;
+        } catch {}
+      }
+    };
+    const finishInsert = () => {
+      restoreRightScroll();
+      if (typeof W.requestAnimationFrame === 'function') {
+        W.requestAnimationFrame(restoreRightScroll);
+      }
+      return true;
+    };
 
     const pillSelector = '[data-testid="entity-pill"], .inline-pill';
     const existing = String('value' in ce ? ce.value : ce.textContent || '');
@@ -1965,7 +2068,11 @@
     const needsSpace = !needsNewline && hasExistingContent && !/\s$/.test(existing);
     const payload = `${needsNewline ? '\n' : needsSpace ? ' ' : ''}${text}`;
 
-    try { ce.focus?.(); } catch {}
+    try {
+      ce.focus?.({ preventScroll: true });
+    } catch {
+      try { ce.focus?.(); } catch {}
+    }
 
     if ('value' in ce && typeof ce.value === 'string') {
       // Always perform lossless append at the end so existing text / selection is never overwritten
@@ -1977,7 +2084,7 @@
       try {
         ce.dispatchEvent(new Event('input', { bubbles: true }));
       } catch {}
-      return true;
+      return finishInsert();
     }
 
     const resolveAppendContainer = () => {
@@ -2032,7 +2139,7 @@
         });
         ce.dispatchEvent(pasteEv);
         if (pasteEv.defaultPrevented || hasDomMutated()) {
-          return true;
+          return finishInsert();
         }
       }
     } catch {}
@@ -2085,7 +2192,7 @@
         }
       } catch {}
     }
-    return true;
+    return finishInsert();
   }
 
   function resolveSelectionLineRangeInRightPane(sel) {
@@ -2121,10 +2228,10 @@
     if (settings.rightPaneSelectionMenuEnabled === false) return null;
     const el = rawEl && rawEl.nodeType === 1 ? rawEl : rawEl?.parentElement;
     if (!el || !isInsideRightContent(el)) return null;
-    // Yield completely inside editable fields, Companion menus, file pills, links, tree items & breadcrumbs
+    // Yield completely inside editable fields, Companion menus, file pills, links, MD chips, tree items & breadcrumbs
     if (
       el.closest?.(
-        'textarea, input, select, [contenteditable="true"], .monaco-editor, .cm-editor, .ag-omni-menu, .ag-omni-autolink, [role="treeitem"], button.inline-pill, [data-testid="entity-pill"], a[href], div[data-uri], .aw-editor-shell'
+        'textarea, input, select, [contenteditable="true"], .monaco-editor, .cm-editor, .ag-omni-menu, .ag-omni-autolink, [role="treeitem"], button.inline-pill, [data-testid="entity-pill"], a[href], [data-aw-ref-key], [data-aw-link], div[data-uri], .aw-editor-shell'
       )
     ) {
       return null;
@@ -2146,12 +2253,22 @@
     }
 
     const { lineStart, lineEnd } = resolveSelectionLineRangeInRightPane(sel);
+    const endNode = sel?.focusNode || (sel?.rangeCount ? sel.getRangeAt(0)?.endContainer : null) || null;
+    const coord = W.AnchorWheelEntityActions?.extractDocCoordinateFromNode
+      ? W.AnchorWheelEntityActions.extractDocCoordinateFromNode(sel?.anchorNode || el, {
+          filePath: activeFilePath || '',
+          format: lastRenderedDocData?.format || '',
+          forSelection: true,
+          endNode,
+        })
+      : null;
     return {
       selectedText,
       filePath: activeFilePath || '',
       title: activeFilePath ? baseName(activeFilePath) : '当前侧边栏内容',
       lineStart,
       lineEnd,
+      coord,
       canEdit: Boolean(
         activeFilePath &&
         !activeIsDirectory &&
@@ -2160,19 +2277,25 @@
     };
   }
 
-  function formatSelectionQuoteForComposer({ selectedText, filePath, lineStart, lineEnd }) {
-    const cleanTxt = String(selectedText || '').replace(/\r\n/g, '\n').trimEnd();
-    const relPath = filePath ? computeDisplayRelativePath(filePath) : '';
-    const lineSuffix = lineStart
-      ? lineEnd && lineEnd > lineStart
-        ? `#L${lineStart}-L${lineEnd}`
-        : `#L${lineStart}`
+  function formatSelectionQuoteForComposer(selCtx) {
+    if (W.AnchorWheelEntityActions?.formatEntityForComposer) {
+      return W.AnchorWheelEntityActions.formatEntityForComposer(
+        { kind: 'selection', ...(selCtx || {}) },
+        getCurrentWorkspaceRoots()
+      );
+    }
+    const cleanTxt = String(selCtx?.selectedText || '').replace(/\r\n/g, '\n').trimEnd();
+    const relPath = selCtx?.filePath ? computeDisplayRelativePath(selCtx.filePath) : '';
+    const lineSuffix = selCtx?.lineStart
+      ? selCtx.lineEnd && selCtx.lineEnd > selCtx.lineStart
+        ? `#L${selCtx.lineStart}-L${selCtx.lineEnd}`
+        : `#L${selCtx.lineStart}`
       : '';
     const refHead = relPath ? `@${relPath}${lineSuffix}` : '';
     if (!cleanTxt.includes('\n') && cleanTxt.length <= 90) {
       return refHead ? `${refHead} 「${cleanTxt.trim()}」 ` : `「${cleanTxt.trim()}」 `;
     }
-    const ext = filePath ? (filePath.split('.').pop() || '').toLowerCase() : '';
+    const ext = selCtx?.filePath ? (selCtx.filePath.split('.').pop() || '').toLowerCase() : '';
     const lang = /^[a-z0-9]{1,12}$/.test(ext) ? ext : '';
     return [
       refHead ? `参考 ${refHead} 中的片段：` : '参考以下片段：',
@@ -2184,103 +2307,41 @@
   }
 
   function openRightSelectionContextMenu(selCtx, x, y) {
-    if (!selCtx?.selectedText) return false;
+    if (!selCtx?.selectedText || !W.AnchorWheelEntityActions?.openSelectionContextMenu) return false;
     closeAllNavigators();
     closePopover();
     activePopoverName = 'sel-ctx-menu';
 
-    const portal = getPortalRoot();
-    const menu = markOwned(D.createElement('div'));
-    menu.className = 'aw-ctx-menu';
-    menu.setAttribute('data-aw-role', 'selection-ctx-menu');
-    menu.setAttribute('role', 'menu');
-    menu.addEventListener('click', (ev) => ev.stopPropagation());
-    menu.addEventListener('mousedown', (ev) => ev.stopPropagation());
-    menu.addEventListener('contextmenu', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
+    const handle = W.AnchorWheelEntityActions.openSelectionContextMenu({
+      doc: D,
+      selCtx,
+      x,
+      y,
+      workspaceRoots: getCurrentWorkspaceRoots(),
+      theme: getTheme(),
+      handlers: {
+        onCopySelection: (txt) => copyTextToClipboardUi(txt, '已复制选中内容'),
+        onQuoteToComposer: async (formatted) => {
+          if (insertTextIntoHostChatComposer(formatted)) {
+            showToast('已将选中片段填入对话输入框');
+          } else {
+            await copyTextToClipboardUi(formatted, '已复制引用片段，可直接粘贴到对话框');
+          }
+        },
+        onEditLocate: (ctx) =>
+          openEditorOverlay({
+            initialLocate: {
+              lineStart: ctx.lineStart,
+              selectionText: ctx.selectedText,
+            },
+          }),
+        onCopyPath: (p, title) => copyPathToClipboard(p, title),
+      },
+      onClose: () => {
+        if (activePopoverName === 'sel-ctx-menu') activePopoverName = '';
+      },
     });
-
-    const esc = (s) => (S?.esc ? S.esc(s) : String(s || ''));
-    const lineHint = selCtx.lineStart
-      ? selCtx.lineEnd && selCtx.lineEnd > selCtx.lineStart
-        ? ` · 第 ${selCtx.lineStart}-${selCtx.lineEnd} 行`
-        : ` · 第 ${selCtx.lineStart} 行`
-      : '';
-    const header = markOwned(D.createElement('div'));
-    header.className = 'aw-ctx-header';
-    header.innerHTML = `${S.pickIconForItem(selCtx.filePath || selCtx.title)}<span class="aw-ctx-header-name">${esc(selCtx.title)}${esc(lineHint)}</span>`;
-    menu.appendChild(header);
-
-    const addItem = (role, iconHtml, text, kbdHint, onClick) => {
-      const btn = markOwned(D.createElement('button'));
-      btn.type = 'button';
-      btn.className = 'aw-host-menuitem';
-      btn.setAttribute('role', 'menuitem');
-      btn.setAttribute('data-aw-sel-act', role);
-      btn.innerHTML = `${iconHtml}<span class="aw-host-menuitem-label">${esc(text)}</span>${kbdHint ? `<span class="aw-ctx-kbd">${esc(kbdHint)}</span>` : ''}`;
-      btn.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closePopover();
-        void onClick();
-      });
-      menu.appendChild(btn);
-    };
-
-    const quoteIcon =
-      W.AnchorWheelEditor?.EDITOR_ICONS?.sendAi ||
-      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
-    const editIcon =
-      W.AnchorWheelEditor?.EDITOR_ICONS?.edit ||
-      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
-
-    addItem('copy-selection', S.ICONS.copy, '复制选中内容', S.isMacPlatform?.() ? '⌘C' : 'Ctrl+C', () =>
-      copyTextToClipboardUi(selCtx.selectedText, '已复制选中内容')
-    );
-
-    addItem('quote-to-chat', quoteIcon, '引用选中片段到输入框', '@', async () => {
-      const formatted = formatSelectionQuoteForComposer(selCtx);
-      if (insertTextIntoHostChatComposer(formatted)) {
-        showToast('已将选中片段填入对话输入框');
-      } else {
-        await copyTextToClipboardUi(formatted, '已复制引用片段，可直接粘贴到对话框');
-      }
-    });
-
-    if (selCtx.canEdit) {
-      const sep = markOwned(D.createElement('div'));
-      sep.className = 'aw-ctx-sep';
-      menu.appendChild(sep);
-      addItem('edit-locate', editIcon, '进入编辑并定位到此段', '', () =>
-        openEditorOverlay({
-          initialLocate: {
-            lineStart: selCtx.lineStart,
-            selectionText: selCtx.selectedText,
-          },
-        })
-      );
-    }
-
-    if (selCtx.filePath && isLocalAbsolutePath(selCtx.filePath)) {
-      const sep2 = markOwned(D.createElement('div'));
-      sep2.className = 'aw-ctx-sep';
-      menu.appendChild(sep2);
-      addItem('copy-path', S.ICONS.file, '复制文件路径', '', () =>
-        copyPathToClipboard(selCtx.filePath, selCtx.title)
-      );
-    }
-
-    menu.style.left = `${Math.max(8, x)}px`;
-    menu.style.top = `${Math.max(8, y)}px`;
-    portal.appendChild(menu);
-
-    const r = menu.getBoundingClientRect();
-    const vw = W.innerWidth || 1200;
-    const vh = W.innerHeight || 800;
-    menu.style.left = `${Math.max(8, Math.min(vw - r.width - 8, x))}px`;
-    menu.style.top = `${Math.max(8, Math.min(vh - r.height - 8, y))}px`;
-    return true;
+    return Boolean(handle);
   }
 
   async function copyPathToClipboard(text, label = '') {
@@ -2525,91 +2586,114 @@
     );
   }
 
+  function openUnifiedEntityMenu(entity, x, y, { keepPopover = false, keepTree = false } = {}) {
+    if (!entity || !W.AnchorWheelEntityActions?.openEntityContextMenu) return false;
+    if (!keepTree) closeAllNavigators();
+    if (!keepPopover && !keepTree) {
+      closePopover();
+      activePopoverName = 'ctx-menu';
+    }
+
+    const labels = getSystemExplorerLabels({ preferEnglish: false });
+    const handle = W.AnchorWheelEntityActions.openEntityContextMenu({
+      doc: D,
+      entity,
+      x,
+      y,
+      workspaceRoots: getCurrentWorkspaceRoots(),
+      activeFilePath,
+      theme: getTheme(),
+      labels,
+      handlers: {
+        onQuoteToComposer: async (quoteText) => {
+          await quoteTextToHostComposer(quoteText, '已将引用追加填入对话输入框');
+        },
+        onReveal: (p, rOpts) => void revealPathInExplorer(p, rOpts || {}),
+        onOpenParent: (p) => void revealPathInExplorer(p, { isDirectory: true, preferDirectory: true }),
+        onCopyPath: (p, title) => void copyPathToClipboard(p, title),
+        onCopyText: (txt, msg) => void copyTextToClipboardUi(txt, msg),
+        onOpenTab: async (ent) => {
+          if (!keepPopover) closePopover();
+          await handleLinkActivation(
+            {
+              path: ent.resolvedPath || ent.path,
+              title: ent.title || baseName(ent.resolvedPath || ent.path),
+              lineStart: ent.lineStart || null,
+              isDirectory: Boolean(ent.isDirectory),
+            },
+            { background: false }
+          );
+          if (keepTree) await refreshPersistentNavigatorIfOpen();
+        },
+        onOpenBgTab: async (ent) => {
+          await handleLinkActivation(
+            {
+              path: ent.resolvedPath || ent.path,
+              title: ent.title || baseName(ent.resolvedPath || ent.path),
+              lineStart: ent.lineStart || null,
+              isDirectory: Boolean(ent.isDirectory),
+            },
+            { background: true }
+          );
+          if (keepTree) await refreshPersistentNavigatorIfOpen();
+        },
+        onOpenParentTab: async (dirPath) => {
+          if (!keepPopover) closePopover();
+          await handleLinkActivation(
+            { path: dirPath, title: baseName(dirPath), isDirectory: true },
+            { background: false }
+          );
+        },
+        onOpenExternal: async (p) => {
+          const extRes = await callRpc('openExternal', { path: p });
+          if (extRes?.ok) showToast('已调用系统默认应用打开');
+          else showToast(`外部打开失败：${extRes?.error || '未知错误'}`);
+        },
+        onSearchFileName: (name) => {
+          closePopover();
+          openFileFinderModal({ query: name, category: 'all' });
+        },
+        onOpenConversation: (ent) => void openConversationById(ent.conversationId),
+        onPinAnchor: async (ent) => {
+          const targetP = ent.resolvedPath || ent.path;
+          if (!targetP) return;
+          const res = await callRpc('sessionOp', {
+            op: 'pinAnchor',
+            path: targetP,
+            title: ent.title || baseName(targetP),
+            isDirectory: Boolean(ent.isDirectory),
+          });
+          if (res?.ok && res.session) {
+            session = res.session;
+            applyNonDestructiveTabFolding();
+            renderStrip();
+            showToast(`已固定为母页：${baseName(targetP)}`);
+          }
+        },
+      },
+      onClose: () => {
+        if (!keepPopover && !keepTree && activePopoverName === 'ctx-menu') {
+          activePopoverName = '';
+        }
+      },
+    });
+    return Boolean(handle);
+  }
+
   function openExplorerContextMenu(target, x, y) {
     if (!target?.path) return false;
-    closeAllNavigators();
-    closePopover();
-    activePopoverName = 'ctx-menu';
-
-    const portal = getPortalRoot();
-    const labels = getSystemExplorerLabels({ preferEnglish: false });
-    const menu = markOwned(D.createElement('div'));
-    menu.className = 'aw-ctx-menu';
-    menu.setAttribute('data-aw-role', 'explorer-ctx-menu');
-    menu.setAttribute('role', 'menu');
-    menu.addEventListener('click', (ev) => ev.stopPropagation());
-    menu.addEventListener('mousedown', (ev) => ev.stopPropagation());
-    menu.addEventListener('contextmenu', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-    });
-
-    const esc = (s) => (S?.esc ? S.esc(s) : String(s || ''));
-    const header = markOwned(D.createElement('div'));
-    header.className = 'aw-ctx-header';
-    header.title = target.path;
-    header.innerHTML = `${S.pickIconForItem(target)}<span class="aw-ctx-header-name">${esc(target.title || baseName(target.path))}</span>`;
-    menu.appendChild(header);
-
-    const addItem = (role, iconHtml, text, onClick) => {
-      const btn = markOwned(D.createElement('button'));
-      btn.type = 'button';
-      btn.className = 'aw-host-menuitem';
-      btn.setAttribute('role', 'menuitem');
-      btn.setAttribute('data-aw-ctx-act', role);
-      btn.innerHTML = `${iconHtml}<span class="aw-host-menuitem-label">${esc(text)}</span>`;
-      btn.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closePopover();
-        void onClick();
-      });
-      menu.appendChild(btn);
-    };
-
-    addItem(
-      'reveal',
-      S.ICONS.folderOpen,
-      target.isDirectory ? labels.openDir : labels.revealFile,
-      () => revealPathInExplorer(target.path, { isDirectory: target.isDirectory })
+    return openUnifiedEntityMenu(
+      {
+        kind: target.isDirectory ? 'directory' : 'file',
+        path: target.path,
+        resolvedPath: target.path,
+        title: target.title || baseName(target.path),
+        isDirectory: Boolean(target.isDirectory),
+        openable: true,
+      },
+      x,
+      y
     );
-
-    if (!target.isDirectory) {
-      addItem('open-parent', S.ICONS.folder, labels.openParent, () =>
-        revealPathInExplorer(target.path, { isDirectory: true, preferDirectory: true })
-      );
-    }
-
-    addItem('copy-path', S.ICONS.copy, labels.copyPath, () => copyPathToClipboard(target.path, target.title));
-
-    if (normKey(target.path) !== normKey(activeFilePath)) {
-      const sep = markOwned(D.createElement('div'));
-      sep.className = 'aw-ctx-sep';
-      menu.appendChild(sep);
-      addItem('open-tab', S.ICONS.externalTab, labels.openTab, async () => {
-        await handleLinkActivation(
-          {
-            path: target.path,
-            title: target.title || baseName(target.path),
-            isDirectory: Boolean(target.isDirectory),
-          },
-          { background: false }
-        );
-      });
-    }
-
-    menu.style.left = `${Math.max(8, x)}px`;
-    menu.style.top = `${Math.max(8, y)}px`;
-    portal.appendChild(menu);
-
-    const r = menu.getBoundingClientRect();
-    const vw = W.innerWidth || 1200;
-    const vh = W.innerHeight || 800;
-    const clampedLeft = Math.max(8, Math.min(vw - r.width - 8, x));
-    const clampedTop = Math.max(8, Math.min(vh - r.height - 8, y));
-    menu.style.left = `${clampedLeft}px`;
-    menu.style.top = `${clampedTop}px`;
-    return true;
   }
 
   function positionPortalPopover(pop, anchorEl) {
@@ -2794,6 +2878,15 @@
             }
             if (W.AnchorWheelDocViewer?.openRefDiagnosticPopover) {
               W.AnchorWheelDocViewer.openRefDiagnosticPopover(D, outBtn, liveInfo, {
+                sourcePath: activeFilePath,
+                sourceLine: o.line || null,
+                getWorkspaceRoots: getCurrentWorkspaceRoots,
+                onQuoteToComposer: async (quoteText) => {
+                  await quoteTextToHostComposer(quoteText, '已将引用追加填入对话输入框');
+                },
+                onContextMenuEntity: (ent, ev2) => {
+                  openUnifiedEntityMenu(ent, ev2.clientX, ev2.clientY, { keepPopover: true });
+                },
                 onOpenLocalRef: (refInfo, actOpts) => {
                   closePopover();
                   void handleLinkActivation(
@@ -2822,6 +2915,33 @@
               });
             }
           });
+          outBtn.addEventListener('contextmenu', (ev) => {
+            if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const isDir = Boolean(o.isDirectory || /[\\/]$/.test(o.rawTarget || ''));
+            const isOpenable = o.openable !== undefined ? Boolean(o.openable) : Boolean(o.exists);
+            const ent =
+              isOpenable && o.resolvedPath
+                ? {
+                    kind: isDir ? 'directory' : 'file',
+                    path: o.resolvedPath,
+                    resolvedPath: o.resolvedPath,
+                    title: o.label || baseName(o.resolvedPath),
+                    isDirectory: isDir,
+                    openable: true,
+                    lineStart: o.lineStart || null,
+                  }
+                : {
+                    ...o,
+                    kind: 'unresolved_ref',
+                    openable: false,
+                    sourcePath: activeFilePath,
+                    sourceLine: o.line || null,
+                    title: o.label || o.rawTarget || baseName(o.resolvedPath || ''),
+                  };
+            openUnifiedEntityMenu(ent, ev.clientX, ev.clientY, { keepPopover: true });
+          });
         }
       }
 
@@ -2833,6 +2953,29 @@
           const isDirectory = jBtn.getAttribute('data-aw-dir') === '1';
           closePopover();
           await handleLinkActivation({ path: p, title: baseName(p), lineStart: ln, isDirectory }, { background: false });
+        });
+        jBtn.addEventListener('contextmenu', (ev) => {
+          if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+          const p = jBtn.getAttribute('data-aw-jump');
+          if (!p) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          const ln = Number(jBtn.getAttribute('data-aw-line')) || null;
+          const isDirectory = jBtn.getAttribute('data-aw-dir') === '1';
+          openUnifiedEntityMenu(
+            {
+              kind: isDirectory ? 'directory' : 'file',
+              path: p,
+              resolvedPath: p,
+              title: baseName(p),
+              isDirectory,
+              openable: true,
+              lineStart: ln,
+            },
+            ev.clientX,
+            ev.clientY,
+            { keepPopover: true }
+          );
         });
       }
     };
@@ -2938,100 +3081,200 @@
       }
     });
     overlay.querySelector('#aw-ov-close')?.addEventListener('click', () => void toggleEncodingRepairOverlay(''));
-    overlay.addEventListener('click', (ev) => {
-      const copyBtn = ev.target?.closest?.('[data-aw-copy-code="1"]');
-      if (copyBtn) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const codeText = copyBtn.closest('.aw-md-codewrap, .aw-code-block')?.querySelector('pre code, pre')?.textContent || '';
-        if (codeText) {
+    overlay.__awEncRefMap = encRefMap;
+    if (!overlay.dataset.awEventsBound) {
+      overlay.dataset.awEventsBound = '1';
+      overlay.addEventListener('click', (ev) => {
+        const copyBtn = ev.target?.closest?.('[data-aw-copy-code="1"]');
+        if (copyBtn) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const codeText = copyBtn.closest('.aw-md-codewrap, .aw-code-block')?.querySelector('pre code, pre')?.textContent || '';
+          if (codeText) {
+            void (async () => {
+              await copyTextToClipboardUi(codeText, '');
+              const prevTxt = copyBtn.textContent;
+              copyBtn.textContent = '已复制';
+              showToast('代码已复制');
+              setTimeout(() => {
+                if (copyBtn.isConnected) copyBtn.textContent = prevTxt || '复制';
+              }, 1400);
+            })();
+          }
+          return;
+        }
+        const linkEl = ev.target?.closest?.('[data-aw-link], [data-aw-ref-key]');
+        if (linkEl) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const rawHref = linkEl.getAttribute('data-aw-ref-key') || linkEl.getAttribute('data-aw-link') || '';
+          const kind = linkEl.getAttribute('data-aw-ref-kind') || 'inline_path';
+          const sourceLine = Number(linkEl.getAttribute('data-aw-ref-line')) || null;
+          if (!rawHref) return;
+          if (/^https?:\/\//i.test(rawHref)) {
+            void callRpc('openExternal', { path: rawHref });
+            return;
+          }
           void (async () => {
-            await copyTextToClipboardUi(codeText, '');
-            const prevTxt = copyBtn.textContent;
-            copyBtn.textContent = '已复制';
-            showToast('代码已复制');
-            setTimeout(() => {
-              if (copyBtn.isConnected) copyBtn.textContent = prevTxt || '复制';
-            }, 1400);
+            const live = await callRpc(
+              'resolveMdRef',
+              {
+                sourcePath: activeFilePath,
+                rawTarget: rawHref,
+                kind,
+                workspaceRoots: getCurrentWorkspaceRoots(),
+              },
+              5000
+            );
+            const info = live?.ok && live.ref ? live.ref : null;
+            if (info && info.openable && info.resolvedPath) {
+              await handleLinkActivation(
+                {
+                  path: info.resolvedPath,
+                  title: info.label || baseName(info.resolvedPath),
+                  lineStart: info.lineStart || null,
+                  isDirectory: Boolean(info.isDirectory),
+                },
+                { background: Boolean(ev.ctrlKey || ev.metaKey) }
+              );
+              return;
+            }
+            if (info && !info.openable && W.AnchorWheelDocViewer?.openRefDiagnosticPopover) {
+              W.AnchorWheelDocViewer.openRefDiagnosticPopover(D, linkEl, info, {
+                sourcePath: activeFilePath,
+                sourceLine,
+                getWorkspaceRoots: getCurrentWorkspaceRoots,
+                onQuoteToComposer: async (quoteText) => {
+                  await quoteTextToHostComposer(quoteText, '已将引用追加填入对话输入框');
+                },
+                onContextMenuEntity: (ent, ev2) => {
+                  openUnifiedEntityMenu(ent, ev2.clientX, ev2.clientY, { keepPopover: true });
+                },
+                onOpenLocalRef: (refInfo, actOpts) =>
+                  void handleLinkActivation(
+                    {
+                      path: refInfo.resolvedPath,
+                      title: refInfo.label || baseName(refInfo.resolvedPath),
+                      lineStart: refInfo.lineStart || null,
+                      isDirectory: Boolean(refInfo.isDirectory),
+                    },
+                    { background: Boolean(actOpts?.background) }
+                  ),
+                onOpenExternal: async (p) => {
+                  const extRes = await callRpc('openExternal', { path: p });
+                  if (extRes?.ok) showToast('已调用系统默认应用打开');
+                  else showToast(`外部打开失败：${extRes?.error || '未知错误'}`);
+                },
+                onRevealPath: (p, rOpts) => void revealPathInExplorer(p, rOpts || {}),
+                onSearchFileName: (name) => openFileFinderModal({ query: name, category: 'all' }),
+                onNotify: (msg) => showToast(msg),
+                themeHost: overlay,
+                portalRoot: getPortalRoot(),
+              });
+              return;
+            }
+            const resolved = resolvePathRelativeToActive(rawHref);
+            if (resolved?.path) {
+              await handleLinkActivation(
+                {
+                  path: resolved.path,
+                  title: baseName(resolved.path),
+                  lineStart: resolved.lineStart || null,
+                  isDirectory: Boolean(resolved.isDirectory),
+                },
+                { background: Boolean(ev.ctrlKey || ev.metaKey) }
+              );
+            }
           })();
         }
-        return;
-      }
-      const linkEl = ev.target?.closest?.('[data-aw-link], [data-aw-ref-key]');
-      if (linkEl) {
+      });
+      overlay.addEventListener('contextmenu', (ev) => {
+        if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+        const linkEl = ev.target?.closest?.('[data-aw-ref-key], [data-aw-link]');
+        if (!linkEl) return;
+        const rawHref = linkEl.getAttribute('data-aw-ref-key') || linkEl.getAttribute('data-aw-link') || '';
+        if (!rawHref) return;
         ev.preventDefault();
         ev.stopPropagation();
-        const rawHref = linkEl.getAttribute('data-aw-ref-key') || linkEl.getAttribute('data-aw-link') || '';
         const kind = linkEl.getAttribute('data-aw-ref-kind') || 'inline_path';
-        if (!rawHref) return;
+        const sourceLine = Number(linkEl.getAttribute('data-aw-ref-line')) || null;
+        const cx = ev.clientX;
+        const cy = ev.clientY;
         if (/^https?:\/\//i.test(rawHref)) {
-          void callRpc('openExternal', { path: rawHref });
+          openUnifiedEntityMenu(
+            { kind: 'external_url', path: rawHref, rawTarget: rawHref, title: rawHref, openable: true },
+            cx,
+            cy
+          );
           return;
         }
         void (async () => {
-          const live = await callRpc(
-            'resolveMdRef',
-            {
-              sourcePath: activeFilePath,
-              rawTarget: rawHref,
-              kind,
-              workspaceRoots: discoverWorkspaceRoots(discoverHostBridge().reduxStore),
-            },
-            5000
-          );
-          const info = live?.ok && live.ref ? live.ref : null;
-          if (info && info.openable && info.resolvedPath) {
-            await handleLinkActivation(
+          const cached = overlay.__awEncRefMap?.[rawHref] || null;
+          let info = cached;
+          try {
+            const live = await callRpc(
+              'resolveMdRef',
               {
-                path: info.resolvedPath,
-                title: info.label || baseName(info.resolvedPath),
-                lineStart: info.lineStart || null,
-                isDirectory: Boolean(info.isDirectory),
+                sourcePath: activeFilePath,
+                rawTarget: rawHref,
+                kind,
+                workspaceRoots: getCurrentWorkspaceRoots(),
               },
-              { background: Boolean(ev.ctrlKey || ev.metaKey) }
+              5000
+            );
+            if (live?.ok && live.ref) info = live.ref;
+          } catch {}
+          if (info && info.openable && info.resolvedPath) {
+            const isDir = Boolean(info.isDirectory);
+            openUnifiedEntityMenu(
+              {
+                kind: isDir ? 'directory' : 'file',
+                path: info.resolvedPath,
+                resolvedPath: info.resolvedPath,
+                title: info.label || baseName(info.resolvedPath),
+                isDirectory: isDir,
+                openable: true,
+                lineStart: info.lineStart || null,
+              },
+              cx,
+              cy
             );
             return;
           }
-          if (info && !info.openable && W.AnchorWheelDocViewer?.openRefDiagnosticPopover) {
-            W.AnchorWheelDocViewer.openRefDiagnosticPopover(D, linkEl, info, {
-              onOpenLocalRef: (refInfo, actOpts) =>
-                void handleLinkActivation(
-                  {
-                    path: refInfo.resolvedPath,
-                    title: refInfo.label || baseName(refInfo.resolvedPath),
-                    lineStart: refInfo.lineStart || null,
-                    isDirectory: Boolean(refInfo.isDirectory),
-                  },
-                  { background: Boolean(actOpts?.background) }
-                ),
-              onOpenExternal: async (p) => {
-                const extRes = await callRpc('openExternal', { path: p });
-                if (extRes?.ok) showToast('已调用系统默认应用打开');
-                else showToast(`外部打开失败：${extRes?.error || '未知错误'}`);
+          if (info) {
+            openUnifiedEntityMenu(
+              {
+                ...info,
+                kind: 'unresolved_ref',
+                openable: false,
+                sourcePath: activeFilePath,
+                sourceLine,
+                title: info.label || info.rawTarget || rawHref,
               },
-              onRevealPath: (p, rOpts) => void revealPathInExplorer(p, rOpts || {}),
-              onSearchFileName: (name) => openFileFinderModal({ query: name, category: 'all' }),
-              onNotify: (msg) => showToast(msg),
-              themeHost: overlay,
-              portalRoot: getPortalRoot(),
-            });
+              cx,
+              cy
+            );
             return;
           }
           const resolved = resolvePathRelativeToActive(rawHref);
           if (resolved?.path) {
-            await handleLinkActivation(
+            openUnifiedEntityMenu(
               {
+                kind: resolved.isDirectory ? 'directory' : 'file',
                 path: resolved.path,
+                resolvedPath: resolved.path,
                 title: baseName(resolved.path),
-                lineStart: resolved.lineStart || null,
                 isDirectory: Boolean(resolved.isDirectory),
+                openable: true,
+                lineStart: resolved.lineStart || null,
               },
-              { background: Boolean(ev.ctrlKey || ev.metaKey) }
+              cx,
+              cy
             );
           }
         })();
-      }
-    });
+      });
+    }
     renderStrip();
   }
 
@@ -3715,9 +3958,17 @@
                   { background: Boolean(actOpts?.background) }
                 )
             : null,
-          onRevealPath: mdTarget ? (p, rOpts) => void revealPathInExplorer(p, rOpts || {}) : null,
-          onSearchFileName: mdTarget ? (name) => openFileFinderModal({ query: name, category: 'all' }) : null,
+          onRevealPath: (p, rOpts) => void revealPathInExplorer(p, rOpts || {}),
+          onSearchFileName: (name) => openFileFinderModal({ query: name, category: 'all' }),
           onStartDragLocalRef: mdTarget ? (payload) => { dragPayload = payload; } : null,
+          getWorkspaceRoots: getCurrentWorkspaceRoots,
+          onQuoteToComposer: async (quoteText) => {
+            await quoteTextToHostComposer(quoteText, '已将引用追加填入对话输入框');
+          },
+          onContextMenuEntity: (ent, ev2) => {
+            const keepPop = Boolean(ev2?.target?.closest?.('.aw-md-ref-popover, .aw-popover'));
+            openUnifiedEntityMenu(ent, ev2.clientX, ev2.clientY, { keepPopover: keepPop });
+          },
           getDisplayPath: (p) => computeDisplayRelativePath(p),
           getTabHotkey: () => settings.tabCustomHotkey || 'Tab',
           mediaAlwaysPlugin: (settings.mediaPreviewStrategy || 'auto_yield') === 'always_plugin',
@@ -4287,6 +4538,37 @@
     });
   }
 
+  function computeStripTier(width) {
+    const w = Number(width) || 0;
+    if (w <= 0 || w >= 480) return 'full';
+    if (w >= 390) return 'compact';
+    return 'narrow';
+  }
+
+  function ensureStripResizeObserver(strip) {
+    if (!strip || typeof W.ResizeObserver !== 'function') return;
+    if (stripResizeObserver && stripResizeObservedEl === strip) return;
+    try { stripResizeObserver?.disconnect?.(); } catch {}
+    stripResizeObservedEl = strip;
+    stripResizeObserver = new W.ResizeObserver((entries) => {
+      if (destroyed || !strip.isConnected) return;
+      const w = entries?.[0]?.contentRect?.width || strip.getBoundingClientRect?.().width || 0;
+      const nextTier = computeStripTier(w);
+      if (nextTier !== lastStripTier) {
+        if (stripResizeRaf && typeof W.cancelAnimationFrame === 'function') {
+          try { W.cancelAnimationFrame(stripResizeRaf); } catch {}
+          stripResizeRaf = 0;
+        }
+        const schedule = typeof W.requestAnimationFrame === 'function' ? W.requestAnimationFrame : (fn) => setTimeout(fn, 16);
+        stripResizeRaf = schedule(() => {
+          stripResizeRaf = 0;
+          if (!destroyed && strip.isConnected) renderStrip();
+        });
+      }
+    });
+    try { stripResizeObserver.observe(strip); } catch {}
+  }
+
   function renderStrip() {
     const col = getRightPaneColumn();
     const contentEl = getContentContainer(col);
@@ -4301,6 +4583,13 @@
     }
     applyThemeAttr(strip);
 
+    const measuredW = strip.getBoundingClientRect?.().width || col.getBoundingClientRect?.().width || 0;
+    const stripTier = computeStripTier(measuredW);
+    const isNarrow = stripTier === 'narrow';
+    lastStripTier = stripTier;
+    strip.setAttribute('data-aw-strip-tier', stripTier);
+    ensureStripResizeObserver(strip);
+
     const hist = getEffectiveHistory();
     const canBack = hist.index > 0;
     const canFwd = hist.index >= 0 && hist.index < hist.entries.length - 1;
@@ -4308,6 +4597,156 @@
     const roleInfo = findGroupRole(activeFilePath);
     const backCount = activeFileLinks.backlinks?.length || 0;
     const outCount = activeFileLinks.outlinks?.length || 0;
+    const activeRichMeta = getActiveRichDocMeta();
+    const canEditActive = Boolean(
+      activeFilePath &&
+      !activeIsDirectory &&
+      W.AnchorWheelEditor?.isEditableTextPath?.(activeFilePath) &&
+      !activeRichMeta?.isBinaryDoc
+    );
+    const domHasMojibake = (() => {
+      if (!contentEl || activeIsDirectory || docOverlayVisible || activeRichMeta?.isBinaryDoc) return false;
+      return (contentEl.textContent || '').slice(0, 2000).includes('\uFFFD');
+    })();
+    const showEncodingBtn = Boolean(
+      activeFilePath &&
+      !activeIsDirectory &&
+      !activeRichMeta?.isBinaryDoc &&
+      (activeEncodingInfo?.isNonUtf8 || activeEncodingInfo?.mojibakeHint || domHasMojibake || encodingOverlayVisible)
+    );
+    const showDocPreviewBtn = Boolean(activeRichMeta && !docOverlayVisible);
+    const updState = getEffectiveUpdateState();
+    const hasUpdateNotice = Boolean(updState.shouldNotify && latestUpdateInfo?.latestVersion);
+    const expLabels = getSystemExplorerLabels({ preferEnglish: false });
+
+    const editIco =
+      W.AnchorWheelEditor?.EDITOR_ICONS?.edit ||
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+    const searchIco =
+      S?.ICONS?.search ||
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
+    const linkIco =
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>';
+    const previewIco =
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+    const moreIco =
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
+    const warnIco =
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+
+    const runPinAnchor = async () => {
+      const res = await callRpc('sessionOp', {
+        op: 'pinAnchor',
+        path: activeFilePath,
+        title: baseName(activeFilePath),
+        isDirectory: activeIsDirectory,
+      });
+      if (res.ok && res.session) session = res.session;
+      applyNonDestructiveTabFolding();
+      renderStrip();
+    };
+    const runUnpinAnchor = async () => {
+      if (!roleInfo?.group?.id) return;
+      const res = await callRpc('sessionOp', { op: 'unpinGroup', groupId: roleInfo.group.id });
+      if (res.ok && res.session) session = res.session;
+      applyNonDestructiveTabFolding();
+      renderStrip();
+    };
+    const runToggleEdit = () => {
+      if (editorOverlayVisible) {
+        const exitBtn = D.querySelector(`#${EDITOR_OVERLAY_ID} #aw-ed-exit`);
+        if (exitBtn) exitBtn.click();
+        else {
+          closeEditorOverlay({ restoreSiblings: true });
+          renderStrip();
+        }
+      } else {
+        void openEditorOverlay();
+      }
+    };
+
+    const docPillLabel = activeRichMeta
+      ? activeRichMeta.isAudio || activeRichMeta.isVideo
+        ? '插件预览'
+        : activeRichMeta.pillLabel || (activeRichMeta.optionalTable ? '表格预览' : `${activeRichMeta.badge} 预览`)
+      : '';
+    const encPillLabel = encodingOverlayVisible
+      ? '恢复原生'
+      : isNarrow
+      ? '修复乱码'
+      : `修复乱码 (${String(activeEncodingInfo?.encoding || 'GBK').toUpperCase()})`;
+    const linksLabel = activeIsDirectory
+      ? (() => {
+          const dirCount = cachedNavContext?.current?.children?.length || 0;
+          return backCount > 0 ? `被 ${backCount} 引用 · ${dirCount} 文件` : `目录 ${dirCount} 文件`;
+        })()
+      : backCount > 0
+      ? `被 ${backCount} 引用`
+      : `链接 ${outCount}`;
+
+    const buildEditButton = () => {
+      const editBtn = markOwned(D.createElement('button'));
+      editBtn.className = 'aw-status-pill';
+      editBtn.setAttribute('data-aw-role', 'edit-btn');
+      if (editorOverlayVisible) editBtn.setAttribute('data-has-links', '1');
+      editBtn.innerHTML = editorOverlayVisible
+        ? `${editIco}<span>正在编辑</span>`
+        : `${editIco}<span class="aw-strip-compact-hide">编辑</span>`;
+      editBtn.title = editorOverlayVisible
+        ? '退出侧边栏编辑并返回官方默认页面'
+        : '在侧边栏直接编辑此文档（自动保存并记录差异供 AI 查看）';
+      editBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      editBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        runToggleEdit();
+      });
+      return editBtn;
+    };
+
+    const buildDocPreviewButton = () => {
+      const docBtn = markOwned(D.createElement('button'));
+      docBtn.className = 'aw-status-pill';
+      docBtn.setAttribute('data-aw-role', 'doc-preview-btn');
+      const isMediaBtn = isMediaMeta(activeRichMeta);
+      if (
+        isMediaBtn ||
+        (!activeRichMeta.optionalMarkdown &&
+          lastHostPreviewState !== 'native_rich' &&
+          lastHostPreviewState !== 'companion_mounted')
+      ) {
+        docBtn.setAttribute('data-has-links', '1');
+      }
+      docBtn.textContent = docPillLabel;
+      docBtn.title = activeRichMeta.isAudio
+        ? '切换至音频插件预览（支持滚轮缩放、A-B 循环、200% 增益与批注发给 AI）'
+        : activeRichMeta.isVideo
+        ? '切换至视频插件预览（支持逐帧步进、同步音轨波形、全屏与画面圈选批注）'
+        : activeRichMeta.optionalMarkdown
+        ? '切换至 Markdown 插件预览（支持直接点击文中所有本地真实文件/文件夹，并精准诊断无法打开的原因）'
+        : activeRichMeta.optionalTable
+        ? `以结构化表格方式查看此 ${activeRichMeta.badge} 文件`
+        : lastHostPreviewState === 'native_rich'
+        ? `官方预览已显示；点击可切换至锚点轮盘 ${activeRichMeta.badge} 插件预览`
+        : `在右侧栏直接打开此 ${activeRichMeta.badge} 插件预览`;
+      docBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void openDocOverlay({ force: true });
+      });
+      return docBtn;
+    };
+
+    const buildEncodingButton = () => {
+      const encBtn = markOwned(D.createElement('button'));
+      encBtn.className = 'aw-status-pill';
+      encBtn.setAttribute('data-aw-role', 'encoding-btn');
+      encBtn.setAttribute('data-warn', '1');
+      encBtn.textContent = encPillLabel;
+      encBtn.addEventListener('click', () => void toggleEncodingRepairOverlay(''));
+      return encBtn;
+    };
 
     strip.innerHTML = '';
 
@@ -4380,221 +4819,254 @@
       strip.appendChild(pill);
     }
 
-    if (activeFilePath && (activeIsDirectory || /\.(md|mdx|markdown|txt)$/i.test(activeFilePath)) && (!roleInfo || roleInfo.role !== 'anchor')) {
-      const pinBtn = markOwned(D.createElement('button'));
-      pinBtn.className = 'aw-status-pill';
-      pinBtn.textContent = '设为母页';
-      pinBtn.title = activeIsDirectory ? '将当前文件夹固定为母页，自动折叠组内子文件标签' : '将当前文档固定为母页，自动折叠组内关联子标签';
-      pinBtn.addEventListener('click', async () => {
-        const res = await callRpc('sessionOp', {
-          op: 'pinAnchor',
-          path: activeFilePath,
-          title: baseName(activeFilePath),
-          isDirectory: activeIsDirectory,
-        });
-        if (res.ok && res.session) session = res.session;
-        applyNonDestructiveTabFolding();
-        renderStrip();
-      });
-      strip.appendChild(pinBtn);
-    } else if (roleInfo && roleInfo.role === 'anchor') {
-      const unpinBtn = markOwned(D.createElement('button'));
-      unpinBtn.className = 'aw-status-pill';
-      unpinBtn.textContent = '解绑';
-      unpinBtn.title = '取消当前母页分组，释放全部折叠标签';
-      unpinBtn.addEventListener('click', async () => {
-        const res = await callRpc('sessionOp', { op: 'unpinGroup', groupId: roleInfo.group.id });
-        if (res.ok && res.session) session = res.session;
-        applyNonDestructiveTabFolding();
-        renderStrip();
-      });
-      strip.appendChild(unpinBtn);
+    const canPinAnchor = Boolean(
+      activeFilePath &&
+      (activeIsDirectory || /\.(md|mdx|markdown|txt)$/i.test(activeFilePath)) &&
+      (!roleInfo || roleInfo.role !== 'anchor')
+    );
+    const canUnpinAnchor = Boolean(roleInfo && roleInfo.role === 'anchor');
+
+    if (!isNarrow) {
+      if (canPinAnchor) {
+        const pinBtn = markOwned(D.createElement('button'));
+        pinBtn.className = 'aw-status-pill';
+        pinBtn.textContent = '设为母页';
+        pinBtn.title = activeIsDirectory ? '将当前文件夹固定为母页，自动折叠组内子文件标签' : '将当前文档固定为母页，自动折叠组内关联子标签';
+        pinBtn.addEventListener('click', () => void runPinAnchor());
+        strip.appendChild(pinBtn);
+      } else if (canUnpinAnchor) {
+        const unpinBtn = markOwned(D.createElement('button'));
+        unpinBtn.className = 'aw-status-pill';
+        unpinBtn.textContent = '解绑';
+        unpinBtn.title = '取消当前母页分组，释放全部折叠标签';
+        unpinBtn.addEventListener('click', () => void runUnpinAnchor());
+        strip.appendChild(unpinBtn);
+      }
     }
 
     const spacer = markOwned(D.createElement('div'));
     spacer.className = 'aw-strip-spacer';
     strip.appendChild(spacer);
 
-    if (activeFilePath) {
-      if (
-        !activeIsDirectory &&
-        W.AnchorWheelEditor?.isEditableTextPath?.(activeFilePath) &&
-        !getActiveRichDocMeta()?.isBinaryDoc
-      ) {
-        const editBtn = markOwned(D.createElement('button'));
-        editBtn.className = 'aw-status-pill';
-        editBtn.setAttribute('data-aw-role', 'edit-btn');
-        if (editorOverlayVisible) editBtn.setAttribute('data-has-links', '1');
-        const editIco =
-          W.AnchorWheelEditor?.EDITOR_ICONS?.edit ||
-          '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
-        editBtn.innerHTML = `${editIco}<span>${editorOverlayVisible ? '正在编辑' : '编辑'}</span>`;
-        editBtn.title = editorOverlayVisible
-          ? '退出侧边栏编辑并返回官方默认页面'
-          : '在侧边栏直接编辑此文档（自动保存并记录差异供 AI 查看）';
-        editBtn.addEventListener('mousedown', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
+    if (isNarrow) {
+      // Narrow tier (< 390px): keep Back/Forward, Anchor Pill, at most one primary mode pill, ⋯ overflow menu, and Settings visible with zero clipping
+      let primarySlot = '';
+      if (canEditActive && editorOverlayVisible) {
+        primarySlot = 'edit';
+        strip.appendChild(buildEditButton());
+      } else if (showEncodingBtn) {
+        primarySlot = 'encoding';
+        strip.appendChild(buildEncodingButton());
+      } else if (showDocPreviewBtn) {
+        primarySlot = 'doc';
+        strip.appendChild(buildDocPreviewButton());
+      }
+
+      const moreBtn = markOwned(D.createElement('button'));
+      moreBtn.className = 'aw-tray-btn aw-strip-more-btn';
+      moreBtn.setAttribute('data-aw-role', 'strip-more-btn');
+      moreBtn.setAttribute('aria-label', '更多操作');
+      moreBtn.title = '更多操作（母页、层级、链接、目录与全局检索）';
+      if (hasUpdateNotice) moreBtn.setAttribute('data-has-update', '1');
+      moreBtn.innerHTML = moreIco;
+      moreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (D.querySelector('[data-aw-role="strip-more-menu"]')) {
+          W.AnchorWheelEntityActions?.closeMenu?.();
+          return;
+        }
+        const items = [];
+        if (canEditActive && primarySlot !== 'edit') {
+          items.push({
+            id: 'edit',
+            label: editorOverlayVisible ? '退出编辑' : '编辑文档',
+            icon: editIco,
+            onSelect: () => runToggleEdit(),
+          });
+        }
+        if (activeFilePath) {
+          const hkDisplay = S?.formatHotkeyLabel ? S.formatHotkeyLabel(settings.tabCustomHotkey || 'Tab') : (settings.tabCustomHotkey || 'Tab');
+          items.push({
+            id: 'tree',
+            label: '层级导览',
+            hint: hkDisplay,
+            icon: S.ICONS.tree,
+            onSelect: () => triggerTabNavigator(),
+          });
+          items.push({
+            id: 'links',
+            label: linksLabel,
+            icon: linkIco,
+            onSelect: () => openBacklinksPopover(moreBtn),
+          });
+        }
+        if (showDocPreviewBtn && primarySlot !== 'doc') {
+          items.push({
+            id: 'doc-preview',
+            label: docPillLabel,
+            icon: previewIco,
+            onSelect: () => void openDocOverlay({ force: true }),
+          });
+        }
+        if (showEncodingBtn && primarySlot !== 'encoding') {
+          items.push({
+            id: 'encoding',
+            label: encodingOverlayVisible ? '恢复原生预览' : `修复乱码 (${String(activeEncodingInfo?.encoding || 'GBK').toUpperCase()})`,
+            icon: warnIco,
+            onSelect: () => void toggleEncodingRepairOverlay(''),
+          });
+        }
+        if (canPinAnchor) {
+          items.push({
+            id: 'pin-anchor',
+            label: '设为母页',
+            icon: S.ICONS.anchor,
+            dividerBefore: items.length > 0,
+            onSelect: () => void runPinAnchor(),
+          });
+        } else if (canUnpinAnchor) {
+          items.push({
+            id: 'unpin-anchor',
+            label: '解绑母页',
+            icon: S.ICONS.anchor,
+            dividerBefore: items.length > 0,
+            onSelect: () => void runUnpinAnchor(),
+          });
+        }
+        if (isLocalAbsolutePath(activeFilePath)) {
+          items.push({
+            id: 'reveal',
+            label: activeIsDirectory ? expLabels.stripDir : expLabels.revealFile,
+            icon: S.ICONS.folderOpen,
+            dividerBefore: items.length > 0 && !canPinAnchor && !canUnpinAnchor,
+            onSelect: () => void revealPathInExplorer(activeFilePath, { isDirectory: activeIsDirectory }),
+          });
+        }
+        items.push({
+          id: 'file-finder',
+          label: '全局文件检索',
+          icon: searchIco,
+          dividerBefore: items.length > 0,
+          onSelect: () => openFileFinderModal(),
         });
-        editBtn.addEventListener('click', (e) => {
+        if (hasUpdateNotice) {
+          items.push({
+            id: 'update',
+            label: `发现新版 v${latestUpdateInfo.latestVersion}`,
+            icon: warnIco,
+            dividerBefore: true,
+            onSelect: () => {
+              sessionDismissedUpdateVer = latestUpdateInfo.latestVersion;
+              closeUpdatePushCard();
+              openSettingsModal({ initialTab: 'storage', focusUpdateSection: true });
+            },
+          });
+        }
+        if (W.AnchorWheelEntityActions?.openActionMenu) {
+          closePopover();
+          W.AnchorWheelEntityActions.openActionMenu({
+            doc: D,
+            anchorRect: moreBtn.getBoundingClientRect(),
+            alignRight: true,
+            roleAttr: 'strip-more-menu',
+            theme: getTheme(),
+            items: items.map((it) => ({ ...it, actionAttr: 'data-aw-more-act' })),
+          });
+        }
+      });
+      strip.appendChild(moreBtn);
+    } else {
+      if (activeFilePath) {
+        if (canEditActive) {
+          strip.appendChild(buildEditButton());
+        }
+
+        const treeBtn = markOwned(D.createElement('button'));
+        treeBtn.className = 'aw-status-pill';
+        treeBtn.setAttribute('data-aw-role', 'tree-btn');
+        const hkDisplay = S?.formatHotkeyLabel ? S.formatHotkeyLabel(settings.tabCustomHotkey || 'Tab') : (settings.tabCustomHotkey || 'Tab');
+        treeBtn.title = settings.tabTriggerAction === 'hold'
+          ? `层级导览 (按住 ${hkDisplay} 呼出、松开确认)`
+          : `常驻层级导览 (按 ${hkDisplay} 呼出与关闭)`;
+        treeBtn.innerHTML = `${S.ICONS.tree}<span class="aw-strip-compact-hide">层级</span>`;
+        treeBtn.addEventListener('click', (e) => {
           e.stopPropagation();
-          if (editorOverlayVisible) {
-            const exitBtn = D.querySelector(`#${EDITOR_OVERLAY_ID} #aw-ed-exit`);
-            if (exitBtn) exitBtn.click();
-            else {
-              closeEditorOverlay({ restoreSiblings: true });
-              renderStrip();
-            }
-          } else {
-            void openEditorOverlay();
-          }
+          triggerTabNavigator();
         });
-        strip.appendChild(editBtn);
+        strip.appendChild(treeBtn);
+
+        const linksBtn = markOwned(D.createElement('button'));
+        linksBtn.className = 'aw-status-pill';
+        linksBtn.setAttribute('data-aw-role', 'links-btn');
+        if (backCount > 0) linksBtn.setAttribute('data-has-links', '1');
+        linksBtn.textContent = linksLabel;
+        linksBtn.title = activeIsDirectory ? '查看文件夹直属文件与反向引用' : '查看反向引用与文中本地链接';
+        linksBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openBacklinksPopover(e.currentTarget);
+        });
+        strip.appendChild(linksBtn);
       }
 
-      const treeBtn = markOwned(D.createElement('button'));
-      treeBtn.className = 'aw-status-pill';
-      treeBtn.setAttribute('data-aw-role', 'tree-btn');
-      const hkDisplay = S?.formatHotkeyLabel ? S.formatHotkeyLabel(settings.tabCustomHotkey || 'Tab') : (settings.tabCustomHotkey || 'Tab');
-      treeBtn.title = settings.tabTriggerAction === 'hold'
-        ? `层级导览 (按住 ${hkDisplay} 呼出、松开确认)`
-        : `常驻层级导览 (按 ${hkDisplay} 呼出与关闭)`;
-      treeBtn.innerHTML = `${S.ICONS.tree}<span>层级</span>`;
-      treeBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        triggerTabNavigator();
-      });
-      strip.appendChild(treeBtn);
-
-      const linksBtn = markOwned(D.createElement('button'));
-      linksBtn.className = 'aw-status-pill';
-      linksBtn.setAttribute('data-aw-role', 'links-btn');
-      if (backCount > 0) linksBtn.setAttribute('data-has-links', '1');
-      if (activeIsDirectory) {
-        const dirCount = cachedNavContext?.current?.children?.length || 0;
-        linksBtn.textContent = backCount > 0 ? `被 ${backCount} 引用 · ${dirCount} 文件` : `目录 ${dirCount} 文件`;
-        linksBtn.title = '查看文件夹直属文件与反向引用';
-      } else {
-        linksBtn.textContent = backCount > 0 ? `被 ${backCount} 引用` : `链接 ${outCount}`;
-        linksBtn.title = '查看反向引用与文中本地链接';
+      if (showDocPreviewBtn) {
+        strip.appendChild(buildDocPreviewButton());
       }
-      linksBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openBacklinksPopover(e.currentTarget);
-      });
-      strip.appendChild(linksBtn);
-    }
 
-    const activeRichMeta = getActiveRichDocMeta();
-    if (activeRichMeta && !docOverlayVisible) {
-      const docBtn = markOwned(D.createElement('button'));
-      docBtn.className = 'aw-status-pill';
-      docBtn.setAttribute('data-aw-role', 'doc-preview-btn');
-      const isMediaBtn = isMediaMeta(activeRichMeta);
-      if (
-        isMediaBtn ||
-        (!activeRichMeta.optionalMarkdown &&
-          lastHostPreviewState !== 'native_rich' &&
-          lastHostPreviewState !== 'companion_mounted')
-      ) {
-        docBtn.setAttribute('data-has-links', '1');
+      if (showEncodingBtn) {
+        strip.appendChild(buildEncodingButton());
       }
-      const pillLabel = activeRichMeta.isAudio
-        ? '插件预览'
-        : activeRichMeta.isVideo
-        ? '插件预览'
-        : activeRichMeta.pillLabel || (activeRichMeta.optionalTable ? '表格预览' : `${activeRichMeta.badge} 预览`);
-      docBtn.textContent = pillLabel;
-      docBtn.title = activeRichMeta.isAudio
-        ? '切换至音频插件预览（支持滚轮缩放、A-B 循环、200% 增益与批注发给 AI）'
-        : activeRichMeta.isVideo
-        ? '切换至视频插件预览（支持逐帧步进、同步音轨波形、全屏与画面圈选批注）'
-        : activeRichMeta.optionalMarkdown
-        ? '切换至 Markdown 插件预览（支持直接点击文中所有本地真实文件/文件夹，并精准诊断无法打开的原因）'
-        : activeRichMeta.optionalTable
-        ? `以结构化表格方式查看此 ${activeRichMeta.badge} 文件`
-        : lastHostPreviewState === 'native_rich'
-        ? `官方预览已显示；点击可切换至锚点轮盘 ${activeRichMeta.badge} 插件预览`
-        : `在右侧栏直接打开此 ${activeRichMeta.badge} 插件预览`;
-      docBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        void openDocOverlay({ force: true });
-      });
-      strip.appendChild(docBtn);
-    }
 
-    const domHasMojibake = (() => {
-      if (!contentEl || activeIsDirectory || docOverlayVisible || activeRichMeta?.isBinaryDoc) return false;
-      return (contentEl.textContent || '').slice(0, 2000).includes('\uFFFD');
-    })();
-    if (
-      activeFilePath &&
-      !activeIsDirectory &&
-      !activeRichMeta?.isBinaryDoc &&
-      (activeEncodingInfo?.isNonUtf8 || activeEncodingInfo?.mojibakeHint || domHasMojibake || encodingOverlayVisible)
-    ) {
-      const encBtn = markOwned(D.createElement('button'));
-      encBtn.className = 'aw-status-pill';
-      encBtn.setAttribute('data-warn', '1');
-      encBtn.textContent = encodingOverlayVisible ? '恢复原生' : `修复乱码 (${String(activeEncodingInfo?.encoding || 'GBK').toUpperCase()})`;
-      encBtn.addEventListener('click', () => void toggleEncodingRepairOverlay(''));
-      strip.appendChild(encBtn);
-    }
-
-    if (isLocalAbsolutePath(activeFilePath)) {
-      const expLabels = getSystemExplorerLabels({ preferEnglish: false });
-      const revealBtn = markOwned(D.createElement('button'));
-      revealBtn.setAttribute('data-aw-role', 'reveal-btn');
-      if (activeIsDirectory) {
-        revealBtn.className = 'aw-status-pill';
-        revealBtn.title = `${expLabels.stripTipDir}\n${activeFilePath}`;
-        revealBtn.innerHTML = `${S.ICONS.folderOpen}<span class="aw-strip-reveal-label">${S?.esc ? S.esc(expLabels.stripDir) : expLabels.stripDir}</span>`;
-      } else {
-        revealBtn.className = 'aw-tray-btn';
-        revealBtn.title = `${expLabels.stripTipFile}\n${activeFilePath}`;
-        revealBtn.innerHTML = S.ICONS.folderOpen;
+      if (isLocalAbsolutePath(activeFilePath)) {
+        const revealBtn = markOwned(D.createElement('button'));
+        revealBtn.setAttribute('data-aw-role', 'reveal-btn');
+        if (activeIsDirectory) {
+          revealBtn.className = 'aw-status-pill';
+          revealBtn.title = `${expLabels.stripTipDir}\n${activeFilePath}`;
+          revealBtn.innerHTML = `${S.ICONS.folderOpen}<span class="aw-strip-reveal-label aw-strip-compact-hide">${S?.esc ? S.esc(expLabels.stripDir) : expLabels.stripDir}</span>`;
+        } else {
+          revealBtn.className = 'aw-tray-btn';
+          revealBtn.title = `${expLabels.stripTipFile}\n${activeFilePath}`;
+          revealBtn.innerHTML = S.ICONS.folderOpen;
+        }
+        revealBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void revealPathInExplorer(activeFilePath, { isDirectory: activeIsDirectory });
+        });
+        strip.appendChild(revealBtn);
       }
-      revealBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        void revealPathInExplorer(activeFilePath, { isDirectory: activeIsDirectory });
-      });
-      strip.appendChild(revealBtn);
-    }
 
-    const updState = getEffectiveUpdateState();
-    if (updState.shouldNotify && latestUpdateInfo?.latestVersion) {
-      const updPill = markOwned(D.createElement('button'));
-      updPill.className = 'aw-update-pill';
-      updPill.setAttribute('data-aw-role', 'update-pill');
-      updPill.title = `发现新版本 v${latestUpdateInfo.latestVersion}（点击查看更新或忽略此版本）`;
-      updPill.innerHTML = `<span class="aw-update-pill-dot"></span><span>新版 v${S?.esc ? S.esc(latestUpdateInfo.latestVersion) : latestUpdateInfo.latestVersion}</span>`;
-      updPill.addEventListener('click', (e) => {
-        e.stopPropagation();
-        sessionDismissedUpdateVer = latestUpdateInfo.latestVersion;
-        closeUpdatePushCard();
-        openSettingsModal({ initialTab: 'storage', focusUpdateSection: true });
-      });
-      strip.appendChild(updPill);
-    }
+      if (hasUpdateNotice) {
+        const updPill = markOwned(D.createElement('button'));
+        updPill.className = 'aw-update-pill';
+        updPill.setAttribute('data-aw-role', 'update-pill');
+        updPill.title = `发现新版本 v${latestUpdateInfo.latestVersion}（点击查看更新或忽略此版本）`;
+        updPill.innerHTML = `<span class="aw-update-pill-dot"></span><span>新版 v${S?.esc ? S.esc(latestUpdateInfo.latestVersion) : latestUpdateInfo.latestVersion}</span>`;
+        updPill.addEventListener('click', (e) => {
+          e.stopPropagation();
+          sessionDismissedUpdateVer = latestUpdateInfo.latestVersion;
+          closeUpdatePushCard();
+          openSettingsModal({ initialTab: 'storage', focusUpdateSection: true });
+        });
+        strip.appendChild(updPill);
+      }
 
-    const finderBtn = markOwned(D.createElement('button'));
-    finderBtn.className = 'aw-tray-btn';
-    finderBtn.setAttribute('data-aw-role', 'file-finder-btn');
-    finderBtn.setAttribute('aria-label', '全局文件检索');
-    finderBtn.title = '全局文件检索（按格式跨对话找文件）';
-    finderBtn.innerHTML =
-      S?.ICONS?.search ||
-      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>';
-    finderBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      openFileFinderModal();
-    });
-    strip.appendChild(finderBtn);
+      const finderBtn = markOwned(D.createElement('button'));
+      finderBtn.className = 'aw-tray-btn';
+      finderBtn.setAttribute('data-aw-role', 'file-finder-btn');
+      finderBtn.setAttribute('aria-label', '全局文件检索');
+      finderBtn.title = '全局文件检索（按格式跨对话找文件）';
+      finderBtn.innerHTML = searchIco;
+      finderBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openFileFinderModal();
+      });
+      strip.appendChild(finderBtn);
+    }
 
     const setBtn = markOwned(D.createElement('button'));
     setBtn.className = 'aw-tray-btn';
     setBtn.setAttribute('data-aw-role', 'settings-btn');
-    if (updState.shouldNotify && latestUpdateInfo?.latestVersion) {
+    if (hasUpdateNotice) {
       setBtn.setAttribute('data-has-update', '1');
       setBtn.title = `锚点轮盘设置（发现新版 v${latestUpdateInfo.latestVersion}）`;
     } else {
@@ -5620,9 +6092,17 @@
 
   function onCaptureKeyDown(ev) {
     if (destroyed) return;
-    if (ev.key === 'Escape' && activePopoverName) {
-      closePopover();
-      return;
+    if (ev.key === 'Escape') {
+      if (W.AnchorWheelEntityActions?.isMenuOpen?.()) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        W.AnchorWheelEntityActions.closeMenu();
+        return;
+      }
+      if (activePopoverName) {
+        closePopover();
+        return;
+      }
     }
     if ((ev.key === 'Enter' || ev.key === ' ') && ev.target?.closest?.('[data-testid="more-actions-overflow"]')) {
       scheduleOverflowMenuEnhance({ retries: true });
@@ -5859,6 +6339,54 @@
         aeTreeOpen: Boolean(aeTreeInstance?.isOpen?.()),
         settingsOpen: Boolean(settingsModalInstance?.isOpen?.()),
         fileFinderOpen: Boolean(fileFinderModalInstance?.isOpen?.()),
+        entityMenuOpen: Boolean(W.AnchorWheelEntityActions?.isMenuOpen?.()),
+        stripTier: lastStripTier,
+      };
+    },
+    probeComposerTarget(payload = {}) {
+      if (destroyed) return { ok: false, ready: false, reason: 'destroyed' };
+      const reqCid = typeof payload === 'object' && payload ? String(payload.conversationId || '').trim() : '';
+      const curCid = lastConversationId || resolveConversationId();
+      const hasSpecificCid = Boolean(reqCid && reqCid !== 'default' && reqCid !== 'standalone');
+      const matchesCid = hasSpecificCid ? Boolean(curCid && curCid === reqCid) : true;
+      return {
+        ok: true,
+        ready: Boolean(!hasSpecificCid || matchesCid),
+        matchesCid: Boolean(hasSpecificCid && curCid && curCid === reqCid),
+        conversationId: curCid,
+        hasFocus: Boolean(D.hasFocus?.()),
+        visible: D.visibilityState !== 'hidden',
+        hasComposer: Boolean(findHostChatComposer()),
+      };
+    },
+    insertIntoChatComposer(payload = {}) {
+      if (destroyed) return { ok: false, inserted: false, error: 'destroyed', reason: 'destroyed' };
+      const text = typeof payload === 'string' ? payload : String(payload?.text || '');
+      if (!text.trim()) return { ok: false, inserted: false, error: 'empty_text', reason: 'empty_text' };
+      const reqCid = typeof payload === 'object' && payload ? String(payload.conversationId || '').trim() : '';
+      const curCid = lastConversationId || resolveConversationId();
+      if (
+        reqCid &&
+        reqCid !== 'default' &&
+        reqCid !== 'standalone' &&
+        curCid &&
+        curCid !== 'default' &&
+        curCid !== reqCid
+      ) {
+        return {
+          ok: false,
+          inserted: false,
+          error: 'conversation_mismatch',
+          reason: 'conversation_mismatch',
+          conversationId: curCid,
+        };
+      }
+      const inserted = insertTextIntoHostChatComposer(text);
+      return {
+        ok: true,
+        inserted: Boolean(inserted),
+        reason: inserted ? 'inserted' : 'no_composer_found',
+        conversationId: curCid,
       };
     },
     openFileFinderModal,
@@ -5944,6 +6472,14 @@
         cancelAnimationFrame(menuEnhanceRaf);
         menuEnhanceRaf = 0;
       }
+      if (stripResizeRaf && typeof W.cancelAnimationFrame === 'function') {
+        try { W.cancelAnimationFrame(stripResizeRaf); } catch {}
+        stripResizeRaf = 0;
+      }
+      try { stripResizeObserver?.disconnect?.(); } catch {}
+      stripResizeObserver = null;
+      stripResizeObservedEl = null;
+      W.AnchorWheelEntityActions?.closeMenu?.();
       for (const tid of menuEnhanceTimers) clearTimeout(tid);
       menuEnhanceTimers = [];
       syncTimer = null;

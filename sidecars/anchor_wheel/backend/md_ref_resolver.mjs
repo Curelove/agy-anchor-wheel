@@ -1076,25 +1076,38 @@ export function summarizeResolvedRefs(refs = []) {
   return summary;
 }
 
+function matchFenceTransition(line, inFence, fenceChar, fenceLen) {
+  const trimmed = String(line || '').trim();
+  const fm = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+  if (!fm) return null;
+  const run = fm[1];
+  const ch = run[0];
+  const rest = fm[2] || '';
+  if (!inFence) {
+    // CommonMark: backtick fence info strings cannot contain backticks (prevents inline ```code``` false open)
+    if (ch === '`' && rest.includes('`')) return null;
+    return { inFence: true, fenceChar: ch, fenceLen: run.length };
+  }
+  if (ch === fenceChar && run.length >= fenceLen && /^\s*$/.test(rest)) {
+    return { inFence: false, fenceChar: '', fenceLen: 0 };
+  }
+  return null;
+}
+
 export function extractMarkdownOutline(markdownText) {
   const lines = String(markdownText || '').split(/\r?\n/);
   const outline = [];
   let inFence = false;
   let fenceChar = '';
+  let fenceLen = 0;
   let headingSeq = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const trimmed = line.trim();
-    const fm = /^(`{3,}|~{3,})/.exec(trimmed);
-    if (fm) {
-      const ch = fm[1][0];
-      if (!inFence) {
-        inFence = true;
-        fenceChar = ch;
-      } else if (ch === fenceChar) {
-        inFence = false;
-        fenceChar = '';
-      }
+    const nextFence = matchFenceTransition(line, inFence, fenceChar, fenceLen);
+    if (nextFence) {
+      inFence = nextFence.inFence;
+      fenceChar = nextFence.fenceChar;
+      fenceLen = nextFence.fenceLen;
       continue;
     }
     if (inFence) continue;
@@ -1144,26 +1157,26 @@ function cleanRefSnippet(lineText) {
  */
 export function extractRawMarkdownRefs(text, { sourceDir = '', allowExistingDir = true, allowWildcard = true } = {}) {
   const refs = [];
+  const pushRef = (entry) => {
+    if (refs.length >= MAX_MD_REFS_PER_FILE) return false;
+    refs.push(entry);
+    return true;
+  };
   const lines = String(text || '').split(/\r?\n/);
   let inFence = false;
   let fenceChar = '';
+  let fenceLen = 0;
 
   for (let idx = 0; idx < lines.length; idx++) {
     if (refs.length >= MAX_MD_REFS_PER_FILE) break;
     const lineText = lines[idx];
     const lineNum = idx + 1;
-    const trimmed = lineText.trim();
 
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
-    if (fenceMatch) {
-      const marker = fenceMatch[1][0];
-      if (!inFence) {
-        inFence = true;
-        fenceChar = marker;
-      } else if (marker === fenceChar) {
-        inFence = false;
-        fenceChar = '';
-      }
+    const nextFence = matchFenceTransition(lineText, inFence, fenceChar, fenceLen);
+    if (nextFence) {
+      inFence = nextFence.inFence;
+      fenceChar = nextFence.fenceChar;
+      fenceLen = nextFence.fenceLen;
       continue;
     }
     if (inFence) continue;
@@ -1182,9 +1195,10 @@ export function extractRawMarkdownRefs(text, { sourceDir = '', allowExistingDir 
       const dedup = `${rawTarget}|${lineNum}`;
       if (!seenOnLine.has(dedup)) {
         seenOnLine.add(dedup);
-        refs.push({ kind: 'markdown', label, rawTarget, line: lineNum, snippet });
+        if (!pushRef({ kind: 'markdown', label, rawTarget, line: lineNum, snippet })) break;
       }
     }
+    if (refs.length >= MAX_MD_REFS_PER_FILE) break;
 
     // 2. Obsidian [[wikilink#heading|alias]]
     EXTRACT_WIKILINK_RE.lastIndex = 0;
@@ -1195,9 +1209,10 @@ export function extractRawMarkdownRefs(text, { sourceDir = '', allowExistingDir 
       const dedup = `wiki:${target}|${lineNum}`;
       if (!seenOnLine.has(dedup)) {
         seenOnLine.add(dedup);
-        refs.push({ kind: 'wikilink', label: alias, rawTarget: target, line: lineNum, snippet });
+        if (!pushRef({ kind: 'wikilink', label: alias, rawTarget: target, line: lineNum, snippet })) break;
       }
     }
+    if (refs.length >= MAX_MD_REFS_PER_FILE) break;
 
     // Mask Markdown links & wikilinks before scanning inline code so [`file.md`](../file.md) never duplicates
     const afterLinks = lineText.replace(EXTRACT_MD_LINK_RE, ' ').replace(EXTRACT_WIKILINK_RE, ' ');
@@ -1210,15 +1225,20 @@ export function extractRawMarkdownRefs(text, { sourceDir = '', allowExistingDir 
       const dedup = `${tok}|${lineNum}`;
       if (!seenOnLine.has(dedup)) {
         seenOnLine.add(dedup);
-        refs.push({
-          kind: 'inline_path',
-          label: path.basename(tok.replace(/[\\/]+$/, '')) || tok,
-          rawTarget: tok,
-          line: lineNum,
-          snippet,
-        });
+        if (
+          !pushRef({
+            kind: 'inline_path',
+            label: path.basename(tok.replace(/[\\/]+$/, '')) || tok,
+            rawTarget: tok,
+            line: lineNum,
+            snippet,
+          })
+        ) {
+          break;
+        }
       }
     }
+    if (refs.length >= MAX_MD_REFS_PER_FILE) break;
 
     // Mask inline code and remote URLs before scanning bare local paths
     const afterInline = afterLinks.replace(EXTRACT_INLINE_CODE_RE, ' ').replace(EXTRACT_REMOTE_URL_RE, ' ');
@@ -1231,13 +1251,17 @@ export function extractRawMarkdownRefs(text, { sourceDir = '', allowExistingDir 
       const dedup = `${tok}|${lineNum}`;
       if (!seenOnLine.has(dedup)) {
         seenOnLine.add(dedup);
-        refs.push({
-          kind: 'bare_path',
-          label: path.basename(tok.replace(/[\\/]+$/, '')) || tok,
-          rawTarget: tok,
-          line: lineNum,
-          snippet,
-        });
+        if (
+          !pushRef({
+            kind: 'bare_path',
+            label: path.basename(tok.replace(/[\\/]+$/, '')) || tok,
+            rawTarget: tok,
+            line: lineNum,
+            snippet,
+          })
+        ) {
+          break;
+        }
       }
     }
   }

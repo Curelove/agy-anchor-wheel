@@ -254,6 +254,7 @@ class MiniCdpSession {
 const BUNDLE_SOURCE_FILES = Object.freeze([
   ['shared', 'wheel_styles.css'],
   ['shared', 'nav_shared.js'],
+  ['shared', 'entity_actions.js'],
   ['shared', 'soundwave_orb.js'],
   ['shared', 'radial_wheel.js'],
   ['shared', 'bilateral_wheel.js'],
@@ -343,6 +344,7 @@ export class CdpBridge {
   buildInjectBundle({ bindingName = '', resolveName = '', rpcNonce = '' } = {}) {
     const wheelCss = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'wheel_styles.css'), 'utf8');
     const navSharedJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'nav_shared.js'), 'utf8');
+    const entityActionsJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'entity_actions.js'), 'utf8');
     const soundwaveJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'soundwave_orb.js'), 'utf8');
     const wheelJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'radial_wheel.js'), 'utf8');
     const bilateralJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'bilateral_wheel.js'), 'utf8');
@@ -373,6 +375,7 @@ export class CdpBridge {
     return [
       `window.__agAnchorWheelBoot = ${safeJson(bootConfig)};`,
       navSharedJs,
+      entityActionsJs,
       soundwaveJs,
       wheelJs,
       bilateralJs,
@@ -485,6 +488,120 @@ export class CdpBridge {
         })
         .catch(() => {});
     }
+  }
+
+  async insertIntoComposer({ text = '', conversationId = '' } = {}) {
+    const str = typeof text === 'string' ? text : String(text ?? '');
+    if (!str.trim()) {
+      return { ok: false, inserted: false, error: 'Empty text' };
+    }
+    if (str.length > 32768 || Buffer.byteLength(str, 'utf8') > 131072) {
+      return { ok: false, inserted: false, error: 'Text exceeds maximum length of 32768 characters' };
+    }
+    const cleanCid = String(conversationId || '').trim();
+    const hasSpecificCid = Boolean(cleanCid && cleanCid !== 'default' && cleanCid !== 'standalone');
+    const candidates = [];
+    for (const entry of this.sessions.values()) {
+      if (!entry || !entry.authorized || entry.session?.closed) continue;
+      const ctxId = this._getAuthorizedMainContextId(entry);
+      if (ctxId === null) continue;
+      const matchesUrl = Boolean(hasSpecificCid && String(entry.authorizedUrl || '').includes(cleanCid));
+      candidates.push({ entry, ctxId, matchesUrl, score: matchesUrl ? 100 : 0 });
+    }
+    if (!candidates.length) {
+      return { ok: false, inserted: false, reason: 'cdp_disconnected' };
+    }
+
+    // Multi-window disambiguation: run a side-effect-free probe first so we match exact conversationId
+    // (even on Electron vscode-file:// URLs) or prefer the focused visible workbench window, and never double-insert.
+    if (candidates.length > 1) {
+      const probeExpr = `window.__agAnchorWheel?.probeComposerTarget?.(${safeJson({ conversationId: cleanCid })})`;
+      for (const cand of candidates) {
+        try {
+          const pr = await cand.entry.session.send(
+            'Runtime.evaluate',
+            {
+              expression: probeExpr,
+              contextId: cand.ctxId,
+              returnByValue: true,
+              awaitPromise: false,
+            },
+            1500
+          );
+          if (pr?.exceptionDetails) continue;
+          const pv = pr?.result?.value;
+          if (!pv || pv.ok === false) {
+            cand.skip = true;
+            continue;
+          }
+          if (hasSpecificCid) {
+            if (pv.matchesCid) {
+              cand.score += 1000;
+            } else if (pv.conversationId && pv.conversationId !== 'default' && pv.conversationId !== cleanCid) {
+              cand.skip = true;
+              cand.mismatch = true;
+            }
+          }
+          if (pv.hasComposer) cand.score += 50;
+          else cand.skip = true;
+          if (pv.hasFocus) cand.score += 20;
+          if (pv.visible) cand.score += 10;
+        } catch {}
+      }
+    }
+
+    const viable = candidates
+      .filter((c) => !c.skip)
+      .sort((a, b) => b.score - a.score);
+
+    if (!viable.length) {
+      const hadMismatch = candidates.some((c) => c.mismatch);
+      return {
+        ok: true,
+        inserted: false,
+        reason: hadMismatch ? 'conversation_mismatch' : 'no_composer_found',
+      };
+    }
+
+    const expr = `window.__agAnchorWheel?.insertIntoChatComposer?.(${safeJson({ text: str, conversationId: cleanCid })})`;
+    let lastReason = 'no_composer_found';
+    for (const { entry, ctxId } of viable) {
+      try {
+        const res = await entry.session.send(
+          'Runtime.evaluate',
+          {
+            expression: expr,
+            contextId: ctxId,
+            returnByValue: true,
+            awaitPromise: false,
+          },
+          3000
+        );
+        if (res?.exceptionDetails) {
+          lastReason = 'eval_exception';
+          continue;
+        }
+        const val = res?.result?.value;
+        if (val && val.ok && val.inserted) {
+          return { ok: true, inserted: true, conversationId: val.conversationId || cleanCid };
+        }
+        const reportedReason = val?.reason || val?.error;
+        if (reportedReason) lastReason = String(reportedReason);
+        // If we did not request a specific conversationId, stop after trying the top-ranked window
+        // unless it explicitly reported no composer element or conversation mismatch.
+        if (!hasSpecificCid && lastReason !== 'no_composer_found' && lastReason !== 'conversation_mismatch') {
+          break;
+        }
+      } catch (err) {
+        const msg = String(err?.message || err);
+        if (/timeout/i.test(msg)) {
+          // Never continue to another window on evaluation timeout (prevents duplicate insertion)
+          return { ok: false, inserted: false, uncertain: true, reason: 'cdp_eval_timeout' };
+        }
+        lastReason = msg;
+      }
+    }
+    return { ok: true, inserted: false, reason: lastReason };
   }
 
   _revokeEntry(entry, { removeBinding = false, advanceDocGeneration = false } = {}) {
@@ -889,7 +1006,10 @@ export class CdpBridge {
         return this.conversationFileSearch.search({
           category: req.category || 'all',
           extensions: req.extensions || req.ext || '',
-          onlyExisting: req.onlyExisting,
+          onlyExisting:
+            req.onlyExisting !== undefined && req.onlyExisting !== ''
+              ? !(req.onlyExisting === false || req.onlyExisting === 'false' || req.onlyExisting === '0')
+              : undefined,
           workspace: req.workspace || '',
           timeRange: req.timeRange || 'all',
           query: req.query || req.q || '',

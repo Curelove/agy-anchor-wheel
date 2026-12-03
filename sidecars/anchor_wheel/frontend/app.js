@@ -35,6 +35,7 @@
     btnFiles: document.getElementById('aw-btn-files'),
     btnFileFinder: document.getElementById('aw-btn-file-finder'),
     btnSettings: document.getElementById('aw-btn-settings'),
+    breadcrumb: document.getElementById('aw-breadcrumb'),
     crumbText: document.getElementById('aw-crumb-text'),
     btnEdit: document.getElementById('aw-btn-edit'),
     editLabel: document.getElementById('aw-edit-label'),
@@ -127,6 +128,42 @@
         },
         onRevealFile: async (item) => {
           if (item?.path) await revealInSystemExplorerUi(item.path);
+        },
+        getWorkspaceRoots: () => state.workspaceRoots || [],
+        onQuoteFile: async (item, formatted) => {
+          const quoteText =
+            formatted ||
+            window.AnchorWheelEntityActions?.formatEntityForComposer?.(
+              { kind: 'file', path: item?.path || '', isDirectory: false },
+              state.workspaceRoots || []
+            ) ||
+            '';
+          if (!quoteText) return false;
+          const res = await sendToComposerOrClipboard(quoteText, {
+            okMsg: '已将引用追加填入对话输入框',
+            fallbackMsg: '未连接宿主增强，已复制引用，可直接粘贴给 AI',
+          });
+          return Boolean(res?.ok);
+        },
+        onPinAnchor: async (item) => {
+          if (!item?.path) return;
+          const res = await apiPost('/api/session', {
+            conversationId,
+            op: 'pinAnchor',
+            path: item.path,
+            title: item.title || baseName(item.path),
+            isDirectory: Boolean(item.isDirectory),
+          });
+          if (res?.ok && res.session) {
+            state.session = res.session;
+            updateSubbar();
+            renderTabsBar();
+            showToast(`已固定为母页：${baseName(item.path)}`);
+          }
+        },
+        onContextMenuItem: (ent, _item, ev) => {
+          if (!ev) return;
+          openUnifiedEntityMenu(ent, ev.clientX, ev.clientY, { keepPopover: true });
         },
         onNotify: (msg) => showToast(msg),
       })
@@ -606,6 +643,23 @@
         const fresh = await refreshNavContext(nextScope);
         if (fresh) aeTree.updateContext(fresh);
       },
+      onContextMenuNode: (node, ev) => {
+        if (!node?.path) return;
+        openUnifiedEntityMenu(
+          {
+            kind: node.isDirectory ? 'directory' : 'file',
+            path: node.path,
+            resolvedPath: node.path,
+            title: node.title || baseName(node.path),
+            isDirectory: Boolean(node.isDirectory),
+            openable: true,
+            lineStart: node.lineStart || null,
+          },
+          ev.clientX,
+          ev.clientY,
+          { keepTree: true }
+        );
+      },
       onClose: () => {
         if (!bilateral.isOpen() && !wheel.isOpen()) state.activeTabNavMode = false;
       },
@@ -704,6 +758,295 @@
   function closePopover() {
     els.popoverRoot.innerHTML = '';
     state.activePopover = null;
+    window.AnchorWheelEntityActions?.closeMenu?.();
+  }
+
+  function getEffectiveThemeForMenu() {
+    const t = state.settings?.theme || 'auto';
+    return t === 'auto' ? lastHostPrismTheme || 'auto' : t;
+  }
+
+  function getWorkbenchExplorerLabels() {
+    const ua = String(navigator?.platform || navigator?.userAgent || '');
+    const isMac = /mac/i.test(ua);
+    const isWin = /win/i.test(ua);
+    if (isMac) {
+      return {
+        openDir: '在访达中打开',
+        revealFile: '在访达中显示',
+        openParentDir: '在访达中打开所在文件夹',
+      };
+    }
+    if (isWin) {
+      return {
+        openDir: '在文件资源管理器中打开',
+        revealFile: '在文件资源管理器中显示',
+        openParentDir: '在文件资源管理器中打开所在文件夹',
+      };
+    }
+    return {
+      openDir: '在文件管理器中打开',
+      revealFile: '在文件管理器中显示',
+      openParentDir: '打开所在文件夹',
+    };
+  }
+
+  async function copyPlainTextUi(txt, msg = '') {
+    const lf = String(txt ?? '').replace(/\r\n?/g, '\n');
+    const val = /win/i.test(String(navigator?.platform || navigator?.userAgent || ''))
+      ? lf.replace(/\n/g, '\r\n')
+      : lf;
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(val);
+        copied = true;
+      }
+    } catch {}
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = Boolean(document.execCommand('copy'));
+        ta.remove();
+      } catch {}
+    }
+    if (msg) showToast(msg);
+    return copied;
+  }
+
+  async function sendToComposerOrClipboard(
+    text,
+    {
+      okMsg = '已将引用追加填入对话输入框',
+      fallbackMsg = '未连接宿主增强，已复制引用，可直接粘贴给 AI',
+      silent = false,
+    } = {}
+  ) {
+    const clean = String(text || '');
+    if (!clean.trim()) return { ok: false, mode: 'empty' };
+    try {
+      const res = await apiPost('/api/composer/insert', { text: clean, conversationId });
+      if (res?.ok && res?.inserted) {
+        if (!silent && okMsg) showToast(okMsg);
+        return { ok: true, mode: 'composer' };
+      }
+      if (res?.uncertain) {
+        if (!silent) showToast('写入宿主输入框响应超时，请核对对话输入框是否已填入');
+        return { ok: false, mode: 'uncertain' };
+      }
+    } catch {}
+    const copied = await copyPlainTextUi(clean, '');
+    if (!silent && fallbackMsg) showToast(copied ? fallbackMsg : clean);
+    return { ok: copied, mode: 'clipboard' };
+  }
+
+  function openBgTabForEntity(ent) {
+    const target = ent?.resolvedPath || ent?.path || '';
+    if (!target) return;
+    const isDirectory = Boolean(ent?.isDirectory);
+    const rel = findGroupByChildOrAnchor(state.activeTabPath);
+    const grpId = rel ? rel.group.id : getActiveGroup()?.id;
+    if (grpId) {
+      void adoptAndOpen(target, grpId, { openInForeground: false, isDirectory });
+    } else {
+      const targetKey = normKey(target);
+      if (!state.tabs.some((t) => normKey(t.path) === targetKey)) {
+        state.tabs.push({ path: target, title: ent?.title || baseName(target), isDirectory });
+      }
+      renderTabsBar();
+      showToast(`已后台新建标签：${baseName(target)}`);
+    }
+  }
+
+  function openUnifiedEntityMenu(entity, x, y, { keepPopover = false, keepTree = false } = {}) {
+    if (!entity || !window.AnchorWheelEntityActions?.openEntityContextMenu) return false;
+    if (!keepTree) {
+      wheel.close();
+      bilateral.close();
+      aeTree.close();
+    }
+    if (!keepPopover && !keepTree) {
+      closePopover();
+    }
+    const handle = window.AnchorWheelEntityActions.openEntityContextMenu({
+      doc: document,
+      entity,
+      x,
+      y,
+      workspaceRoots: state.workspaceRoots || [],
+      activeFilePath: state.activeTabPath || '',
+      theme: getEffectiveThemeForMenu(),
+      labels: getWorkbenchExplorerLabels(),
+      handlers: {
+        onQuoteToComposer: async (quoteText) => {
+          await sendToComposerOrClipboard(quoteText);
+        },
+        onReveal: (p, rOpts) => void revealInSystemExplorerUi(p, rOpts || {}),
+        onOpenParent: (p) => void revealInSystemExplorerUi(p, { preferDirectory: true }),
+        onCopyPath: (p, title) => void copyPlainTextUi(p, `已复制路径：${title || baseName(p)}`),
+        onCopyText: (txt, msg) => void copyPlainTextUi(txt, msg || '已复制'),
+        onOpenTab: async (ent) => {
+          if (!keepPopover) closePopover();
+          const target = ent.resolvedPath || ent.path;
+          if (!target) return;
+          await openFile(target, {
+            inNewTab: true,
+            lineStart: ent.lineStart || null,
+            isDirectory: Boolean(ent.isDirectory),
+            keepNavigator: Boolean(keepTree),
+          });
+        },
+        onOpenBgTab: (ent) => {
+          openBgTabForEntity(ent);
+        },
+        onOpenParentTab: async (dirPath) => {
+          if (!keepPopover) closePopover();
+          if (dirPath) await openFile(dirPath, { inNewTab: true, isDirectory: true });
+        },
+        onOpenExternal: async (p) => {
+          const r = await apiPost('/api/file/open-external', { path: p });
+          if (r?.ok) showToast('已调用系统默认应用打开');
+          else showToast(`外部打开失败：${r?.error || '未知错误'}`);
+        },
+        onSearchFileName: (name) => {
+          closePopover();
+          fileFinderModal?.open?.({ query: name, category: 'all', theme: getEffectiveThemeForMenu() });
+        },
+        onOpenConversation: async (ent) => {
+          const cid = String(ent?.conversationId || '').trim();
+          if (!cid) return;
+          await copyPlainTextUi(cid, `当前为独立工作台模式，已复制对话 ID：${cid}`);
+        },
+        onPinAnchor: async (ent) => {
+          const targetP = ent.resolvedPath || ent.path;
+          if (!targetP) return;
+          const res = await apiPost('/api/session', {
+            conversationId,
+            op: 'pinAnchor',
+            path: targetP,
+            title: ent.title || baseName(targetP),
+            isDirectory: Boolean(ent.isDirectory),
+          });
+          if (res?.ok && res.session) {
+            state.session = res.session;
+            updateSubbar();
+            renderTabsBar();
+            showToast(`已固定为母页：${baseName(targetP)}`);
+          }
+        },
+      },
+    });
+    return Boolean(handle);
+  }
+
+  function resolveMode2SelectionLines(sel) {
+    if (!sel || sel.rangeCount === 0) return { lineStart: null, lineEnd: null };
+    const findLine = (node) => {
+      let el = node && node.nodeType === 1 ? node : node?.parentElement;
+      for (let d = 0; d < 6 && el; d++, el = el.parentElement) {
+        const attr =
+          el.getAttribute?.('data-aw-line') ||
+          el.getAttribute?.('data-line-number') ||
+          el.getAttribute?.('data-line') ||
+          '';
+        if (/^\d+$/.test(attr)) return Number(attr);
+      }
+      return null;
+    };
+    const r = sel.getRangeAt(0);
+    const sLine = findLine(r.startContainer);
+    const eLine = findLine(r.endContainer);
+    if (sLine && eLine) return { lineStart: Math.min(sLine, eLine), lineEnd: Math.max(sLine, eLine) };
+    if (sLine || eLine) {
+      const single = sLine || eLine;
+      return { lineStart: single, lineEnd: single };
+    }
+    return { lineStart: null, lineEnd: null };
+  }
+
+  function extractMode2SelectionContext(rawEl) {
+    if (state.settings?.rightPaneSelectionMenuEnabled === false) return null;
+    const el = rawEl && rawEl.nodeType === 1 ? rawEl : rawEl?.parentElement;
+    if (!el || !els.reader || !els.reader.contains(el)) return null;
+    if (
+      el.closest?.(
+        'textarea, input, select, [contenteditable="true"], .aw-editor-shell, [data-aw-link], [data-aw-ref-key], a[href], .aw-dir-row, [data-open-path]'
+      )
+    ) {
+      return null;
+    }
+    let sel = null;
+    let selectedText = '';
+    try {
+      sel = window.getSelection?.() || null;
+      selectedText = String(sel?.toString?.() || '');
+    } catch {}
+    if (!selectedText || !selectedText.trim()) return null;
+    if (sel?.anchorNode && !els.reader.contains(sel.anchorNode)) return null;
+    const { lineStart, lineEnd } = resolveMode2SelectionLines(sel);
+    const endNode = sel?.focusNode || (sel?.rangeCount ? sel.getRangeAt(0)?.endContainer : null) || null;
+    const coord = window.AnchorWheelEntityActions?.extractDocCoordinateFromNode
+      ? window.AnchorWheelEntityActions.extractDocCoordinateFromNode(sel?.anchorNode || el, {
+          filePath: state.activeTabPath || '',
+          format: state.currentDoc?.format || '',
+          forSelection: true,
+          endNode,
+        })
+      : null;
+    return {
+      selectedText,
+      filePath: state.activeTabPath || '',
+      title: state.activeTabPath ? baseName(state.activeTabPath) : '当前工作台内容',
+      lineStart,
+      lineEnd,
+      coord,
+      canEdit: Boolean(
+        state.activeTabPath &&
+        !state.currentDoc?.isDirectory &&
+        !state.currentDoc?.isBinary &&
+        window.AnchorWheelEditor?.isEditableTextPath?.(state.activeTabPath)
+      ),
+    };
+  }
+
+  function openMode2SelectionContextMenu(selCtx, x, y) {
+    if (!selCtx?.selectedText || !window.AnchorWheelEntityActions?.openSelectionContextMenu) return false;
+    closeOverlays({ keepTabNavigator: false });
+    const handle = window.AnchorWheelEntityActions.openSelectionContextMenu({
+      doc: document,
+      selCtx,
+      x,
+      y,
+      workspaceRoots: state.workspaceRoots || [],
+      theme: getEffectiveThemeForMenu(),
+      handlers: {
+        onQuoteToComposer: async (quoteText) => {
+          await sendToComposerOrClipboard(quoteText, {
+            okMsg: '已将选中内容与引用追加填入对话输入框',
+            fallbackMsg: '未连接宿主增强，已复制选中引用，可直接粘贴给 AI',
+          });
+        },
+        onCopyText: (txt, msg) => void copyPlainTextUi(txt, msg || '已复制选中文本'),
+        onEditLocate: (ctx) => {
+          void openWorkbenchEditor({
+            initialLocate: {
+              selectedText: ctx.selectedText,
+              lineStart: ctx.lineStart,
+              lineEnd: ctx.lineEnd,
+            },
+          });
+        },
+        onSearchFileName: (name) => {
+          fileFinderModal?.open?.({ query: name, category: 'all', theme: getEffectiveThemeForMenu() });
+        },
+        onReveal: (p, rOpts) => void revealInSystemExplorerUi(p, rOpts || {}),
+      },
+    });
+    return Boolean(handle);
   }
 
   function closeOverlays({ keepTabNavigator = false } = {}) {
@@ -873,36 +1216,17 @@
     els.encodingBanner.hidden = true;
     updateSubbar();
 
-    const normalizeClipPlain = (raw) => {
-      const lf = String(raw ?? '').replace(/\r\n?/g, '\n');
-      return /win/i.test(String(navigator?.platform || navigator?.userAgent || '')) ? lf.replace(/\n/g, '\r\n') : lf;
-    };
-    const copyTxt = async (txt, msg = '已复制到剪贴板') => {
-      const val = normalizeClipPlain(txt);
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(val);
-          showToast(msg);
-          return;
-        }
-      } catch {}
-      const ta = document.createElement('textarea');
-      ta.value = val;
-      ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
-      showToast(msg);
-    };
-
     state.editorInstance = window.AnchorWheelEditor.mountTextEditor(els.reader, res, {
       initialLocate,
       onSave: (payload) => apiPost('/api/file/edit-save', payload),
       onReload: (p) => apiPost('/api/file/edit-open', { path: p }),
       onNotify: (msg) => showToast(msg),
-      onCopyText: (txt, msg) => void copyTxt(txt, msg),
-      onSendToAi: (promptText) => void copyTxt(promptText, '已复制修改记录，可直接粘贴到对话输入框'),
+      onCopyText: (txt, msg) => void copyPlainTextUi(txt, msg || '已复制到剪贴板'),
+      onSendToAi: (promptText) =>
+        void sendToComposerOrClipboard(promptText, {
+          okMsg: '已将修改记录追加填入对话输入框',
+          fallbackMsg: '未连接宿主增强，已复制修改记录，可直接粘贴到对话输入框',
+        }),
       onExit: ({ saved }) => {
         void closeWorkbenchEditor({ reloadDoc: Boolean(saved || true) });
       },
@@ -1217,43 +1541,49 @@
         onGetFfmpegStatus: (force = false) => apiGet(`/api/ffmpeg/status${force ? '?force=1' : ''}`),
         onDownloadFfmpeg: () => apiPost('/api/ffmpeg/download', {}),
         onCancelFfmpegDownload: () => apiPost('/api/ffmpeg/cancel', {}),
+        getWorkspaceRoots: () => state.workspaceRoots || [],
+        onRevealPath: (p, rOpts) => void revealInSystemExplorerUi(p, rOpts || {}),
+        onSearchFileName: (name) =>
+          fileFinderModal?.open?.({ query: name, category: 'all', theme: getEffectiveThemeForMenu() }),
+        onQuoteToComposer: async (quoteText) => {
+          await sendToComposerOrClipboard(quoteText);
+        },
+        onContextMenuEntity: (ent, ev2) => {
+          const keepPop = Boolean(ev2?.target?.closest?.('.aw-md-ref-popover, .aw-popover'));
+          openUnifiedEntityMenu(ent, ev2.clientX, ev2.clientY, { keepPopover: keepPop });
+        },
         onSendToAi: async (promptText, info = {}) => {
-          let copied = false;
-          const lf = String(promptText ?? '').replace(/\r\n?/g, '\n');
-          const plainVal = /win/i.test(String(navigator?.platform || navigator?.userAgent || '')) ? lf.replace(/\n/g, '\r\n') : lf;
-          try {
-            if (navigator.clipboard?.writeText) {
-              await navigator.clipboard.writeText(plainVal);
-              copied = true;
-            }
-          } catch {}
-          if (!copied) {
-            try {
-              const ta = document.createElement('textarea');
-              ta.value = plainVal;
-              ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
-              document.body.appendChild(ta);
-              ta.select();
-              copied = Boolean(document.execCommand('copy'));
-              ta.remove();
-            } catch {}
-          }
+          const sent = await sendToComposerOrClipboard(promptText, { silent: true });
+          const toComposer = sent.mode === 'composer';
+          const copied = sent.ok && !toComposer;
           if (info.kind === 'video_annot') {
             showToast(
-              copied
-                ? `已复制 ${info.frameCount || 1} 帧批注说明与截帧路径，可直接粘贴给 AI`
+              toComposer
+                ? `已将 ${info.frameCount || 1} 帧批注说明与截帧路径填入对话输入框`
+                : copied
+                ? `未连接宿主增强，已复制 ${info.frameCount || 1} 帧批注说明与截帧路径，可直接粘贴给 AI`
                 : `已保存 ${info.frameCount || 1} 帧批注截帧`
             );
           } else if (info.kind === 'video_frame') {
             showToast(
-              info.copiedImage
+              toComposer
+                ? info.copiedImage
+                  ? '已将截帧引用填入对话输入框，并复制画面到剪贴板'
+                  : '已将截帧路径与帧号引用填入对话输入框'
+                : info.copiedImage
                 ? '已复制截帧画面，引用文本可直接粘贴给 AI'
                 : copied
                 ? '已复制截帧路径与帧号引用，可直接粘贴给 AI'
                 : `截帧已保存：${info.capturePath || ''}`
             );
           } else {
-            showToast(copied ? '已复制时间点引用，可直接粘贴给 AI' : promptText);
+            showToast(
+              toComposer
+                ? '已将时间点引用填入对话输入框'
+                : copied
+                ? '未连接宿主增强，已复制时间点引用，可直接粘贴给 AI'
+                : promptText
+            );
           }
         },
         onNotify: (msg) => showToast(msg),
@@ -1366,6 +1696,25 @@
               renderTabsBar();
               showToast(`已后台新建标签：${baseName(targetPath)}`);
             }
+          });
+          rowBtn.addEventListener('contextmenu', (ev) => {
+            if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+            const targetPath = rowBtn.getAttribute('data-aw-dir-file');
+            if (!targetPath) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            openUnifiedEntityMenu(
+              {
+                kind: 'file',
+                path: targetPath,
+                resolvedPath: targetPath,
+                title: baseName(targetPath),
+                isDirectory: false,
+                openable: true,
+              },
+              ev.clientX,
+              ev.clientY
+            );
           });
         }
       };
@@ -1485,7 +1834,17 @@
           return;
         }
         if (info && !info.openable && window.AnchorWheelDocViewer?.openRefDiagnosticPopover) {
+          const sourceLine = Number(linkEl.getAttribute('data-aw-ref-line')) || null;
           window.AnchorWheelDocViewer.openRefDiagnosticPopover(document, linkEl, info, {
+            sourcePath: state.activeTabPath,
+            sourceLine,
+            getWorkspaceRoots: () => state.workspaceRoots || [],
+            onQuoteToComposer: async (quoteText) => {
+              await sendToComposerOrClipboard(quoteText);
+            },
+            onContextMenuEntity: (ent, ev2) => {
+              openUnifiedEntityMenu(ent, ev2.clientX, ev2.clientY, { keepPopover: true });
+            },
             onOpenLocalRef: (ri, ao) => openResolvedLocalRef(ri, { background: Boolean(ao?.background) }),
             onOpenExternal: async (p) => {
               const r = await apiPost('/api/file/open-external', { path: p });
@@ -1494,7 +1853,7 @@
             },
             onRevealPath: (p, rOpts) => void revealInSystemExplorerUi(p, rOpts || {}),
             onSearchFileName: (name) =>
-              fileFinder?.open?.({ query: name, category: 'all', theme: state.settings?.theme || 'auto' }),
+              fileFinderModal?.open?.({ query: name, category: 'all', theme: getEffectiveThemeForMenu() }),
             onNotify: (msg) => showToast(msg),
             themeHost: document.documentElement,
           });
@@ -1508,7 +1867,7 @@
         );
       };
 
-      // Bind non-overwriting link click, middle-click background queue, and dragstart
+      // Bind non-overwriting link click, middle-click background queue, right-click unified menu, and dragstart
       for (const linkEl of els.reader.querySelectorAll('[data-aw-link], [data-aw-ref-key]')) {
         const rawRef = linkEl.getAttribute('data-aw-ref-key') || linkEl.getAttribute('data-aw-link');
         linkEl.addEventListener('dragstart', (ev) => {
@@ -1528,6 +1887,87 @@
           ev.preventDefault();
           ev.stopPropagation();
           void activateMdRef(linkEl, { background: true });
+        });
+        linkEl.addEventListener('contextmenu', (ev) => {
+          if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+          if (!rawRef) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          const cx = ev.clientX;
+          const cy = ev.clientY;
+          const kind = linkEl.getAttribute('data-aw-ref-kind') || 'inline_path';
+          const sourceLine = Number(linkEl.getAttribute('data-aw-ref-line')) || null;
+          if (/^https?:\/\//i.test(rawRef)) {
+            openUnifiedEntityMenu(
+              { kind: 'external_url', path: rawRef, rawTarget: rawRef, title: rawRef, openable: true },
+              cx,
+              cy
+            );
+            return;
+          }
+          void (async () => {
+            let info = refMap[rawRef] || null;
+            try {
+              const live = await apiPost('/api/md/resolve-ref', {
+                sourcePath: state.activeTabPath,
+                rawTarget: rawRef,
+                kind,
+                workspaceRoots: state.workspaceRoots || [],
+              });
+              if (live?.ok && live.ref) {
+                info = live.ref;
+                refMap[rawRef] = info;
+              }
+            } catch {}
+            if (info && info.openable && info.resolvedPath) {
+              const isDir = Boolean(info.isDirectory);
+              openUnifiedEntityMenu(
+                {
+                  kind: isDir ? 'directory' : 'file',
+                  path: info.resolvedPath,
+                  resolvedPath: info.resolvedPath,
+                  title: info.label || baseName(info.resolvedPath),
+                  isDirectory: isDir,
+                  openable: true,
+                  lineStart: info.lineStart || null,
+                },
+                cx,
+                cy
+              );
+              return;
+            }
+            if (info) {
+              openUnifiedEntityMenu(
+                {
+                  ...info,
+                  kind: 'unresolved_ref',
+                  openable: false,
+                  sourcePath: state.activeTabPath,
+                  sourceLine,
+                  title: info.label || info.rawTarget || rawRef,
+                },
+                cx,
+                cy
+              );
+              return;
+            }
+            const resolved = resolveRelativeTarget(rawRef, state.activeTabPath);
+            if (resolved?.target) {
+              openUnifiedEntityMenu(
+                {
+                  kind: 'file',
+                  path: resolved.target,
+                  resolvedPath: resolved.target,
+                  title: baseName(resolved.target),
+                  isDirectory: false,
+                  openable: true,
+                  lineStart: resolved.lineStart || null,
+                },
+                cx,
+                cy
+              );
+            }
+          })();
         });
       }
 
@@ -1625,6 +2065,25 @@
     for (const btn of els.reader.querySelectorAll('[data-open-path]')) {
       btn.addEventListener('click', () => {
         void openFile(btn.getAttribute('data-open-path'), { inNewTab: true });
+      });
+      btn.addEventListener('contextmenu', (ev) => {
+        if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+        const p = btn.getAttribute('data-open-path');
+        if (!p) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        openUnifiedEntityMenu(
+          {
+            kind: 'file',
+            path: p,
+            resolvedPath: p,
+            title: baseName(p),
+            isDirectory: false,
+            openable: true,
+          },
+          ev.clientX,
+          ev.clientY
+        );
       });
     }
   }
@@ -1819,6 +2278,15 @@
             }
             if (window.AnchorWheelDocViewer?.openRefDiagnosticPopover) {
               window.AnchorWheelDocViewer.openRefDiagnosticPopover(document, outBtn, liveInfo, {
+                sourcePath: state.activeTabPath,
+                sourceLine: o.line || null,
+                getWorkspaceRoots: () => state.workspaceRoots || [],
+                onQuoteToComposer: async (quoteText) => {
+                  await sendToComposerOrClipboard(quoteText);
+                },
+                onContextMenuEntity: (ent, ev2) => {
+                  openUnifiedEntityMenu(ent, ev2.clientX, ev2.clientY, { keepPopover: true });
+                },
                 onOpenLocalRef: (ri) => {
                   closePopover();
                   void openFile(ri.resolvedPath, {
@@ -1835,12 +2303,39 @@
                 onRevealPath: (p, rOpts) => void revealInSystemExplorerUi(p, rOpts || {}),
                 onSearchFileName: (name) => {
                   closePopover();
-                  fileFinder?.open?.({ query: name, category: 'all', theme: state.settings?.theme || 'auto' });
+                  fileFinderModal?.open?.({ query: name, category: 'all', theme: getEffectiveThemeForMenu() });
                 },
                 onNotify: (msg) => showToast(msg),
                 themeHost: document.documentElement,
               });
             }
+          });
+          outBtn.addEventListener('contextmenu', (ev) => {
+            if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const isDir = Boolean(o.isDirectory || /[\\/]$/.test(o.rawTarget || ''));
+            const isOpenable = o.openable !== undefined ? Boolean(o.openable) : Boolean(o.exists);
+            const ent =
+              isOpenable && o.resolvedPath
+                ? {
+                    kind: isDir ? 'directory' : 'file',
+                    path: o.resolvedPath,
+                    resolvedPath: o.resolvedPath,
+                    title: o.label || baseName(o.resolvedPath),
+                    isDirectory: isDir,
+                    openable: true,
+                    lineStart: o.lineStart || null,
+                  }
+                : {
+                    ...o,
+                    kind: 'unresolved_ref',
+                    openable: false,
+                    sourcePath: state.activeTabPath,
+                    sourceLine: o.line || null,
+                    title: o.label || o.rawTarget || baseName(o.resolvedPath || ''),
+                  };
+            openUnifiedEntityMenu(ent, ev.clientX, ev.clientY, { keepPopover: true });
           });
         }
       }
@@ -1858,6 +2353,29 @@
           } else {
             void openFile(p, { inNewTab: true, lineStart: ln, isDirectory });
           }
+        });
+        rowBtn.addEventListener('contextmenu', (ev) => {
+          if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+          const p = rowBtn.getAttribute('data-jump-path');
+          if (!p) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          const ln = Number(rowBtn.getAttribute('data-jump-line')) || null;
+          const isDirectory = rowBtn.getAttribute('data-jump-dir') === '1';
+          openUnifiedEntityMenu(
+            {
+              kind: isDirectory ? 'directory' : 'file',
+              path: p,
+              resolvedPath: p,
+              title: baseName(p),
+              isDirectory,
+              openable: true,
+              lineStart: ln,
+            },
+            ev.clientX,
+            ev.clientY,
+            { keepPopover: true }
+          );
         });
       }
     };
@@ -1990,6 +2508,26 @@
           const p = b.getAttribute('data-fpath');
           closePopover();
           void openFile(p, { inNewTab: true });
+        });
+        b.addEventListener('contextmenu', (ev) => {
+          if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+          const p = b.getAttribute('data-fpath');
+          if (!p) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          openUnifiedEntityMenu(
+            {
+              kind: 'file',
+              path: p,
+              resolvedPath: p,
+              title: baseName(p),
+              isDirectory: false,
+              openable: true,
+            },
+            ev.clientX,
+            ev.clientY,
+            { keepPopover: true }
+          );
         });
       }
     };
@@ -2327,6 +2865,25 @@
       if (state.activeTabPath) void revealInSystemExplorerUi(state.activeTabPath);
     });
     els.btnEncoding.addEventListener('click', (e) => openEncodingPopover(e.currentTarget));
+    els.breadcrumb?.addEventListener('contextmenu', (ev) => {
+      if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+      if (!state.activeTabPath) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const isDir = Boolean(state.currentDoc?.isDirectory);
+      openUnifiedEntityMenu(
+        {
+          kind: isDir ? 'directory' : 'file',
+          path: state.activeTabPath,
+          resolvedPath: state.activeTabPath,
+          title: baseName(state.activeTabPath),
+          isDirectory: isDir,
+          openable: true,
+        },
+        ev.clientX,
+        ev.clientY
+      );
+    });
 
     els.btnPinAnchor.addEventListener('click', async () => {
       if (!state.activeTabPath) return;
@@ -2370,6 +2927,12 @@
     window.addEventListener(
       'keydown',
       (ev) => {
+        if (ev.key === 'Escape' && window.AnchorWheelEntityActions?.isMenuOpen?.()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          window.AnchorWheelEntityActions.closeMenu();
+          return;
+        }
         const tag = String(ev.target?.tagName || '').toUpperCase();
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ev.target?.isContentEditable || ev.target?.closest?.('.aw-settings-modal, .aw-finder-modal')) {
           return;
@@ -2537,6 +3100,21 @@
           suppressNextContextMenu = false;
           ev.preventDefault();
           ev.stopPropagation();
+          ev.stopImmediatePropagation();
+          return;
+        }
+        if (downInfo && !downInfo.opened && downInfo.button === 2) {
+          clearTimeout(holdTimer);
+          holdTimer = null;
+          downInfo = null;
+        }
+        if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+        const selCtx = extractMode2SelectionContext(ev.target);
+        if (selCtx) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          ev.stopImmediatePropagation();
+          openMode2SelectionContextMenu(selCtx, ev.clientX, ev.clientY);
         }
       },
       true
@@ -2618,7 +3196,7 @@
       const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
       if (els.popoverRoot && (path.includes(els.popoverRoot) || els.popoverRoot.contains(ev.target))) return;
       if (ev.target && ev.target.isConnected === false) return;
-      if (!ev.target.closest('.aw-popover, #aw-btn-links, #aw-btn-encoding, #aw-btn-files, #aw-btn-settings')) {
+      if (!ev.target.closest('.aw-popover, .aw-ctx-menu, #aw-btn-links, #aw-btn-encoding, #aw-btn-files, #aw-btn-settings')) {
         closePopover();
       }
     });
@@ -2710,6 +3288,8 @@
       closeWorkbenchEditor,
       triggerTabNavigator,
       syncUpdateBadge,
+      sendToComposerOrClipboard,
+      openUnifiedEntityMenu,
       getDocViewer: () => state.docViewerInstance,
       getState: () => state,
     };

@@ -2157,7 +2157,7 @@ function parseOdp(buf, filePath, stat, { snippetOnly = false } = {}) {
           })
           .filter(Boolean);
     cards.push(`
-      <section class="aw-slide-card" id="${anchorId}">
+      <section class="aw-slide-card" id="${anchorId}" data-slide-no="${i + 1}">
         <div class="aw-slide-head"><span class="aw-slide-num">P${String(i + 1).padStart(2, '0')} / ${String(pages.length).padStart(2, '0')}</span><span class="aw-slide-head-title">${escapeHtml(title)}</span></div>
         <div class="aw-slide-body">${bodyInner}${imgs.length ? `<div class="aw-slide-media-grid">${imgs.join('')}</div>` : ''}</div>
       </section>
@@ -2727,7 +2727,7 @@ function parseZipListing(buf, filePath, stat, { snippetOnly = false } = {}) {
         !e.isDirectory && e.uncompressedSize > 0
           ? `${Math.max(0, Math.round((1 - e.compressedSize / e.uncompressedSize) * 100))}%`
           : '—';
-      return `<tr><td><span class="aw-doc-zip-tag">${escapeHtml(icon)}</span> ${escapeHtml(e.name)}${e.encrypted ? ' <span class="aw-doc-muted">[加密]</span>' : ''}</td><td class="aw-sheet-num">${e.isDirectory ? '—' : formatBytesShort(e.uncompressedSize)}</td><td class="aw-sheet-num">${ratio}</td></tr>`;
+      return `<tr data-aw-archive-entry="${escapeHtml(e.name)}"><td><span class="aw-doc-zip-tag">${escapeHtml(icon)}</span> ${escapeHtml(e.name)}${e.encrypted ? ' <span class="aw-doc-muted">[加密]</span>' : ''}</td><td class="aw-sheet-num">${e.isDirectory ? '—' : formatBytesShort(e.uncompressedSize)}</td><td class="aw-sheet-num">${ratio}</td></tr>`;
     })
     .join('');
 

@@ -1429,7 +1429,7 @@ export function parseArchiveInventory(buf, filePath, stat, { snippetOnly = false
   const rowsHtml = entries
     .map((e) => {
       const kind = e.isDirectory ? '目录' : (path.extname(e.name).slice(1).toUpperCase() || '文件');
-      return `<tr><td><span class="aw-doc-zip-tag">${escapeHtml(kind)}</span>${escapeHtml(e.name)}</td><td class="aw-sheet-num">${e.isDirectory ? '—' : formatBytes(e.size)}</td></tr>`;
+      return `<tr data-aw-archive-entry="${escapeHtml(e.name)}"><td><span class="aw-doc-zip-tag">${escapeHtml(kind)}</span>${escapeHtml(e.name)}</td><td class="aw-sheet-num">${e.isDirectory ? '—' : formatBytes(e.size)}</td></tr>`;
     })
     .join('');
 
@@ -1951,7 +1951,7 @@ export function parseSubtitleTimeline(buf, filePath, stat, { snippetOnly = false
   const rowsHtml = cues
     .map(
       (c, idx) =>
-        `<tr data-aw-row="${idx + 1}"><td class="aw-sheet-rn">${idx + 1}</td><td class="aw-sub-time">${escapeHtml(c.time)}</td>${
+        `<tr data-aw-row="${idx + 1}" data-aw-cue-index="${idx + 1}" data-aw-cue-time="${escapeHtml(c.time)}"><td class="aw-sheet-rn">${idx + 1}</td><td class="aw-sub-time">${escapeHtml(c.time)}</td>${
           hasStyle ? `<td class="aw-doc-muted">${escapeHtml(c.style)}</td>` : ''
         }<td>${escapeHtml(c.text).replace(/\n/g, '<br/>')}</td></tr>`
     )

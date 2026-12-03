@@ -105,6 +105,7 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
 
   const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
   const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'entity_actions.js'), 'utf8');
   const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
   const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
@@ -441,6 +442,7 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
 
       window.__agAnchorWheelBoot = { version: ${JSON.stringify(PLUGIN_VERSION)}, settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(aeTreeJs)});
@@ -878,6 +880,7 @@ test('Mode 1 native_enhancer: directoryView in-place transition, YYc file-row no
 
   const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
   const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'entity_actions.js'), 'utf8');
   const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
   const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
@@ -1152,6 +1155,7 @@ test('Mode 1 native_enhancer: directoryView in-place transition, YYc file-row no
 
       window.__agAnchorWheelBoot = { version: ${JSON.stringify(PLUGIN_VERSION)}, settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(aeTreeJs)});
@@ -1283,6 +1287,7 @@ test('Mode 1 native_enhancer: auto-renders DOCX overlay over dead native preview
 
   const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
   const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'entity_actions.js'), 'utf8');
   const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
   const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
@@ -1474,6 +1479,7 @@ test('Mode 1 native_enhancer: auto-renders DOCX overlay over dead native preview
 
       window.__agAnchorWheelBoot = { version: ${JSON.stringify(PLUGIN_VERSION)}, settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(aeTreeJs)});
@@ -1620,6 +1626,7 @@ test('Mode 1 native_enhancer: directoryView overflow menu injects explorer open 
 
   const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
   const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'entity_actions.js'), 'utf8');
   const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
   const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
@@ -1812,6 +1819,7 @@ test('Mode 1 native_enhancer: directoryView overflow menu injects explorer open 
 
       window.__agAnchorWheelBoot = { version: ${JSON.stringify(PLUGIN_VERSION)}, settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(aeTreeJs)});
@@ -1977,6 +1985,7 @@ test('Mode 1 native_enhancer: Native-First Auto-Yield yields when host renders r
 
   const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
   const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'entity_actions.js'), 'utf8');
   const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
   const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
@@ -2148,6 +2157,7 @@ test('Mode 1 native_enhancer: Native-First Auto-Yield yields when host renders r
 
       window.__agAnchorWheelBoot = { version: ${JSON.stringify(PLUGIN_VERSION)}, settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(aeTreeJs)});
@@ -2258,6 +2268,7 @@ test('Mode 1 native_enhancer: MOV/video player auto-takeover, right/side mouse w
 
   const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
   const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'entity_actions.js'), 'utf8');
   const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
   const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
@@ -2458,6 +2469,7 @@ test('Mode 1 native_enhancer: MOV/video player auto-takeover, right/side mouse w
 
       window.__agAnchorWheelBoot = { version: '0.9.0', settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(aeTreeJs)});
@@ -2645,6 +2657,7 @@ test('Mode 1 native_enhancer: companion ProRes MOV auto-takeover, chat preview-t
 
     const wheelCss = fs.readFileSync(path.join(sidecarRoot, 'shared', 'wheel_styles.css'), 'utf8');
     const navSharedJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'nav_shared.js'), 'utf8');
+    const entityActionsJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'entity_actions.js'), 'utf8');
     const wheelJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'radial_wheel.js'), 'utf8');
     const bilateralJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'bilateral_wheel.js'), 'utf8');
     const aeTreeJs = fs.readFileSync(path.join(sidecarRoot, 'shared', 'ae_tree.js'), 'utf8');
@@ -2811,6 +2824,7 @@ test('Mode 1 native_enhancer: companion ProRes MOV auto-takeover, chat preview-t
 
       window.__agAnchorWheelBoot = { version: ${JSON.stringify(PLUGIN_VERSION)}, settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(aeTreeJs)});
@@ -2912,6 +2926,7 @@ test('Mode 1 native_enhancer: Quicker anti-conflict modifier+mouse triggers, sen
 
   const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
   const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'entity_actions.js'), 'utf8');
   const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
   const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
@@ -3069,6 +3084,7 @@ test('Mode 1 native_enhancer: Quicker anti-conflict modifier+mouse triggers, sen
 
       window.__agAnchorWheelBoot = { version: ${JSON.stringify(PLUGIN_VERSION)}, settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(aeTreeJs)});
@@ -3260,6 +3276,7 @@ test('Mode 1 native_enhancer: opt-in main-chat 5-direction layout wheel (default
 
   const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
   const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'entity_actions.js'), 'utf8');
   const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
   const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
   const layoutWheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'layout_wheel.js'), 'utf8');
@@ -3444,6 +3461,7 @@ test('Mode 1 native_enhancer: opt-in main-chat 5-direction layout wheel (default
 
       window.__agAnchorWheelBoot = { version: ${JSON.stringify(PLUGIN_VERSION)}, settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(layoutWheelJs)});
@@ -3810,6 +3828,7 @@ test('Mode 1 native_enhancer: Media Studio decoupled strategy, zero-double-audio
 
   const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'wheel_styles.css'), 'utf8');
   const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'nav_shared.js'), 'utf8');
+  const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'entity_actions.js'), 'utf8');
   const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'radial_wheel.js'), 'utf8');
   const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'bilateral_wheel.js'), 'utf8');
   const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars', 'anchor_wheel', 'shared', 'ae_tree.js'), 'utf8');
@@ -3997,6 +4016,7 @@ test('Mode 1 native_enhancer: Media Studio decoupled strategy, zero-double-audio
 
       window.__agAnchorWheelBoot = { version: '0.15.0', settings: mockSettings, wheelCss: ${JSON.stringify(wheelCss)} };
       eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
       eval(${JSON.stringify(wheelJs)});
       eval(${JSON.stringify(bilateralJs)});
       eval(${JSON.stringify(aeTreeJs)});

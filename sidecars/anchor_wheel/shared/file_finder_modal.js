@@ -100,6 +100,10 @@
     const onOpenFile = typeof options.onOpenFile === 'function' ? options.onOpenFile : null;
     const onOpenConversation = typeof options.onOpenConversation === 'function' ? options.onOpenConversation : null;
     const onRevealFile = typeof options.onRevealFile === 'function' ? options.onRevealFile : null;
+    const onQuoteFile = typeof options.onQuoteFile === 'function' ? options.onQuoteFile : null;
+    const onPinAnchor = typeof options.onPinAnchor === 'function' ? options.onPinAnchor : null;
+    const onContextMenuItem = typeof options.onContextMenuItem === 'function' ? options.onContextMenuItem : null;
+    const getWorkspaceRoots = typeof options.getWorkspaceRoots === 'function' ? options.getWorkspaceRoots : () => [];
     const onNotify = typeof options.onNotify === 'function' ? options.onNotify : () => {};
     const getTheme = typeof options.getTheme === 'function' ? options.getTheme : () => 'auto';
     const getClickMotion =
@@ -196,6 +200,7 @@
     function onKeyDown(e) {
       if (!isOpen) return;
       if (e.key === 'Escape') {
+        if (globalThis.AnchorWheelEntityActions?.isMenuOpen?.()) return;
         e.preventDefault();
         e.stopPropagation();
         close();
@@ -425,12 +430,115 @@
             if (onRevealFile) {
               await onRevealFile(item);
             }
+          } else if (act === 'quote') {
+            if (!item.exists) {
+              onNotify('该文件已不在原路径，无法直接引用');
+              return;
+            }
+            const EA = globalThis.AnchorWheelEntityActions;
+            const roots = getWorkspaceRoots() || [];
+            const formatted = EA?.formatEntityForComposer
+              ? EA.formatEntityForComposer({ kind: 'file', path: item.path, isDirectory: false }, roots)
+              : `@${String(item.path || '').replace(/\\/g, '/')} `;
+            if (!formatted) {
+              onNotify('该路径受安全策略保护，未插入输入框');
+              return;
+            }
+            if (onQuoteFile) {
+              const res = await onQuoteFile(item, formatted);
+              if (res !== false) triggerCopyCheckBounce(itemBtn);
+            } else {
+              const ok = await copyPlainText(formatted);
+              if (ok) triggerCopyCheckBounce(itemBtn);
+              onNotify(ok ? '已复制文件引用，可直接粘贴到对话框' : '复制文件引用失败');
+            }
           } else if (act === 'copy') {
             const ok = await copyPlainText(item.path);
             if (ok) triggerCopyCheckBounce(itemBtn);
             onNotify(ok ? '已复制文件完整路径' : '复制路径失败');
           }
         }
+      });
+
+      backdropEl.addEventListener('contextmenu', (e) => {
+        if (e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) return;
+        const card = e.target?.closest?.('.aw-finder-card[data-aw-ff-idx]');
+        if (!card) return;
+        const idx = Number(card.getAttribute('data-aw-ff-idx'));
+        const item = itemsByIdx.get(idx);
+        if (!item) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const entity = {
+          kind: item.exists ? 'file' : 'unresolved_ref',
+          category: item.exists ? 'local_file_previewable' : 'missing_file',
+          openable: Boolean(item.exists),
+          path: item.path,
+          resolvedPath: item.exists ? item.path : '',
+          rawTarget: item.name || item.path,
+          title: item.name || item.path,
+          isDirectory: false,
+          conversationId: item.conversationId || '',
+        };
+        if (onContextMenuItem) {
+          onContextMenuItem(entity, item, e);
+          return;
+        }
+        const EA = globalThis.AnchorWheelEntityActions;
+        if (!EA?.openEntityContextMenu) return;
+        EA.openEntityContextMenu({
+          doc: backdropEl.ownerDocument || document,
+          entity,
+          x: e.clientX,
+          y: e.clientY,
+          workspaceRoots: getWorkspaceRoots() || [],
+          theme: backdropEl.getAttribute('data-aw-theme') || getTheme() || 'auto',
+          handlers: {
+            onQuoteToComposer: async (quoteText) => {
+              if (onQuoteFile) {
+                await onQuoteFile(item, quoteText);
+              } else {
+                const ok = await copyPlainText(quoteText);
+                onNotify(ok ? '已复制文件引用' : '复制文件引用失败');
+              }
+            },
+            onOpenTab: onOpenFile
+              ? async () => {
+                  close();
+                  await onOpenFile(item);
+                }
+              : null,
+            onOpenConversation: onOpenConversation
+              ? async () => {
+                  const res = await onOpenConversation(item);
+                  if (res !== false) close();
+                }
+              : null,
+            onReveal: onRevealFile
+              ? async () => {
+                  await onRevealFile(item);
+                }
+              : null,
+            onOpenParent: onRevealFile
+              ? async () => {
+                  await onRevealFile({ ...item, preferDirectory: true });
+                }
+              : null,
+            onCopyPath: async (p) => {
+              const ok = await copyPlainText(p);
+              onNotify(ok ? '已复制文件完整路径' : '复制路径失败');
+            },
+            onCopyText: async (txt, msg) => {
+              const ok = await copyPlainText(txt);
+              onNotify(ok ? (msg || '已复制到剪贴板') : '复制失败');
+            },
+            onPinAnchor: onPinAnchor
+              ? async () => {
+                  await onPinAnchor(item);
+                }
+              : null,
+          },
+        });
       });
 
       container.appendChild(backdropEl);
@@ -618,6 +726,7 @@
               </div>
               <div class="aw-finder-card-actions">
                 <button type="button" class="aw-finder-btn aw-finder-btn-primary" data-aw-ff-item-act="open" ${item.exists ? '' : 'disabled'} title="${item.exists ? '在右侧预览区打开此文件' : '文件已不在原路径'}">在右侧打开</button>
+                <button type="button" class="aw-finder-btn aw-finder-btn-quote" data-aw-ff-item-act="quote" ${item.exists ? '' : 'disabled'} title="${item.exists ? '将此文件引用（@路径）填入对话输入框' : '文件已不在原路径'}">@ 引用</button>
                 <button type="button" class="aw-finder-btn" data-aw-ff-item-act="open-conv" title="切换到记录该文件的对话">打开所在对话</button>
                 <button type="button" class="aw-finder-icon-act" data-aw-ff-item-act="reveal" ${item.exists ? '' : 'disabled'} title="定位文件夹" aria-label="定位文件夹">${ICONS.folderOpen || ''}</button>
                 <button type="button" class="aw-finder-icon-act" data-aw-ff-item-act="copy" title="复制完整路径" aria-label="复制路径">${ICONS.copy || ''}</button>
@@ -724,6 +833,7 @@
       closeAnimTimer = null;
       window.removeEventListener('keydown', onKeyDown, true);
       try { globalThis.AnchorWheelSettingsModal?.closeAllCustomSelects?.(); } catch {}
+      try { globalThis.AnchorWheelEntityActions?.closeMenu?.(); } catch {}
       if (!backdropEl) return;
       const myToken = ++openCloseToken;
       backdropEl.removeAttribute('data-aw-opening');

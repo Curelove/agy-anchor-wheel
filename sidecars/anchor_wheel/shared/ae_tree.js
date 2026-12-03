@@ -39,6 +39,7 @@
 
     function close() {
       previewCtrl.hide();
+      try { globalThis.AnchorWheelEntityActions?.closeMenu?.(); } catch {}
       try { doc.defaultView?.removeEventListener?.('blur', onWindowBlur); } catch {}
       if (!wrapperEl) return;
       doc.removeEventListener('keydown', onKeyDown, true);
@@ -53,6 +54,7 @@
     function onKeyDown(ev) {
       if (!state) return;
       if (ev.key === 'Escape') {
+        if (globalThis.AnchorWheelEntityActions?.isMenuOpen?.()) return;
         ev.preventDefault();
         ev.stopPropagation();
         close();
@@ -81,6 +83,19 @@
       previewCtrl.hide();
       if (st.closeOnSelect) close();
       st.onSelect?.(item);
+    }
+
+    function bindNodeContextMenu(el, item) {
+      if (!el || !item?.path) return;
+      el.addEventListener('contextmenu', (e) => {
+        if (e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) return;
+        const cb = state?.onContextMenuNode || options.onContextMenuNode;
+        if (typeof cb !== 'function') return;
+        e.preventDefault();
+        e.stopPropagation();
+        previewCtrl.hide();
+        cb(item, e);
+      });
     }
 
     function buildRowsFromContext(ctx) {
@@ -201,6 +216,7 @@
           <span class="aw-tree-node-label">${S.pickIconForItem(row)}<span>${S.esc(S.baseDisplayName(row.title))}</span></span>
         `;
         nodeCard.title = row.path;
+        bindNodeContextMenu(nodeCard, row);
         if (!row.isCurrent) {
           nodeCard.addEventListener('mouseenter', () => {
             if (state) state.hoveredPickItem = row;
@@ -254,6 +270,7 @@
               <span class="aw-tree-charge-bar" aria-hidden="true"></span>
             `;
             card.title = child.path;
+            bindNodeContextMenu(card, child);
             card.addEventListener('mouseenter', () => {
               if (state) state.hoveredPickItem = child;
               previewCtrl.scheduleShow(child, card.getBoundingClientRect());
@@ -351,6 +368,7 @@
       holdHotkey = '',
       onSelect,
       onSwitchScope,
+      onContextMenuNode,
       onClose,
     }) {
       close();
@@ -390,6 +408,7 @@
         expandedCounts: {},
         onSelect,
         onSwitchScope,
+        onContextMenuNode: typeof onContextMenuNode === 'function' ? onContextMenuNode : options.onContextMenuNode || null,
         onClose,
       };
 

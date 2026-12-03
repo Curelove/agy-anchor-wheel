@@ -401,6 +401,10 @@ export async function startServer(options = {}) {
   }
 
   const getCdpStatus = () => (cdpBridge ? cdpBridge.getStatus() : { connected: false, reason: 'disabled' });
+  const insertIntoComposer = async (payload) =>
+    cdpBridge?.insertIntoComposer
+      ? cdpBridge.insertIntoComposer(payload)
+      : { ok: false, inserted: false, reason: 'cdp_disconnected' };
 
   const runSilentUpdateCheck = async () => {
     if (stateStore.getSettings().autoCheckUpdates === false) return;
@@ -452,6 +456,7 @@ export async function startServer(options = {}) {
       updateService,
       getCdpStatus,
       pushNativeSync,
+      insertIntoComposer,
       ResponseCtor: Response,
       isStandalone: false,
     });
@@ -515,6 +520,7 @@ export async function startServer(options = {}) {
     updateService,
     getCdpStatus,
     pushNativeSync,
+    insertIntoComposer,
     ResponseCtor: null,
     isStandalone: true,
     standaloneToken,
@@ -664,7 +670,12 @@ export async function startServer(options = {}) {
             }
           }
         }
-        const data = createSafePayloadObject(url.searchParams, parsed);
+        const data =
+          url.pathname === '/api/composer/insert'
+            ? parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? createSafePayloadObject(null, parsed)
+              : null
+            : createSafePayloadObject(url.searchParams, parsed);
         const out = await handler(data);
         if (out && typeof out === 'object' && out.contentType && out.body !== undefined) {
           res.writeHead(out.status || 200, { 'Content-Type': out.contentType, ...(out.headers || {}) });
