@@ -5,7 +5,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AnnotationStore } from './backend/annotation_store.mjs';
 import { BacklinkIndex } from './backend/backlink_index.mjs';
+import { ImageBoardService } from './backend/image_board_service.mjs';
 import { ConversationFileSearchService } from './backend/conversation_file_search.mjs';
+import { CutDetectorService } from './backend/cut_detector_service.mjs';
 import { EditService } from './backend/edit_service.mjs';
 import { FfmpegManager } from './backend/ffmpeg_manager.mjs';
 import { createRouterHandlers } from './backend/http_router.mjs';
@@ -328,8 +330,10 @@ export async function startServer(options = {}) {
   const annotationStore = new AnnotationStore(dataDir);
   const previewService = new PreviewService(dataDir);
   const videoService = new VideoService(dataDir);
+  const cutDetectorService = new CutDetectorService(dataDir, { videoService });
   const editService = new EditService(dataDir);
   let cdpBridge = null;
+  let imageBoardService = null;
   const pushNativeSync = (payload) => cdpBridge?.pushSync?.(payload);
   const ffmpegManager = new FfmpegManager({
     dataDir,
@@ -337,6 +341,8 @@ export async function startServer(options = {}) {
     onChanged: (status) => {
       videoService.refreshBinaries();
       previewService.refreshBinaries();
+      cutDetectorService.refreshBinaries();
+      imageBoardService?.refreshBinaries?.();
       pushNativeSync({ ffmpegStatus: status });
     },
   });
@@ -370,6 +376,11 @@ export async function startServer(options = {}) {
     ...(options.fileSearchOptions || {}),
     ...(options.brainDir && !options.fileSearchOptions?.brainDir ? { brainDir: options.brainDir } : {}),
   });
+  imageBoardService = new ImageBoardService(dataDir, {
+    previewService,
+    videoService,
+    backlinkIndex,
+  });
 
   // Initial cooperative async scan in background tick so boot & media RPCs never block the event loop
   setImmediate(() => {
@@ -389,6 +400,8 @@ export async function startServer(options = {}) {
         conversationFileSearch,
         previewService,
         videoService,
+        cutDetectorService,
+        imageBoardService,
         ffmpegManager,
         editService,
         updateService,
@@ -437,6 +450,8 @@ export async function startServer(options = {}) {
     await cdpBridge?.stop?.();
     ffmpegManager.dispose();
     previewService.dispose();
+    cutDetectorService.dispose();
+    imageBoardService?.dispose?.();
     videoService.dispose();
     backlinkIndex.dispose();
     throw new Error('ANTIGRAVITY_SIDECAR_WEB_PORT is not set; pass standalone: true (or --standalone) explicitly for standalone mode');
@@ -451,6 +466,8 @@ export async function startServer(options = {}) {
       conversationFileSearch,
       previewService,
       videoService,
+      cutDetectorService,
+      imageBoardService,
       ffmpegManager,
       editService,
       updateService,
@@ -489,6 +506,8 @@ export async function startServer(options = {}) {
       backlinkIndex,
       conversationFileSearch,
       videoService,
+      cutDetectorService,
+      imageBoardService,
       ffmpegManager,
       updateService,
       cdpBridge,
@@ -498,6 +517,8 @@ export async function startServer(options = {}) {
         await cdpBridge?.stop?.();
         ffmpegManager.dispose();
         previewService.dispose();
+        cutDetectorService.dispose();
+        imageBoardService?.dispose?.();
         videoService.dispose();
         backlinkIndex.dispose();
         stateStore.flush();
@@ -515,6 +536,8 @@ export async function startServer(options = {}) {
     conversationFileSearch,
     previewService,
     videoService,
+    cutDetectorService,
+    imageBoardService,
     ffmpegManager,
     editService,
     updateService,
@@ -756,6 +779,8 @@ export async function startServer(options = {}) {
     backlinkIndex,
     conversationFileSearch,
     videoService,
+    cutDetectorService,
+    imageBoardService,
     ffmpegManager,
     updateService,
     cdpBridge,
@@ -765,6 +790,8 @@ export async function startServer(options = {}) {
       await cdpBridge?.stop?.();
       ffmpegManager.dispose();
       previewService.dispose();
+      cutDetectorService.dispose();
+      imageBoardService?.dispose?.();
       videoService.dispose();
       backlinkIndex.dispose();
       stateStore.flush();

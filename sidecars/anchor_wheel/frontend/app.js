@@ -21,6 +21,7 @@
     activePopover: null,
     dragPayload: null,
     docViewerInstance: null,
+    imageBoardInstance: null,
     editorInstance: null,
     editorOpen: false,
   };
@@ -1209,6 +1210,8 @@
     }
     try { state.docViewerInstance?.destroy?.(); } catch {}
     state.docViewerInstance = null;
+    try { state.imageBoardInstance?.destroy?.(); } catch {}
+    state.imageBoardInstance = null;
     try { state.editorInstance?.destroy?.(); } catch {}
     state.editorOpen = true;
     els.reader.removeAttribute('data-aw-doc-mode');
@@ -1310,6 +1313,8 @@
     if (!doc || !doc.ok) {
       try { state.docViewerInstance?.destroy?.(); } catch {}
       state.docViewerInstance = null;
+      try { state.imageBoardInstance?.destroy?.(); } catch {}
+      state.imageBoardInstance = null;
       els.reader.removeAttribute('data-aw-doc-mode');
       els.reader.innerHTML = `<div class="aw-hero-card"><h3>无法打开文件</h3><p class="aw-hero-sub">${window.AnchorWheelMarkdown.esc(doc?.error || rawPath)}</p></div>`;
       return;
@@ -1403,9 +1408,77 @@
     }
   }
 
+  function getWorkspaceRelativeDisplayPath(p) {
+    const clean = String(p || '').trim().replace(/\\/g, '/');
+    for (const r of state.workspaceRoots || []) {
+      const normRoot = String(r || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      if (normRoot && clean.toLowerCase().startsWith(normRoot.toLowerCase() + '/')) {
+        return clean.slice(normRoot.length + 1);
+      }
+    }
+    return baseName(clean) || clean;
+  }
+
+  function openImageBoardView(sourcePath, sourceType = 'auto', initialData = null) {
+    if (!window.AnchorWheelImageBoard?.mountImageBoard || !sourcePath) return false;
+    try { state.docViewerInstance?.destroy?.(); } catch {}
+    state.docViewerInstance = null;
+    try { state.imageBoardInstance?.destroy?.(); } catch {}
+    state.imageBoardInstance = null;
+    els.reader.setAttribute('data-aw-doc-mode', '1');
+    state.imageBoardInstance = window.AnchorWheelImageBoard.mountImageBoard(els.reader, {
+      doc: document,
+      sourcePath,
+      sourceType,
+      initialData: initialData && typeof initialData === 'object' ? initialData : null,
+      portalRoot: document.body,
+      themeHost: document.documentElement,
+      maxImportBytes: 5.5 * 1024 * 1024,
+      buildRawUrl: buildRawFileUrl,
+      getDisplayPath: getWorkspaceRelativeDisplayPath,
+      onResolveBoard: (params = {}) =>
+        apiPost('/api/board/resolve', {
+          path: params.path || sourcePath,
+          sourceType: params.sourceType || sourceType,
+          workspaceRoots: state.workspaceRoots || [],
+          includeSiblings: Boolean(params.includeSiblings),
+        }),
+      onSaveLayout: (payload) => apiPost('/api/board/layout/save', payload),
+      onResetLayout: (payload) => apiPost('/api/board/layout/reset', payload),
+      onResolveItem: (input) => apiPost('/api/board/resolve-item', { input }),
+      onImportDrop: (payload) => apiPost('/api/board/import-drop', payload),
+      onFetchThumb: (p, width = 320) => apiPost('/api/board/thumb', { path: p, width }),
+      onSaveCapture: (payload) => apiPost('/api/board/save-capture', payload),
+      onSendToAi: async (promptText, info = {}) => {
+        const sent = await sendToComposerOrClipboard(promptText, { silent: true });
+        const toComposer = sent.mode === 'composer';
+        const copied = sent.ok && !toComposer;
+        const cnt = Number(info.itemCount || info.count || 1);
+        showToast(
+          toComposer
+            ? `已将 ${cnt} 条画板批注与截图路径填入对话输入框`
+            : copied
+            ? `未连接宿主增强，已复制 ${cnt} 条画板批注说明，可直接粘贴给 AI`
+            : '已整理画板批注说明'
+        );
+      },
+      onOpenFile: (p) => void openFile(p, { inNewTab: true }),
+      onRevealPath: (p) => void revealInSystemExplorerUi(p),
+      onClose: () => {
+        try { state.imageBoardInstance?.destroy?.(); } catch {}
+        state.imageBoardInstance = null;
+        if (state.currentDoc) renderDocumentBody(state.currentDoc);
+      },
+      onNotify: (msg) => showToast(msg),
+    });
+    return true;
+  }
+
   function renderDocumentBody(doc, opts = {}) {
     try { state.docViewerInstance?.destroy?.(); } catch {}
     state.docViewerInstance = null;
+    try { state.imageBoardInstance?.destroy?.(); } catch {}
+    state.imageBoardInstance = null;
     els.reader.removeAttribute('data-aw-doc-mode');
 
     if (doc.isRichDoc && window.AnchorWheelDocViewer) {
@@ -1482,6 +1555,10 @@
                 })
             : null,
         onCaptureVideoFrame: doc.format === 'video' ? (payload) => apiPost('/api/media/capture-frame', payload) : null,
+        onDetectCuts: doc.format === 'video' ? (payload) => apiPost('/api/media/cuts/detect', payload) : null,
+        onCancelCuts: doc.format === 'video' ? (p) => apiPost('/api/media/cuts/cancel', { path: p || doc.path }) : null,
+        onFetchCutStrip: doc.format === 'video' ? (payload) => apiPost('/api/media/cuts/strip', payload) : null,
+        onOpenImageBoard: (p, st) => openImageBoardView(p || doc.path, st || 'markdown'),
         onLoadAnnotations: isMediaFormat
           ? (p, kind) => apiPost('/api/media/annotations/load', { path: p || doc.path, mediaKind: kind || doc.format })
           : null,
@@ -1556,7 +1633,17 @@
           const sent = await sendToComposerOrClipboard(promptText, { silent: true });
           const toComposer = sent.mode === 'composer';
           const copied = sent.ok && !toComposer;
-          if (info.kind === 'video_annot') {
+          if (info.kind === 'cut_strip') {
+            const fc = Number(info.frameCount || info.frames?.length || 0);
+            const frameTxt = fc > 0 ? `${fc} 帧` : '当前';
+            showToast(
+              toComposer
+                ? `已将${frameTxt}接缝对比图与时间码填入对话输入框`
+                : copied
+                ? `未连接宿主增强，已复制${frameTxt}接缝对比说明，可直接粘贴给 AI`
+                : '已保存接缝对比图'
+            );
+          } else if (info.kind === 'video_annot') {
             showToast(
               toComposer
                 ? `已将 ${info.frameCount || 1} 帧批注说明与截帧路径填入对话输入框`
@@ -1719,12 +1806,14 @@
         }
       };
 
+      const dirImgCount = files.filter((f) => /\.(?:png|jpe?g|webp|gif|bmp|avif|ico|svg)$/i.test(f.path || f.name || '')).length;
       els.reader.innerHTML = `
         <div class="aw-dir-view">
           <div class="aw-dir-header">
             <div class="aw-dir-title-wrap">${S.ICONS.folder}<h2 title="${esc(doc.path)}">${esc(doc.title || baseName(doc.path))}</h2></div>
             <div class="aw-dir-header-actions">
               <div class="aw-dir-meta">${metaBadges.map((b) => `<span class="aw-link-row-badge">${esc(b)}</span>`).join('')}</div>
+              ${dirImgCount >= 2 ? `<button type="button" class="aw-status-pill" id="aw-dir-open-board" data-has-links="1" title="在图片画板中自由排布、缩放和对比当前目录的 ${dirImgCount} 张图片"><svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="5" rx="1.5"/><rect x="13" y="10" width="8" height="11" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/></svg><span>图片画板 (${dirImgCount})</span></button>` : ''}
               <button type="button" class="aw-status-pill" id="aw-dir-open-explorer" title="在系统文件资源管理器中打开此文件夹">${S.ICONS.folderOpen}<span>在资源管理器中打开</span></button>
             </div>
           </div>
@@ -1751,6 +1840,9 @@
           renderDirList();
         });
       }
+      els.reader.querySelector('#aw-dir-open-board')?.addEventListener('click', () => {
+        openImageBoardView(doc.path, 'directory');
+      });
       els.reader.querySelector('#aw-dir-open-explorer')?.addEventListener('click', () => {
         void revealInSystemExplorerUi(doc.path);
       });
@@ -1761,7 +1853,30 @@
 
     if (doc.isMedia) {
       const rawUrl = buildRawFileUrl(doc.path);
-      els.reader.innerHTML = `<div class="aw-media-frame"><img src="${rawUrl}" alt="${window.AnchorWheelMarkdown.esc(baseName(doc.path))}" /></div>`;
+      const targetPath = doc.path;
+      const esc = window.AnchorWheelMarkdown.esc;
+      let cachedBoardData = null;
+      els.reader.innerHTML = `
+        <div class="aw-media-img-shell">
+          <div class="aw-bd-entry-bar" id="aw-img-board-bar">
+            <span class="aw-bd-entry-meta" id="aw-img-board-meta">${esc(baseName(doc.path))}</span>
+            <button type="button" class="aw-status-pill" data-has-links="1" id="aw-img-open-board" title="在图片画板中自由缩放、排布或圈选此图">图片画板</button>
+          </div>
+          <div class="aw-media-frame"><img src="${rawUrl}" alt="${esc(baseName(doc.path))}" /></div>
+        </div>`;
+      els.reader.querySelector('#aw-img-open-board')?.addEventListener('click', () => {
+        openImageBoardView(targetPath, 'image', cachedBoardData);
+      });
+      void apiPost('/api/board/resolve', { path: targetPath, sourceType: 'image' })
+        .then((res) => {
+          if (!res?.ok || state.currentDoc?.path !== targetPath) return;
+          cachedBoardData = res;
+          const metaEl = els.reader.querySelector('#aw-img-board-meta');
+          if (metaEl && Number(res.siblingCount || 0) >= 2) {
+            metaEl.textContent = `${baseName(targetPath)} · 同目录共 ${res.siblingCount} 张图片`;
+          }
+        })
+        .catch(() => {});
       return;
     }
 
@@ -1776,10 +1891,32 @@
       const deadSet = new Set(
         (state.currentLinks?.outlinks || []).filter((o) => !o.exists).map((o) => o.rawTarget)
       );
-      els.reader.innerHTML = `<article class="aw-md-doc">${window.AnchorWheelMarkdown.renderMarkdown(doc.text, {
+      els.reader.innerHTML = `<div class="aw-bd-entry-bar" id="aw-md-board-bar" hidden></div><article class="aw-md-doc">${window.AnchorWheelMarkdown.renderMarkdown(doc.text, {
         deadSet,
         refMap: hasRefMap ? refMap : null,
       })}</article>`;
+      if (/\.(?:png|jpe?g|webp|gif|bmp|avif|ico|svg)\b|!\[/i.test(String(doc.text || ''))) {
+        const mdTargetPath = doc.path;
+        void apiPost('/api/board/resolve', {
+          path: mdTargetPath,
+          sourceType: 'markdown',
+          workspaceRoots: state.workspaceRoots || [],
+        })
+          .then((res) => {
+            if (!res?.ok || (res.items?.length || 0) < 2 || state.currentDoc?.path !== mdTargetPath) return;
+            const bar = els.reader.querySelector('#aw-md-board-bar');
+            if (!bar) return;
+            bar.hidden = false;
+            bar.innerHTML = `
+              <span class="aw-bd-entry-meta">本文引用了 ${res.items.length} 张本地图片</span>
+              <button type="button" class="aw-status-pill" data-has-links="1" id="aw-md-open-board">图片画板 (${res.items.length})</button>
+            `;
+            bar.querySelector('#aw-md-open-board')?.addEventListener('click', () => {
+              openImageBoardView(mdTargetPath, 'markdown', res);
+            });
+          })
+          .catch(() => {});
+      }
 
       const openResolvedLocalRef = (refInfo, { background = false, replaceCurrent = false } = {}) => {
         const target = refInfo?.resolvedPath || '';
@@ -2001,6 +2138,8 @@
   async function renderHomeDesk() {
     try { state.docViewerInstance?.destroy?.(); } catch {}
     state.docViewerInstance = null;
+    try { state.imageBoardInstance?.destroy?.(); } catch {}
+    state.imageBoardInstance = null;
     els.reader.removeAttribute('data-aw-doc-mode');
     updateSubbar();
     renderEncodingBanner(null);

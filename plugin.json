@@ -1,8 +1,8 @@
 {
   "name": "agy-anchor-wheel",
   "displayName": "锚点轮盘 · AnchorWheel",
-  "description": "Upgrade Antigravity's side pane with unified 6-surface entity right-click menus & Mode 2 CDP composer bridge, cross-format slide/sheet/subtitle/archive/heading coordinate citations, width-responsive Companion Strip, manual Markdown Plugin Preview & 13-category diagnostics, 3-tier video/audio review studio, global file finder, in-sidebar text/JSON/code editing & AI diff ledger, hover-preview Radial/Bilateral Wheel, Tab ancestor tree, Obsidian backlinks, and auto-encoding repair.",
-  "version": "0.18.0",
+  "description": "Upgrade Antigravity's side pane with a WebGL2 GPU light-table Image Board (PureRef-style zoom, drag-in, Enter path/command palette, auto-save layout & AI callouts), video cut detection & +-3 frame inspection with timestamp contact sheets, unified 6-surface entity right-click citations, manual Markdown Plugin Preview, 30+ format preview, in-sidebar editing & AI diff ledger, Radial/Bilateral Wheel, Tab ancestor tree, Obsidian backlinks, and auto-encoding repair.",
+  "version": "0.19.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Curelove",

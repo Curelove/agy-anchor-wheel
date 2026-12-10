@@ -643,6 +643,8 @@
     fps = 30,
     annotations = [],
     frameCaptures = [],
+    timestampGridCapturePath = '',
+    timestampGridCount = 0,
   }) {
     const pending = (Array.isArray(annotations) ? annotations : []).filter((a) => a && a.status !== 'sent');
     const badgeMap = computeAnnotationShapeBadges(pending);
@@ -665,9 +667,11 @@
     const captureList = (Array.isArray(frameCaptures) ? frameCaptures : []).filter((c) => c && c.capturePath);
     const lines = [];
 
-    if (!isAud && captureList.length > 0) {
+    if (!isAud && (captureList.length > 0 || timestampGridCapturePath)) {
       lines.push(
-        '请先使用 read_file 读取下方标注截图查看圈选位置；图中彩色编号（如 [1-A]、[2-A]）与下方批注一一对应，底部附带小区域局部放大特写。'
+        captureList.length > 0
+          ? `请先使用 read_file 读取下方标注截图${timestampGridCapturePath ? '与时间点批注缩略总览图' : ''}查看圈选位置；图中彩色编号（如 [1-A]、[2-A]）与下方批注一一对应，底部附带小区域局部放大特写。`
+          : '请先使用 read_file 读取下方时间点批注缩略总览图查看对应帧画面；每格标题编号与下方批注一一对应。'
       );
       lines.push('');
     }
@@ -680,6 +684,9 @@
         const fno = Number.isFinite(Number(cap.frameNo)) ? cap.frameNo : formatSmpteFrame(cap.timeSec || 0, fps).frameNo;
         lines.push(`  - 帧 ${tc}（第 ${fno} 帧）：\`${cap.capturePath}\``);
       }
+    }
+    if (!isAud && timestampGridCapturePath) {
+      lines.push(`- 时间点批注缩略总览图（共 ${Math.max(1, Number(timestampGridCount) || 1)} 帧）：\`${timestampGridCapturePath}\``);
     }
 
     for (const ann of pending) {
@@ -2332,6 +2339,9 @@
     let waveformUnavailableMsg = '';
     let spriteData = null;
     let spriteRequested = false;
+    let cutInspector = null;
+    let detectedCuts = [];
+    let explicitSelectedAnnotationId = '';
 
     // Scrub coalescing, delayed seek/buffer feedback & stalled-stream self-healing state
     const MEDIA_QUALITY_TIERS = Object.freeze({
@@ -2365,6 +2375,7 @@
     const stallWatchdogMs = Math.max(350, Number(opts.stallWatchdogMs) || 6000);
     const bufferPillDelayMs = Math.max(40, Number(opts.bufferPillDelayMs) || 280);
     let scrubPreviewSec = null;
+    let lastPresentedMediaTime = null, rvfcHandle = 0;
     let scrubbingActive = false;
     let dragSeekTimer = null;
     let pendingDragSeekSec = null;
@@ -3072,7 +3083,8 @@
         return total > 0 ? Math.max(0, Math.min(total, scrubPreviewSec)) : Math.max(0, scrubPreviewSec);
       }
       const raw = Number(mediaEl?.currentTime || 0);
-      const safeRaw = Number.isFinite(raw) ? raw : 0;
+      let safeRaw = Number.isFinite(raw) ? raw : 0;
+      if (isVideo && mediaEl?.paused && lastPresentedMediaTime !== null && Math.abs(lastPresentedMediaTime - safeRaw) <= 1.5 / getFps()) safeRaw = lastPresentedMediaTime;
       const val = isLiveStream() ? liveOffsetSec + safeRaw : safeRaw;
       return total > 0 ? Math.max(0, Math.min(total, val)) : Math.max(0, val);
     };
@@ -3598,8 +3610,27 @@
       let ann = targetAnnotationId
         ? annotations.find((a) => a.id === targetAnnotationId && a.status !== 'sent')
         : null;
-      if (!ann) ann = ensureActivePendingAnnotation({ recordHistory: false });
       const t = timeSecOverride !== null && timeSecOverride !== undefined ? timeSecOverride : getEffectiveTime();
+      if (!ann) {
+        ann = ensureActivePendingAnnotation({ recordHistory: false });
+        const userExplicitlyPicked = Boolean(explicitSelectedAnnotationId && explicitSelectedAnnotationId === ann.id);
+        const hasContent =
+          (ann.anchors || []).some((a) => Array.isArray(a.shapes) && a.shapes.length > 0) ||
+          Boolean(String(ann.note || '').trim());
+        if (!userExplicitlyPicked && hasContent && (ann.anchors || []).length > 0) {
+          const nearExisting = ann.anchors.some((a) => {
+            const dt = Math.abs(Number(a.timeSec || 0) - t);
+            if (dt > 2.0) return false;
+            const lo = Math.min(Number(a.timeSec || 0), t) + 0.05;
+            const hi = Math.max(Number(a.timeSec || 0), t) - 0.05;
+            return !detectedCuts.some((c) => c.timeSec > lo && c.timeSec < hi);
+          });
+          if (!nearExisting) {
+            ann = createNewAnnotation({ attachCurrentTime: false, focusInput: false, recordHistory: false });
+          }
+        }
+      }
+      explicitSelectedAnnotationId = '';
       const anc = ensureAnchorForTime(ann, t);
       const shape = {
         ...cloneShapeData(rawShape),
@@ -3956,7 +3987,7 @@
       const fps = getFps();
       const badgeMap = computeAnnotationShapeBadges(pending);
       const frameCaptures = [];
-      let firstCompositeDataUrl = '';
+      let firstCompositeDataUrl = '', timestampGridCapturePath = '', timestampGridCount = 0;
 
       if (isVideo) {
         // Merge shapes across multiple annotations that share the same frame (within tolerance) into ONE PNG
@@ -4047,6 +4078,12 @@
             frameCaptures.push({ timeSec: bucket.timeSec, frameNo: bucket.frameNo, capturePath });
           }
         }
+        const Core = win?.AnchorWheelReviewAnnotCore || globalThis.AnchorWheelReviewAnnotCore;
+        const tsGrid = await Core?.buildAndSaveTimestampContactSheet?.({
+          doc, pending, fps, formatTimecode, formatFrameNo: (t) => formatSmpteFrame(t, fps).frameNo,
+          loadImage: loadImageElement, captureFrame: opts.onCaptureVideoFrame, captureFallback: captureFrameViaVideoElementAtTime, fallbackVideoEl: mediaEl, videoPath: curData.path,
+        });
+        if (tsGrid?.capturePath) { timestampGridCapturePath = tsGrid.capturePath; timestampGridCount = tsGrid.count; }
       }
 
       const copiedImg =
@@ -4063,6 +4100,8 @@
         fps,
         annotations: pending,
         frameCaptures,
+        timestampGridCapturePath,
+        timestampGridCount,
       });
 
       triggerShutterFlash();
@@ -4073,8 +4112,9 @@
         await opts.onSendToAi(promptText, {
           kind: isVideo ? 'video_annot' : 'audio_annot',
           annotationCount: pending.length,
-          frameCount: frameCaptures.length,
-          capturePaths: frameCaptures.map((f) => f.capturePath),
+          frameCount: frameCaptures.length || timestampGridCount,
+          capturePaths: [...frameCaptures.map((f) => f.capturePath), ...(timestampGridCapturePath ? [timestampGridCapturePath] : [])],
+          timestampGridCapturePath,
           copiedImage: copiedImg,
         });
       } else {
@@ -5442,6 +5482,7 @@
       syncScrubZoomUi();
       syncScrubUi();
       renderScrubAnnotDots();
+      cutInspector?.syncTicks?.();
       positionFsVertScrubPopover();
       if (fsVertScrubMode === 'attached') {
         clearFsIdleTimer();
@@ -6272,6 +6313,7 @@
       syncScrubZoomUi({ keepRailOpen });
       syncScrubUi();
       renderScrubAnnotDots();
+      cutInspector?.syncTicks?.();
     }
 
     function zoomScrubAroundNorm(factor, anchorNormInView = null) {
@@ -8082,6 +8124,7 @@
             if (!aid) return;
             const changed = selectedAnnotationId !== aid;
             selectedAnnotationId = aid;
+            explicitSelectedAnnotationId = aid;
             const hit = annotations.find((a) => a.id === aid);
             if (hit?.color) annotColor = hit.color;
             listHost.querySelectorAll('.aw-annot-card').forEach((c) => {
@@ -8603,6 +8646,9 @@
       annotResizeObs = null;
       waveDeck?.destroy?.();
       waveDeck = null;
+      cutInspector?.destroy?.();
+      cutInspector = null;
+      detectedCuts = [];
 
       const baseSrc = d.streamUrl || d.relStreamUrl || '';
       const preloadMode = isLiveStream() ? 'metadata' : d.preloadMode || (activeQuality === 'fast' ? 'metadata' : 'auto');
@@ -8803,6 +8849,7 @@
               </div>
               ${buildScrubZoomRailHtml()}
 
+              <div class="aw-cut-inspector-slot"></div>
               <div class="aw-video-wave-drawer" ${videoWaveOpen ? '' : 'hidden'}></div>
 
               <div class="aw-media-transport">
@@ -8821,6 +8868,7 @@
                   ${qualityBtnHtml}
                   <button type="button" class="aw-media-ctrl-btn" data-aw-doc-act="vloop" data-active="${loopEnabled ? '1' : '0'}" title="循环播放（有 A-B 选区时循环选区）">${MEDIA_ICONS.loop}</button>
                   <button type="button" class="aw-media-ctrl-btn" data-aw-vid-act="annotate-toggle" data-active="0" title="开启画面圈选与批注本">${MEDIA_ICONS.annotate}<span class="aw-media-btn-lbl">圈选批注</span></button>
+                  ${typeof opts.onDetectCuts === 'function' ? `<button type="button" class="aw-media-ctrl-btn" data-aw-vid-act="cut-inspector" data-active="0" title="按需切点检测与 ±3 帧接缝微检 ([ / ] 快跳)"><svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg><span class="aw-media-btn-lbl">切点</span></button>` : ''}
                   <button type="button" class="aw-media-ctrl-btn" data-aw-vid-act="tools-menu" data-active="0" title="画面工具（同步波形 / 棋盘格 / 1:1 复原 / 复制与保存帧）">${MEDIA_ICONS.tools}<span class="aw-media-btn-lbl">工具</span>${MEDIA_ICONS.chevronDown}</button>
                   <button type="button" class="aw-media-ctrl-btn" data-aw-vid-act="fullscreen" data-active="0" title="进入全屏">${MEDIA_ICONS.fullscreen}<span class="aw-media-btn-lbl">全屏</span></button>
                   <div class="aw-media-send-split">
@@ -8885,6 +8933,11 @@
         mediaEl.playbackRate = playbackRate;
         mediaEl.loop = loopEnabled;
         if (baseSrc) mediaEl.src = baseSrc;
+        lastPresentedMediaTime = null; rvfcHandle = 0;
+        if (isVideo && typeof mediaEl.requestVideoFrameCallback === 'function') {
+          const onRvfc = (_now, meta) => { if (disposed || !mediaEl) return; if (Number.isFinite(meta?.mediaTime)) lastPresentedMediaTime = meta.mediaTime; rvfcHandle = mediaEl.requestVideoFrameCallback(onRvfc); };
+          rvfcHandle = mediaEl.requestVideoFrameCallback(onRvfc);
+        }
 
         mediaEl.addEventListener('play', () => {
           if (disposed || !mediaEl) return;
@@ -9016,6 +9069,7 @@
           syncScrubZoomUi();
           syncScrubUi();
           renderScrubAnnotDots();
+          cutInspector?.syncTicks?.();
           waveDeck?.redraw?.();
           if (isVideo && mediaEl.videoWidth === 0 && mediaEl.videoHeight === 0 && d.videoMeta?.width > 0) {
             const hint = d.ffmpegAvailable
@@ -10198,6 +10252,45 @@
         hostEl.querySelectorAll('.aw-media-scrub').forEach((scrubEl) => bindScrubElement(scrubEl));
         hostEl.querySelectorAll('.aw-scrub-zoom-rail').forEach((railEl) => bindScrubZoomRail(railEl));
         bindScrubZoomButtons(hostEl);
+
+        const CutInspMod = win?.AnchorWheelCutInspector || globalThis?.AnchorWheelCutInspector || null;
+        if (CutInspMod?.attachCutInspector && typeof opts.onDetectCuts === 'function') {
+          cutInspector = CutInspMod.attachCutInspector({
+            doc,
+            win,
+            hostEl,
+            videoPath: curData.path || '',
+            panelHostEl: hostEl.querySelector('.aw-cut-inspector-slot'),
+            triggerBtnEl: hostEl.querySelector('[data-aw-vid-act="cut-inspector"]'),
+            getScrubTrackEls: () => Array.from(hostEl.querySelectorAll('.aw-media-scrub-track')),
+            getDuration: getTotalDuration,
+            getCurrentTime: getEffectiveTime,
+            getFps,
+            getScrubViewWindow,
+            seekTo: (sec) => { seekTo(sec); ensureTimeInScrubView(sec, { mode: 'center' }); },
+            pause: () => { try { mediaEl?.pause?.(); } catch {} },
+            getFfmpegAvailable: () => Boolean(curData?.ffmpegAvailable),
+            onGetFfmpegStatus: opts.onGetFfmpegStatus,
+            onFfmpegReady: () => { if (curData) curData.ffmpegAvailable = true; },
+            onTriggerDownloadFfmpeg: opts.onDownloadFfmpeg,
+            onDetectCuts: opts.onDetectCuts,
+            onCancelCuts: opts.onCancelCuts,
+            onFetchCutStrip: opts.onFetchCutStrip,
+            onRecordCutAnnotation: ({ timeSec, frameNo, note }) => {
+              const ann = createNewAnnotation({ note: note || '', attachCurrentTime: false, focusInput: false });
+              const anc = ensureAnchorForTime(ann, Number(timeSec || 0));
+              if (Number.isFinite(Number(frameNo))) anc.frameNo = Math.max(0, Math.round(Number(frameNo)));
+              renderAnnotationNotebook();
+              syncAllAnnotationViews();
+              schedulePersistAnnotations({ immediate: true });
+              if (!isFullscreen) toggleAnnotDrawer(true);
+            },
+            onSendCutStripToAi: opts.onSendToAi,
+            onCutsChanged: (cuts) => { detectedCuts = Array.isArray(cuts) ? cuts : []; },
+            onNotify: opts.onNotify,
+            getDisplayPath: (p) => (typeof opts.getDisplayPath === 'function' ? opts.getDisplayPath(p) : p),
+          });
+        }
       }
 
       syncVolumeButtonUi();
@@ -10487,6 +10580,8 @@
 
       if (!mediaAuxShortcutsEnabled) return;
 
+      if (isVideo && cutInspector?.handleKeyDown?.(ev)) return;
+
       // Configurable Seek Back / Forward with Shift / Ctrl / Alt step modifiers
       if (mediaSeekBackHotkey && Shared?.matchesMediaSeekKeyEvent) {
         const backTier = Shared.matchesMediaSeekKeyEvent(ev, mediaSeekBackHotkey);
@@ -10753,6 +10848,7 @@
       },
       sendPendingAnnotationsToAi,
       getQuality: () => activeQuality,
+      getCutInspector: () => cutInspector,
       switchQuality: (q) => switchMediaQuality(q),
       reloadStream: (optsArg = {}) => recoverStalledMediaStream('api_reload', { resetAttempts: true, ...optsArg }),
       getAnnotationsSnapshot: () => JSON.parse(JSON.stringify(annotations)),
@@ -10824,6 +10920,8 @@
         hasWaveform: Boolean(waveform?.peaks?.length),
         waveformSource: waveform?.source || '',
         hasSprite: Boolean(spriteData?.ok),
+        cutCount: detectedCuts.length,
+        cutPanelOpen: Boolean(cutInspector?.getDebugState?.()?.panelOpen),
         gain: gainEngine.getGain(),
         totalRecoveryCount,
         seekingUiActive,
@@ -10867,9 +10965,12 @@
         win?.removeEventListener?.('pagehide', onPageHideFlush);
         waveDeck?.destroy?.();
         waveDeck = null;
+        cutInspector?.destroy?.();
+        cutInspector = null;
         gainEngine.destroy();
         if (mediaEl) {
           try {
+            if (rvfcHandle && typeof mediaEl.cancelVideoFrameCallback === 'function') mediaEl.cancelVideoFrameCallback(rvfcHandle);
             mediaEl.pause();
             mediaEl.removeAttribute('src');
             mediaEl.load();

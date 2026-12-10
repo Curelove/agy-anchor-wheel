@@ -31,6 +31,7 @@
   const OVERLAY_ID = 'aw-native-encoding-overlay';
   const DOC_OVERLAY_ID = 'aw-native-doc-overlay';
   const EDITOR_OVERLAY_ID = 'aw-native-editor-overlay';
+  const IMAGE_BOARD_OVERLAY_ID = 'aw-native-board-overlay';
   const UPDATE_PUSH_ID = 'aw-native-update-push';
   const GUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
@@ -54,6 +55,15 @@
   let editorOverlayVisible = false;
   let editorInstance = null;
   let editorRenderSeq = 0;
+  let imageBoardOverlayVisible = false;
+  let imageBoardOverlayTargetKey = '';
+  let imageBoardInstance = null;
+  let imageBoardChatDragCleanup = null;
+  let imageBoardRenderSeq = 0;
+  let imageBoardProbeSeq = 0;
+  let activeImageBoardInfo = null;
+  let mediaBaseUrlCache = String(BOOT.mediaBaseUrl || '').replace(/\/+$/, '');
+  let mediaTokenCache = String(BOOT.mediaToken || '');
   let docOverlayDismissedKey = '';
   let docOverlayManualForceKey = '';
   const stickyMdPreviewKeys = new Set();
@@ -135,6 +145,7 @@
     applyThemeAttr(D.getElementById(OVERLAY_ID), { isPanelHost: true });
     applyThemeAttr(D.getElementById(DOC_OVERLAY_ID), { isPanelHost: true });
     applyThemeAttr(D.getElementById(EDITOR_OVERLAY_ID), { isPanelHost: true });
+    applyThemeAttr(D.getElementById(IMAGE_BOARD_OVERLAY_ID), { isPanelHost: true });
     applyThemeAttr(D.getElementById(UPDATE_PUSH_ID));
     fileFinderModalInstance?.setTheme?.(settings?.theme || 'auto');
     fileFinderModalInstance?.setClickMotion?.(Boolean(settings?.uiClickMotionEnabled));
@@ -3749,14 +3760,291 @@
       if (prevTargetKey) stickyMdPreviewKeys.delete(prevTargetKey);
       docOverlayManualForceKey = '';
     }
-    if (!encodingOverlayVisible) {
+    if (!encodingOverlayVisible && !imageBoardOverlayVisible) {
       restoreNativeContentSiblings(getContentContainer(getRightPaneColumn()));
     }
+  }
+
+  function teardownImageBoardChatDragBridge() {
+    if (typeof imageBoardChatDragCleanup === 'function') {
+      const fn = imageBoardChatDragCleanup;
+      imageBoardChatDragCleanup = null;
+      try { fn(); } catch {}
+    }
+  }
+
+  function installImageBoardChatDragBridge() {
+    teardownImageBoardChatDragBridge();
+    let dragState = null;
+    let suppressNextClickUntil = 0;
+
+    const removeGhost = () => {
+      if (dragState?.ghostEl) {
+        try { dragState.ghostEl.remove(); } catch {}
+        dragState.ghostEl = null;
+      }
+    };
+
+    const endDrag = (clearHover = true) => {
+      removeGhost();
+      dragState = null;
+      if (clearHover) {
+        try { imageBoardInstance?.externalDragHover?.(null); } catch {}
+      }
+    };
+
+    const onDown = (ev) => {
+      if (destroyed || !imageBoardOverlayVisible || !imageBoardInstance) return;
+      if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
+      if (ev.target?.closest?.(`#${IMAGE_BOARD_OVERLAY_ID}`)) return;
+      const meta = extractLinkMetaFromTarget(ev.target);
+      if (!meta || !meta.path) return;
+      dragState = {
+        meta,
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        active: false,
+        ghostEl: null,
+      };
+    };
+
+    const onMove = (ev) => {
+      if (!dragState) return;
+      if (destroyed || !imageBoardOverlayVisible || !imageBoardInstance) {
+        endDrag(true);
+        return;
+      }
+      const dist = Math.hypot(ev.clientX - dragState.startX, ev.clientY - dragState.startY);
+      if (!dragState.active) {
+        if (dist < 8) return;
+        dragState.active = true;
+        const ghost = markOwned(D.createElement('div'));
+        ghost.className = 'aw-bd-chat-drag-pill';
+        ghost.textContent = `拖入画板 · ${dragState.meta.title || baseName(dragState.meta.path)}`;
+        getPortalRoot().appendChild(ghost);
+        dragState.ghostEl = ghost;
+      }
+      if (dragState.ghostEl) {
+        dragState.ghostEl.style.left = `${Math.round(ev.clientX + 14)}px`;
+        dragState.ghostEl.style.top = `${Math.round(ev.clientY + 12)}px`;
+      }
+      try {
+        imageBoardInstance.externalDragHover?.(ev.clientX, ev.clientY, {
+          count: 1,
+          label: dragState.meta.title || baseName(dragState.meta.path),
+        });
+      } catch {}
+    };
+
+    const onUp = (ev) => {
+      if (!dragState) return;
+      const st = dragState;
+      const wasActive = st.active;
+      if (!wasActive) {
+        endDrag(false);
+        return;
+      }
+      const overStage = Boolean(imageBoardInstance?.isClientPointOverStage?.(ev.clientX, ev.clientY));
+      endDrag(!overStage);
+      if (overStage && imageBoardInstance?.dropPathsAt) {
+        suppressNextClickUntil = Date.now() + 350;
+        ev.preventDefault();
+        ev.stopPropagation();
+        void imageBoardInstance.dropPathsAt([st.meta.path], ev.clientX, ev.clientY);
+      }
+    };
+
+    const onClickSuppress = (ev) => {
+      if (Date.now() <= suppressNextClickUntil) {
+        suppressNextClickUntil = 0;
+        if (!ev.target?.closest?.(`#${IMAGE_BOARD_OVERLAY_ID}`)) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      }
+    };
+
+    const onKeyCancel = (ev) => {
+      if (ev.key === 'Escape' && dragState) endDrag(true);
+    };
+
+    const onBlurCancel = () => {
+      if (dragState) endDrag(true);
+    };
+
+    D.addEventListener('pointerdown', onDown, true);
+    W.addEventListener('pointermove', onMove, true);
+    W.addEventListener('pointerup', onUp, true);
+    W.addEventListener('pointercancel', onBlurCancel, true);
+    D.addEventListener('click', onClickSuppress, true);
+    W.addEventListener('keydown', onKeyCancel, true);
+    W.addEventListener('blur', onBlurCancel);
+
+    imageBoardChatDragCleanup = () => {
+      endDrag(true);
+      D.removeEventListener('pointerdown', onDown, true);
+      W.removeEventListener('pointermove', onMove, true);
+      W.removeEventListener('pointerup', onUp, true);
+      W.removeEventListener('pointercancel', onBlurCancel, true);
+      D.removeEventListener('click', onClickSuppress, true);
+      W.removeEventListener('keydown', onKeyCancel, true);
+      W.removeEventListener('blur', onBlurCancel);
+    };
+  }
+
+  function closeImageBoardOverlay({ restoreSiblings = true } = {}) {
+    teardownImageBoardChatDragBridge();
+    imageBoardRenderSeq += 1;
+    try { imageBoardInstance?.destroy?.(); } catch {}
+    imageBoardInstance = null;
+    const existing = D.getElementById(IMAGE_BOARD_OVERLAY_ID);
+    const parent = existing?.parentElement || null;
+    if (existing) {
+      try { existing.remove(); } catch {}
+    }
+    imageBoardOverlayVisible = false;
+    imageBoardOverlayTargetKey = '';
+    if (activeImageBoardInfo) activeImageBoardInfo.data = null;
+    if (restoreSiblings && !docOverlayVisible && !editorOverlayVisible && !encodingOverlayVisible) {
+      restoreNativeContentSiblings(parent || getContentContainer(getRightPaneColumn()));
+    }
+  }
+
+  function buildNativeRawMediaUrl(absPath) {
+    if (!absPath || !mediaBaseUrlCache || !mediaTokenCache) return '';
+    return `${mediaBaseUrlCache}/api/file/raw?token=${encodeURIComponent(mediaTokenCache)}&path=${encodeURIComponent(absPath)}`;
+  }
+
+  function openImageBoardOverlay({ sourcePath = '', sourceType = 'auto', initialData = null } = {}) {
+    const targetPath = sourcePath || activeFilePath;
+    if (!targetPath || !W.AnchorWheelImageBoard?.mountImageBoard) return false;
+    const col = getRightPaneColumn();
+    const contentWrap = getContentContainer(col);
+    if (!contentWrap) return false;
+
+    if (editorOverlayVisible) closeEditorOverlay({ restoreSiblings: false });
+    if (docOverlayVisible) closeDocOverlay({ dismiss: false });
+    if (encodingOverlayVisible) {
+      D.getElementById(OVERLAY_ID)?.remove();
+      encodingOverlayVisible = false;
+    }
+
+    const { mountParent } = resolveDocMountLayout(contentWrap);
+    if (!mountParent) return false;
+
+    let host = D.getElementById(IMAGE_BOARD_OVERLAY_ID);
+    if (!host || host.parentElement !== mountParent) {
+      if (host) {
+        try { host.remove(); } catch {}
+      }
+      host = markOwned(D.createElement('div'));
+      host.id = IMAGE_BOARD_OVERLAY_ID;
+      host.className = 'aw-doc-overlay-host aw-board-overlay-host';
+      mountParent.appendChild(host);
+    }
+    applyThemeAttr(host, { isPanelHost: true });
+    hideNativeContentSiblings(mountParent, new Set([IMAGE_BOARD_OVERLAY_ID]));
+    imageBoardOverlayVisible = true;
+    imageBoardOverlayTargetKey = normKey(targetPath);
+
+    try { imageBoardInstance?.destroy?.(); } catch {}
+    const mySeq = ++imageBoardRenderSeq;
+    const cachedData =
+      initialData ||
+      (activeImageBoardInfo && activeImageBoardInfo.key === normKey(targetPath) ? activeImageBoardInfo.data : null);
+    imageBoardInstance = W.AnchorWheelImageBoard.mountImageBoard(host, {
+      doc: D,
+      sourcePath: targetPath,
+      sourceType,
+      initialData: cachedData && cachedData.ok ? cachedData : null,
+      portalRoot: getPortalRoot(),
+      themeHost: host,
+      maxImportBytes: 5.5 * 1024 * 1024,
+      buildRawUrl: buildNativeRawMediaUrl,
+      getDisplayPath: (p) => computeDisplayRelativePath(p),
+      onResolveBoard: async (params = {}) => {
+        if (destroyed || imageBoardRenderSeq !== mySeq) return { ok: false, error: '已取消' };
+        return callRpc(
+          'getImageBoard',
+          {
+            path: params.path || targetPath,
+            sourceType: params.sourceType || sourceType,
+            workspaceRoots: getCurrentWorkspaceRoots(),
+            includeSiblings: Boolean(params.includeSiblings),
+          },
+          10000
+        );
+      },
+      onSaveLayout: (payload) => {
+        if (activeImageBoardInfo) activeImageBoardInfo.data = null;
+        return callRpc('saveImageBoardLayout', payload, 8000);
+      },
+      onResetLayout: (payload) => {
+        if (activeImageBoardInfo) activeImageBoardInfo.data = null;
+        return callRpc('resetImageBoardLayout', payload, 8000);
+      },
+      onResolveItem: (input) => callRpc('resolveImageBoardItem', { input }, 10000),
+      onImportDrop: (payload) => callRpc('importImageBoardDrop', payload, 15000),
+      onFetchThumb: (p, width = 320) => callRpc('getImageBoardThumb', { path: p, width }, 12000),
+      onSaveCapture: (payload) => callRpc('saveImageBoardCapture', payload, 15000),
+      onSendToAi: async (promptText, info = {}) => {
+        const cnt = Number(info.itemCount || info.count || 1);
+        if (insertTextIntoHostChatComposer(promptText)) {
+          showToast(`已将 ${cnt} 条画板批注与截图路径追加填入左侧对话输入框`);
+        } else {
+          await copyTextToClipboardUi(promptText, `已复制 ${cnt} 条画板批注说明，可直接粘贴给 AI`);
+        }
+      },
+      onOpenFile: (p) => {
+        closeImageBoardOverlay({ restoreSiblings: true });
+        openPathInNativeTab(p, { isDirectory: false });
+        void refreshState();
+      },
+      onRevealPath: (p) => void revealPathInExplorer(p, { isDirectory: false }),
+      onClose: () => {
+        closeImageBoardOverlay({ restoreSiblings: true });
+        renderStrip();
+      },
+      onNotify: (msg) => showToast(msg),
+    });
+    installImageBoardChatDragBridge();
+    renderStrip();
+    return true;
+  }
+
+  function probeActiveImageBoardAvailability(targetPath, isDir, wsRoots) {
+    const key = normKey(targetPath);
+    if (!targetPath || !key) {
+      activeImageBoardInfo = null;
+      return;
+    }
+    const isImg = !isDir && /\.(?:png|jpe?g|webp|gif|bmp|avif|ico|svg)$/i.test(targetPath);
+    const isMd = !isDir && /\.(?:md|mdx|markdown)$/i.test(targetPath);
+    if (!isDir && !isImg && !isMd) {
+      activeImageBoardInfo = null;
+      return;
+    }
+    if (activeImageBoardInfo && activeImageBoardInfo.key === key && activeImageBoardInfo.data) return;
+    const sourceType = isDir ? 'directory' : isImg ? 'image' : 'markdown';
+    if (isImg && (!activeImageBoardInfo || activeImageBoardInfo.key !== key)) {
+      activeImageBoardInfo = { key, path: targetPath, sourceType: 'image', count: 1, data: null };
+    }
+    const seqNo = ++imageBoardProbeSeq;
+    void callRpc('getImageBoard', { path: targetPath, sourceType, workspaceRoots: wsRoots || [] }, 6000)
+      .then((res) => {
+        if (destroyed || seqNo !== imageBoardProbeSeq || normKey(activeFilePath) !== key) return;
+        const cnt = res?.ok && Array.isArray(res.items) ? res.items.length : isImg ? 1 : 0;
+        activeImageBoardInfo = { key, path: targetPath, sourceType, count: cnt, data: res?.ok ? res : null };
+        if (isImg || cnt >= 2) renderStrip();
+      })
+      .catch(() => {});
   }
 
   function teardownActiveFileOverlaysForSwitch() {
     if (editorInstance?.isDirty?.()) void editorInstance.flushIfValid?.();
     closeEditorOverlay({ restoreSiblings: true });
+    closeImageBoardOverlay({ restoreSiblings: true });
     const oldOv = D.getElementById(OVERLAY_ID);
     if (oldOv) void toggleEncodingRepairOverlay('');
     closeDocOverlay({ dismiss: false });
@@ -4036,6 +4324,16 @@
           onCaptureVideoFrame: meta.isVideo
             ? (payload) => callRpc('captureVideoFrame', payload, 15000)
             : null,
+          onDetectCuts: meta.isVideo
+            ? (payload) => callRpc('detectVideoCuts', payload, 50000)
+            : null,
+          onCancelCuts: meta.isVideo
+            ? (p) => callRpc('cancelVideoCuts', { path: p || targetPath }, 6000)
+            : null,
+          onFetchCutStrip: meta.isVideo
+            ? (payload) => callRpc('getCutFrameStrip', payload, 25000)
+            : null,
+          onOpenImageBoard: (p, st) => openImageBoardOverlay({ sourcePath: p || targetPath, sourceType: st || 'markdown' }),
           onLogMediaDiag: mediaTarget
             ? (payload) => callRpc('logMediaDiag', payload, 4000)
             : null,
@@ -4090,9 +4388,13 @@
           onDownloadFfmpeg: () => callRpc('downloadFfmpeg', {}, 15000),
           onCancelFfmpegDownload: () => callRpc('cancelFfmpegDownload', {}, 8000),
           onSendToAi: async (promptText, info = {}) => {
+            const fc = Number(info.frameCount || info.frames?.length || 0);
+            const stripLabel = fc > 0 ? `${fc} 帧` : '当前';
             if (insertTextIntoHostChatComposer(promptText)) {
               showToast(
-                info.kind === 'video_annot'
+                info.kind === 'cut_strip'
+                  ? `已将${stripLabel}接缝对比图与时间码追加填入左侧对话输入框`
+                  : info.kind === 'video_annot'
                   ? `已将 ${info.frameCount || 1} 帧批注截帧与坐标说明追加填入左侧对话输入框`
                   : info.kind === 'video_frame'
                   ? info.copiedImage
@@ -4103,7 +4405,9 @@
             } else {
               await copyTextToClipboardUi(
                 promptText,
-                info.kind === 'video_annot'
+                info.kind === 'cut_strip'
+                  ? `已复制${stripLabel}接缝对比说明，可直接粘贴给 AI`
+                  : info.kind === 'video_annot'
                   ? `已复制 ${info.frameCount || 1} 帧批注说明，可直接粘贴给 AI`
                   : info.kind === 'video_frame'
                   ? '已复制截帧与时间引用，可直接粘贴给 AI'
@@ -4615,6 +4919,21 @@
       (activeEncodingInfo?.isNonUtf8 || activeEncodingInfo?.mojibakeHint || domHasMojibake || encodingOverlayVisible)
     );
     const showDocPreviewBtn = Boolean(activeRichMeta && !docOverlayVisible);
+    const activeIsSingleImage = Boolean(
+      activeFilePath && !activeIsDirectory && /\.(?:png|jpe?g|webp|gif|bmp|avif|ico|svg)$/i.test(activeFilePath)
+    );
+    const activeBoardCount =
+      activeImageBoardInfo && activeImageBoardInfo.key === normKey(activeFilePath)
+        ? Number(activeImageBoardInfo.count || (activeIsSingleImage ? 1 : 0))
+        : activeIsSingleImage
+        ? 1
+        : 0;
+    const showImageBoardBtn = Boolean(
+      (activeIsSingleImage ? activeBoardCount >= 1 : activeBoardCount >= 2) &&
+        !imageBoardOverlayVisible &&
+        W.AnchorWheelImageBoard
+    );
+    const boardFullLabel = activeIsSingleImage ? '图片画板' : `图片画板 (${activeBoardCount})`;
     const updState = getEffectiveUpdateState();
     const hasUpdateNotice = Boolean(updState.shouldNotify && latestUpdateInfo?.latestVersion);
     const expLabels = getSystemExplorerLabels({ preferEnglish: false });
@@ -4748,6 +5067,33 @@
       return encBtn;
     };
 
+    const boardIco =
+      '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="5" rx="1.5"/><rect x="13" y="10" width="8" height="11" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/></svg>';
+    const buildImageBoardButton = () => {
+      const boardBtn = markOwned(D.createElement('button'));
+      boardBtn.className = 'aw-status-pill';
+      boardBtn.setAttribute('data-aw-role', 'image-board-btn');
+      boardBtn.setAttribute('data-has-links', '1');
+      boardBtn.innerHTML = isNarrow
+        ? `${boardIco}<span>画板</span>`
+        : `${boardIco}<span>${boardFullLabel}</span>`;
+      boardBtn.title = activeIsSingleImage
+        ? '在图片画板中自由缩放、排布或加载同目录图片'
+        : `在图片画板中自由排布和对比 ${activeBoardCount} 张本地图片`;
+      boardBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openImageBoardOverlay({
+          sourcePath: activeFilePath,
+          sourceType:
+            activeImageBoardInfo?.sourceType ||
+            (activeIsDirectory ? 'directory' : activeIsSingleImage ? 'image' : 'auto'),
+          initialData:
+            activeImageBoardInfo?.key === normKey(activeFilePath) ? activeImageBoardInfo.data || null : null,
+        });
+      });
+      return boardBtn;
+    };
+
     strip.innerHTML = '';
 
     const navTray = markOwned(D.createElement('div'));
@@ -4860,6 +5206,9 @@
       } else if (showDocPreviewBtn) {
         primarySlot = 'doc';
         strip.appendChild(buildDocPreviewButton());
+      } else if (showImageBoardBtn) {
+        primarySlot = 'image-board';
+        strip.appendChild(buildImageBoardButton());
       }
 
       const moreBtn = markOwned(D.createElement('button'));
@@ -4906,6 +5255,22 @@
             label: docPillLabel,
             icon: previewIco,
             onSelect: () => void openDocOverlay({ force: true }),
+          });
+        }
+        if (showImageBoardBtn && primarySlot !== 'image-board') {
+          items.push({
+            id: 'image-board',
+            label: boardFullLabel,
+            icon: boardIco,
+            onSelect: () =>
+              openImageBoardOverlay({
+                sourcePath: activeFilePath,
+                sourceType:
+                  activeImageBoardInfo?.sourceType ||
+                  (activeIsDirectory ? 'directory' : activeIsSingleImage ? 'image' : 'auto'),
+                initialData:
+                  activeImageBoardInfo?.key === normKey(activeFilePath) ? activeImageBoardInfo.data || null : null,
+              }),
           });
         }
         if (showEncodingBtn && primarySlot !== 'encoding') {
@@ -5010,6 +5375,10 @@
 
       if (showDocPreviewBtn) {
         strip.appendChild(buildDocPreviewButton());
+      }
+
+      if (showImageBoardBtn) {
+        strip.appendChild(buildImageBoardButton());
       }
 
       if (showEncodingBtn) {
@@ -5132,6 +5501,8 @@
         if (bootRes.ffmpegStatus) {
           latestFfmpegStatus = bootRes.ffmpegStatus;
         }
+        if (bootRes.mediaBaseUrl) mediaBaseUrlCache = String(bootRes.mediaBaseUrl).replace(/\/+$/, '');
+        if (bootRes.mediaToken) mediaTokenCache = String(bootRes.mediaToken);
         applyThemeToNativeNodes();
         if (bootRes.updateInfo) {
           latestUpdateInfo = bootRes.updateInfo;
@@ -5250,6 +5621,9 @@
 
     if (activeFilePath) {
       cachedNavContext = await fetchNavContext(navScopeOverride);
+      probeActiveImageBoardAvailability(activeFilePath, activeIsDirectory, wsRoots);
+    } else {
+      activeImageBoardInfo = null;
     }
 
     // Native-First Auto-Yield rich document preview:
@@ -5828,7 +6202,7 @@
   function onCaptureDragStart(ev) {
     if (destroyed) return;
     cancelPendingHold();
-    if (!isInsideRightContent(ev.target)) return;
+    if (!isInsideRightContent(ev.target) && !imageBoardOverlayVisible) return;
     let meta = extractLinkMetaFromTarget(ev.target);
     if (!meta && activeIsDirectory) {
       const rowMeta = extractDirectoryRowMetaFromTarget(ev.target);
@@ -6264,6 +6638,12 @@
           if (edOv && edOv.parentElement === mountParent) {
             hideNativeContentSiblings(mountParent, new Set([EDITOR_OVERLAY_ID]));
           }
+        } else if (imageBoardOverlayVisible && contentEl) {
+          const { mountParent } = resolveDocMountLayout(contentEl);
+          const bdOv = D.getElementById(IMAGE_BOARD_OVERLAY_ID);
+          if (bdOv && bdOv.parentElement === mountParent) {
+            hideNativeContentSiblings(mountParent, new Set([IMAGE_BOARD_OVERLAY_ID]));
+          }
         } else if (docOverlayVisible && contentEl) {
           const { mountParent } = resolveDocMountLayout(contentEl);
           const docOv = D.getElementById(DOC_OVERLAY_ID);
@@ -6305,6 +6685,7 @@
         dirChildCount: activeIsDirectory ? (cachedNavContext?.current?.children?.length || 0) : 0,
         docOverlayVisible,
         editorOverlayVisible,
+        imageBoardOverlayVisible,
         activeDocFormat: lastRenderedDocData?.format || '',
         docOutlineCount: lastRenderedDocData?.outline?.length || 0,
         hostPreviewState: contentWrap ? inspectHostFileViewState(contentWrap) : 'missing',
@@ -6504,6 +6885,7 @@
       storeUnsubscribe = null;
       domObserver?.disconnect?.();
       closeEditorOverlay({ restoreSiblings: false });
+      closeImageBoardOverlay({ restoreSiblings: false });
       closeDocOverlay({ dismiss: false });
       stickyMdPreviewKeys.clear();
       docScrollMemory.clear();

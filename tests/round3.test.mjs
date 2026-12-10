@@ -128,7 +128,7 @@ test('Round 3 Contract 1: docs/PLUGIN_CONVENTIONS.md exists, terminology unified
   const sidecarFiles = collectFilesRecursive(path.join(ROOT, 'sidecars'), ['.js', '.mjs', '.css', '.html']);
   assert.ok(sidecarFiles.length >= 15);
 
-  const bannedBuzzRe = /检视|台账|中枢|赋能|抓手|席位|压印|灵动|阻尼|涟漪/;
+  const bannedBuzzRe = /检视|台账|中枢|赋能|抓手|席位|压印|灵动|阻尼|涟漪|连戏对照|连戏|钉住基准镜|原位瞬切/;
   const legacyTermsRe = /声学波形台|本插件影音工作台|影音精览台|右侧精览页着色范围|始终默认直进音视频精览台/;
   const hardcodedBrainRe = /\.gemini[\\/]antigravity[\\/]brain/i;
 

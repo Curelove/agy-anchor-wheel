@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AnnotationStore } from './annotation_store.mjs';
+import { ImageBoardService } from './image_board_service.mjs';
 import { ConversationFileSearchService } from './conversation_file_search.mjs';
+import { CutDetectorService } from './cut_detector_service.mjs';
 import { openExternalDocument, renderDocument } from './document_renderer.mjs';
 import { EditService } from './edit_service.mjs';
 import { convertFileToUtf8, inspectFileEncoding } from './encoding.mjs';
@@ -253,6 +255,7 @@ class MiniCdpSession {
 
 const BUNDLE_SOURCE_FILES = Object.freeze([
   ['shared', 'wheel_styles.css'],
+  ['shared', 'review_styles.css'],
   ['shared', 'nav_shared.js'],
   ['shared', 'entity_actions.js'],
   ['shared', 'soundwave_orb.js'],
@@ -263,6 +266,9 @@ const BUNDLE_SOURCE_FILES = Object.freeze([
   ['shared', 'settings_modal.js'],
   ['shared', 'file_finder_modal.js'],
   ['shared', 'markdown_render.js'],
+  ['shared', 'review_annot_core.js'],
+  ['shared', 'image_board.js'],
+  ['shared', 'cut_inspector.js'],
   ['shared', 'media_studio.js'],
   ['shared', 'doc_viewer.js'],
   ['shared', 'text_editor.js'],
@@ -276,13 +282,24 @@ function safeJson(val) {
 }
 
 export class CdpBridge {
-  constructor({ stateStore, annotationStore, backlinkIndex, conversationFileSearch, previewService, videoService, ffmpegManager, editService, updateService, getMediaBaseUrl, portFilePath } = {}) {
+  constructor({ stateStore, annotationStore, backlinkIndex, conversationFileSearch, previewService, videoService, cutDetectorService, imageBoardService, ffmpegManager, editService, updateService, getMediaBaseUrl, portFilePath } = {}) {
     this.stateStore = stateStore;
     this.annotationStore = annotationStore || (stateStore ? new AnnotationStore(stateStore.dataDir) : null);
     this.backlinkIndex = backlinkIndex;
     this.conversationFileSearch = conversationFileSearch || new ConversationFileSearchService();
     this.previewService = previewService || (stateStore ? new PreviewService(stateStore.dataDir) : null);
     this.videoService = videoService || (stateStore ? new VideoService(stateStore.dataDir) : null);
+    this.cutDetectorService =
+      cutDetectorService || (stateStore ? new CutDetectorService(stateStore.dataDir, { videoService: this.videoService }) : null);
+    this.imageBoardService =
+      imageBoardService ||
+      (stateStore
+        ? new ImageBoardService(stateStore.dataDir, {
+            previewService: this.previewService,
+            videoService: this.videoService,
+            backlinkIndex: this.backlinkIndex,
+          })
+        : null);
     this.ffmpegManager =
       ffmpegManager ||
       (stateStore
@@ -291,6 +308,8 @@ export class CdpBridge {
             onChanged: (status) => {
               this.videoService?.refreshBinaries?.();
               this.previewService?.refreshBinaries?.();
+              this.cutDetectorService?.refreshBinaries?.();
+              this.imageBoardService?.refreshBinaries?.();
               this.pushSync({ ffmpegStatus: status });
             },
           })
@@ -342,7 +361,10 @@ export class CdpBridge {
   }
 
   buildInjectBundle({ bindingName = '', resolveName = '', rpcNonce = '' } = {}) {
-    const wheelCss = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'wheel_styles.css'), 'utf8');
+    const wheelCss =
+      fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'wheel_styles.css'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'review_styles.css'), 'utf8');
     const navSharedJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'nav_shared.js'), 'utf8');
     const entityActionsJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'entity_actions.js'), 'utf8');
     const soundwaveJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'soundwave_orb.js'), 'utf8');
@@ -353,6 +375,10 @@ export class CdpBridge {
     const settingsModalJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'settings_modal.js'), 'utf8');
     const fileFinderModalJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'file_finder_modal.js'), 'utf8');
     const mdJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'markdown_render.js'), 'utf8');
+    const reviewAnnotCoreJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'review_annot_core.js'), 'utf8');
+    const imageBoardPath = path.join(SIDECAR_ROOT, 'shared', 'image_board.js');
+    const imageBoardJs = fs.existsSync(imageBoardPath) ? fs.readFileSync(imageBoardPath, 'utf8') : '';
+    const cutInspectorJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'cut_inspector.js'), 'utf8');
     const mediaStudioJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'media_studio.js'), 'utf8');
     const docViewerJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'doc_viewer.js'), 'utf8');
     const textEditorJs = fs.readFileSync(path.join(SIDECAR_ROOT, 'shared', 'text_editor.js'), 'utf8');
@@ -367,6 +393,8 @@ export class CdpBridge {
       releasesUrl: meta?.releasesUrl || 'https://github.com/Curelove/agy-anchor-wheel/releases',
       compatibility: meta ? { ...meta.compatibility, localAntigravity: meta.localAntigravity } : null,
       ffmpegStatus: this.ffmpegManager?.getStatus?.() || null,
+      mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+      mediaToken: this.videoService?.mediaToken || '',
       ...(bindingName ? { bindingName } : {}),
       ...(resolveName ? { resolveName } : {}),
       ...(rpcNonce ? { rpcNonce } : {}),
@@ -384,6 +412,9 @@ export class CdpBridge {
       settingsModalJs,
       fileFinderModalJs,
       mdJs,
+      reviewAnnotCoreJs,
+      imageBoardJs,
+      cutInspectorJs,
       mediaStudioJs,
       docViewerJs,
       textEditorJs,
@@ -659,6 +690,8 @@ export class CdpBridge {
           compatibility: { ...meta.compatibility, localAntigravity: meta.localAntigravity },
           updateInfo: this.updateService?.getCachedResult?.() || null,
           ffmpegStatus: this.ffmpegManager?.getStatus?.() || null,
+          mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+          mediaToken: this.videoService?.mediaToken || '',
           settings: this.stateStore.getSettings(),
           session: this.stateStore.getSession(cid),
           indexStats: this.backlinkIndex.getStats(),
@@ -948,6 +981,101 @@ export class CdpBridge {
           pngBase64: typeof req.pngBase64 === 'string' ? req.pngBase64 : '',
           imageBase64: typeof req.imageBase64 === 'string' ? req.imageBase64 : '',
           tag: typeof req.tag === 'string' ? req.tag : '',
+        });
+      }
+      case 'detectVideoCuts': {
+        if (!this.cutDetectorService) return { ok: false, error: 'Cut detector service unavailable' };
+        return this.cutDetectorService.detectSceneCuts(req.path || '', {
+          sensitivity: req.sensitivity || 'standard',
+          threshold: req.threshold ?? null,
+          minIntervalSec: req.minIntervalSec !== undefined ? Number(req.minIntervalSec) : 0.25,
+          rangeStartSec: req.rangeStartSec !== undefined && req.rangeStartSec !== null && req.rangeStartSec !== '' ? Number(req.rangeStartSec) : null,
+          rangeEndSec: req.rangeEndSec !== undefined && req.rangeEndSec !== null && req.rangeEndSec !== '' ? Number(req.rangeEndSec) : null,
+          force: req.force === true || req.force === 'true' || req.force === '1',
+        });
+      }
+      case 'cancelVideoCuts': {
+        if (!this.cutDetectorService) return { ok: false, error: 'Cut detector service unavailable' };
+        return this.cutDetectorService.cancelCutDetection(req.path || '');
+      }
+      case 'getCutFrameStrip': {
+        if (!this.cutDetectorService) return { ok: false, error: 'Cut detector service unavailable' };
+        return this.cutDetectorService.extractCutFrameStrip(req.path || '', {
+          centerTimeSec: Number(req.centerTimeSec ?? req.timeSec ?? 0),
+          radius: Number(req.radius ?? 3),
+          fpsHint: Number(req.fpsHint ?? req.fps ?? 0),
+          thumbWidth: Number(req.thumbWidth ?? 220),
+          saveComposite: req.saveComposite === true || req.saveComposite === 'true' || req.saveComposite === '1',
+        });
+      }
+      case 'getImageBoard': {
+        if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
+        const wsRoots = Array.isArray(req.workspaceRoots) ? req.workspaceRoots : [];
+        return this.imageBoardService.resolveBoard(req.path || '', {
+          sourceType: req.sourceType || 'auto',
+          workspaceRoots: wsRoots,
+          maxImages: req.maxImages !== undefined ? Number(req.maxImages) : 200,
+          mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+          includeSiblings:
+            req.includeSiblings === true ||
+            req.includeSiblings === 'true' ||
+            req.includeSiblings === '1' ||
+            req.includeSiblings === 1,
+        });
+      }
+      case 'saveImageBoardLayout': {
+        if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
+        return this.imageBoardService.saveLayout(req.sourcePath || req.path || '', {
+          sourceType: req.sourceType || 'auto',
+          viewport: req.viewport && typeof req.viewport === 'object' ? req.viewport : null,
+          items: req.items !== undefined ? req.items : {},
+          extraItems: Array.isArray(req.extraItems) ? req.extraItems : undefined,
+          removedKeys: Array.isArray(req.removedKeys) ? req.removedKeys : undefined,
+          prefs: req.prefs && typeof req.prefs === 'object' ? req.prefs : undefined,
+        });
+      }
+      case 'resetImageBoardLayout': {
+        if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
+        return this.imageBoardService.resetLayout(req.sourcePath || req.path || '', {
+          sourceType: req.sourceType || 'auto',
+        });
+      }
+      case 'resolveImageBoardItem': {
+        if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
+        return this.imageBoardService.resolveItemOrFolder(req.input || req.path || '', {
+          maxImages: req.maxImages !== undefined ? Number(req.maxImages) : 60,
+          mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+        });
+      }
+      case 'importImageBoardDrop': {
+        if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
+        return this.imageBoardService.importDroppedImage({
+          dataBase64:
+            typeof req.dataBase64 === 'string'
+              ? req.dataBase64
+              : typeof req.imageBase64 === 'string'
+              ? req.imageBase64
+              : '',
+          fileName: typeof req.fileName === 'string' ? req.fileName : '',
+          mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+        });
+      }
+      case 'getImageBoardThumb': {
+        if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
+        return this.imageBoardService.getImageThumb(req.path || '', {
+          width: Number(req.width ?? 320),
+        });
+      }
+      case 'saveImageBoardCapture': {
+        if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
+        return this.imageBoardService.saveCompositeCapture(req.sourcePath || req.path || '', {
+          imageBase64:
+            typeof req.imageBase64 === 'string'
+              ? req.imageBase64
+              : typeof req.pngBase64 === 'string'
+              ? req.pngBase64
+              : '',
+          tag: typeof req.tag === 'string' ? req.tag : 'board',
         });
       }
       case 'readMediaBlob': {

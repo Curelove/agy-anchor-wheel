@@ -2499,7 +2499,9 @@ export class VideoService {
     const SAFE_CROSS_ORIGIN_RAW_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.ico']);
     const allowCrossOriginCorp =
       VIDEO_EXTENSIONS.has(ext) || AUDIO_EXTENSIONS.has(ext) || SAFE_CROSS_ORIGIN_RAW_IMAGE_EXTS.has(ext);
+    const corsExtra = allowCrossOriginCorp ? buildMediaStreamCorsHeaders(req, res) : {};
     const extraHeaders = {
+      ...corsExtra,
       'Content-Security-Policy': "default-src 'none'; sandbox",
       'X-Content-Type-Options': 'nosniff',
       'Cross-Origin-Resource-Policy': allowCrossOriginCorp ? 'cross-origin' : 'same-origin',

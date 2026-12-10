@@ -1017,6 +1017,17 @@
     const canCopy = Boolean(docData.plainText || docData.text) && !isModel3d && !isFont && !isPdf && !isMedia;
     const canFind = !isPdf && !isModel3d && !isFont && !isMedia;
     const canToggleMediaAlways = isMedia && typeof opts.onToggleMediaAlwaysPlugin === 'function';
+    const mdBoardImgCount = (() => {
+      if (!isMarkdownDoc || !docData.refMap || typeof docData.refMap !== 'object') return 0;
+      const seen = new Set();
+      for (const r of Object.values(docData.refMap)) {
+        if (r && r.openable && r.badge === '图片' && r.resolvedPath) {
+          seen.add(String(r.resolvedPath).toLowerCase());
+        }
+      }
+      return seen.size;
+    })();
+    const canMdImageBoard = isMarkdownDoc && mdBoardImgCount >= 2 && typeof opts.onOpenImageBoard === 'function';
 
     // Official Antigravity Chrome: flat hairline bar, zero colored pills, inline sheet tabs when applicable
     const leftMetaHtml = isSpreadsheet && hasSections
@@ -1052,6 +1063,7 @@
               : ''
           }
           ${canOutline ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="outline" title="展开或收起目录">${VIEWER_ICONS.outline}<span class="aw-doc-btn-txt">${isPresentation ? '页面' : '目录'}</span></button>` : ''}
+          ${canMdImageBoard ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="image-board" title="在图片画板中自由排布和对比本文引用的 ${mdBoardImgCount} 张本地图片"><svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="5" rx="1.5"/><rect x="13" y="10" width="8" height="11" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/></svg><span class="aw-doc-btn-txt">图片画板 (${mdBoardImgCount})</span></button>` : ''}
           ${canFind ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="find" title="页内查找">${VIEWER_ICONS.search}<span class="aw-doc-btn-txt">查找</span></button>` : ''}
           ${supportsPaper ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="paper" data-active="${paperMode ? '1' : '0'}" title="切换平铺底色或 A4 白纸外观">${VIEWER_ICONS.paper}<span class="aw-doc-btn-txt">纸面</span></button>` : ''}
           ${supportsHiRes ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="hires" data-active="0" title="调用本机演示引擎在后台无窗生成 1:1 幻灯片画面">${VIEWER_ICONS.hires}<span class="aw-doc-btn-txt">本机精绘</span></button>` : ''}
@@ -1712,6 +1724,10 @@
     shell.querySelector('[data-aw-doc-act="find"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       toggleFindBar();
+    });
+    shell.querySelector('[data-aw-doc-act="image-board"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      opts.onOpenImageBoard?.(docData.path, 'markdown');
     });
     shell.querySelector('[data-aw-doc-act="paper"]')?.addEventListener('click', (e) => {
       e.stopPropagation();

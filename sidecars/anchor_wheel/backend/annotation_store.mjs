@@ -83,6 +83,18 @@ function sanitizeShape(raw) {
   };
 }
 
+const ALLOWED_MEDIA_KINDS = new Set(['video', 'audio', 'image', 'continuity', 'image_board']);
+const DIRECTORY_TARGET_MEDIA_KINDS = new Set(['continuity', 'image_board']);
+
+function isDirectoryTargetMediaKind(kind) {
+  return DIRECTORY_TARGET_MEDIA_KINDS.has(kind);
+}
+
+function sanitizeMediaKind(raw) {
+  const k = String(raw || '').trim().toLowerCase();
+  return ALLOWED_MEDIA_KINDS.has(k) ? k : 'video';
+}
+
 function sanitizeAnchor(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const timeNum = Number(raw.timeSec);
@@ -103,6 +115,18 @@ function sanitizeAnchor(raw) {
   }
   if (Number.isFinite(Number(raw.height)) && Number(raw.height) > 0) {
     out.height = Math.round(Number(raw.height));
+  }
+  if (typeof raw.imagePath === 'string' && raw.imagePath.trim()) {
+    out.imagePath = raw.imagePath.trim().slice(0, 512);
+  }
+  if (typeof raw.compareRefPath === 'string' && raw.compareRefPath.trim()) {
+    out.compareRefPath = raw.compareRefPath.trim().slice(0, 512);
+  }
+  if (raw.pane === 'single' || raw.pane === 'left' || raw.pane === 'right') {
+    out.pane = raw.pane;
+  }
+  if (raw.cutScore !== undefined && raw.cutScore !== null && raw.cutScore !== '' && Number.isFinite(Number(raw.cutScore))) {
+    out.cutScore = Math.round(Number(raw.cutScore) * 1000) / 1000;
   }
   if (Array.isArray(raw.shapes)) {
     out.shapes = raw.shapes.slice(0, MAX_SHAPES_PER_ANCHOR).map(sanitizeShape).filter(Boolean);
@@ -197,10 +221,13 @@ export function computeMediaFingerprint(rawPath) {
   }
 }
 
-function safeFileExists(p) {
+function safeFileExists(p, mediaKind = '') {
   if (!p) return false;
   try {
-    return fs.statSync(p).isFile();
+    const st = fs.statSync(p);
+    if (st.isFile()) return true;
+    if (isDirectoryTargetMediaKind(mediaKind) && st.isDirectory()) return true;
+    return false;
   } catch {
     return false;
   }
@@ -214,14 +241,15 @@ function summarizeRecord(rec, { checkExists = true } = {}) {
     pending.find((a) => String(a.note || '').trim())?.note ||
     list.find((a) => String(a.note || '').trim())?.note ||
     '';
-  const fileExists = checkExists ? safeFileExists(rec.filePath) : Boolean(rec.fileExists);
+  const kind = sanitizeMediaKind(rec.mediaKind);
+  const fileExists = checkExists ? safeFileExists(rec.filePath, kind) : Boolean(rec.fileExists);
   return {
     recordId: rec.recordId,
     filePath: rec.filePath,
     canonicalPath: rec.canonicalPath,
     dirPath: rec.dirPath,
     fileName: rec.fileName || path.basename(rec.filePath || ''),
-    mediaKind: rec.mediaKind || 'video',
+    mediaKind: kind,
     sizeBytes: Number(rec.sizeBytes || 0),
     fingerprint: rec.fingerprint || '',
     pendingCount: pending.length,
@@ -289,7 +317,7 @@ export class AnnotationStore {
           canonicalPath: canonicalKey(normPath),
           dirPath: path.dirname(normPath),
           fileName: String(rec.fileName || path.basename(normPath)),
-          mediaKind: rec.mediaKind === 'audio' ? 'audio' : 'video',
+          mediaKind: sanitizeMediaKind(rec.mediaKind),
           sizeBytes: Math.max(0, Number(rec.sizeBytes || 0)),
           mtimeMs: Math.max(0, Number(rec.mtimeMs || 0)),
           fingerprint: String(rec.fingerprint || ''),
@@ -322,7 +350,7 @@ export class AnnotationStore {
     // 2. Remove stale missing records older than 30 days
     for (const [id, rec] of targetMap.entries()) {
       const age = now - Number(rec.lastSeenAt || rec.updatedAt || 0);
-      if (age > STALE_MISSING_MS && !safeFileExists(rec.filePath)) {
+      if (age > STALE_MISSING_MS && !safeFileExists(rec.filePath, rec.mediaKind)) {
         targetMap.delete(id);
       }
     }
@@ -378,6 +406,8 @@ export class AnnotationStore {
     const exact = this.#findByCanonicalPath(canon);
     if (exact) {
       let nextExact = exact;
+      const targetExists =
+        fpInfo.exists || (isDirectoryTargetMediaKind(exact.mediaKind) && safeFileExists(normPath, exact.mediaKind));
       if (fpInfo.exists) {
         if (exact.sizeBytes !== fpInfo.sizeBytes || exact.mtimeMs !== fpInfo.mtimeMs || (fpInfo.fingerprint && exact.fingerprint !== fpInfo.fingerprint)) {
           nextExact = {
@@ -403,7 +433,7 @@ export class AnnotationStore {
       return {
         ok: true,
         matchType: 'exact',
-        fileExists: fpInfo.exists,
+        fileExists: targetExists,
         record: JSON.parse(JSON.stringify(nextExact)),
         duplicateCandidates: [],
       };
@@ -483,10 +513,12 @@ export class AnnotationStore {
     }
 
     // Case 3/4: No match (whether file exists or is missing)
+    const fallbackExists =
+      fpInfo.exists || (isDirectoryTargetMediaKind(mediaKind) && safeFileExists(normPath, mediaKind));
     return {
       ok: true,
       matchType: 'none',
-      fileExists: fpInfo.exists,
+      fileExists: fallbackExists,
       record: null,
       duplicateCandidates: [],
     };
@@ -539,13 +571,16 @@ export class AnnotationStore {
     const maxSeq = clean.reduce((m, a) => Math.max(m, Number(a.seq || 0)), 0);
     const safeNextSeq = Math.max(maxSeq + 1, Number(nextSeq || 1));
     const recordId = existing ? existing.recordId : makeUid('annrec');
+    const safeKind = sanitizeMediaKind(mediaKind);
+    const targetExists =
+      fpInfo.exists || (isDirectoryTargetMediaKind(safeKind) && safeFileExists(normPath, safeKind));
     const rec = {
       recordId,
       filePath: normPath,
       canonicalPath: canon,
       dirPath: path.dirname(normPath),
       fileName: path.basename(normPath),
-      mediaKind: mediaKind === 'audio' ? 'audio' : 'video',
+      mediaKind: safeKind,
       sizeBytes: fpInfo.sizeBytes,
       mtimeMs: fpInfo.mtimeMs,
       fingerprint: fpInfo.fingerprint,
@@ -569,7 +604,7 @@ export class AnnotationStore {
     return {
       ok: true,
       recordId,
-      fileExists: fpInfo.exists,
+      fileExists: targetExists,
       pendingCount,
       sentCount,
       totalCount: clean.length,
@@ -631,7 +666,7 @@ export class AnnotationStore {
         canonicalPath: targetCanon,
         dirPath: path.dirname(normTarget),
         fileName: path.basename(normTarget),
-        mediaKind: src.mediaKind || 'video',
+        mediaKind: sanitizeMediaKind(src.mediaKind),
         sizeBytes: fpInfo.exists ? fpInfo.sizeBytes : (existingTarget?.sizeBytes || 0),
         mtimeMs: fpInfo.exists ? fpInfo.mtimeMs : (existingTarget?.mtimeMs || 0),
         fingerprint: fpInfo.fingerprint || existingTarget?.fingerprint || '',
@@ -734,7 +769,7 @@ export class AnnotationStore {
     const candidate = new Map(this.records);
     let removedCount = 0;
     for (const [id, rec] of candidate.entries()) {
-      if (!safeFileExists(rec.filePath)) {
+      if (!safeFileExists(rec.filePath, rec.mediaKind)) {
         candidate.delete(id);
         removedCount += 1;
       }
@@ -754,7 +789,7 @@ export class AnnotationStore {
     let missingRecords = 0;
     for (const rec of this.records.values()) {
       if (rec.annotations.some((a) => a.status !== 'sent')) pendingRecords += 1;
-      if (!safeFileExists(rec.filePath)) missingRecords += 1;
+      if (!safeFileExists(rec.filePath, rec.mediaKind)) missingRecords += 1;
     }
     return {
       totalRecords: this.records.size,

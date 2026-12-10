@@ -236,6 +236,8 @@ function runReleaseCli() {
       'tests/security_batch3.test.mjs',
       'tests/md_refs_and_media_quality.test.mjs',
       'tests/entity_actions_and_p1.test.mjs',
+      'tests/cut_and_board_backend.test.mjs',
+      'tests/review_e2e.test.mjs',
     ], { cwd: REPO_ROOT, stdio: 'inherit' });
   }
 

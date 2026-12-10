@@ -1,11 +1,11 @@
 {
   "name": "agy-anchor-wheel",
-  "version": "0.18.0",
-  "description": "Dual-mode Antigravity side-pane enhancer & workbench: unified 6-surface entity context menu & Mode 2 CDP composer bridge, cross-format coordinate citations, width-responsive Companion Strip, manual Markdown Plugin Preview with fine-grained local reference diagnostics, 3-tier video/audio review studio, zero-dep Adobe & Office/PDF/Notebook/SQLite/3D preview, Bilateral Wheel, folder navigation, Obsidian backlinks, and encoding repair.",
+  "version": "0.19.0",
+  "description": "Dual-mode Antigravity side-pane enhancer & workbench: WebGL2 GPU light-table Image Board, video cut detection & +-3 frame seam inspection with timestamp contact sheets, unified 6-surface entity context menu & Mode 2 CDP composer bridge, cross-format coordinate citations, manual Markdown Plugin Preview, 3-tier video/audio review studio, zero-dep Adobe & Office/PDF/Notebook/SQLite/3D preview, Bilateral Wheel, folder navigation, Obsidian backlinks, and encoding repair.",
   "type": "module",
   "main": "sidecars/anchor_wheel/main.mjs",
   "scripts": {
-    "test": "node --test --test-concurrency=2 tests/encoding.test.mjs tests/backlink_index.test.mjs tests/group_lru.test.mjs tests/preview_service.test.mjs tests/video_service.test.mjs tests/update_service.test.mjs tests/directory_nav.test.mjs tests/document_renderer.test.mjs tests/adobe_formats.test.mjs tests/system_explorer.test.mjs tests/server_api.test.mjs tests/native_logic.test.mjs tests/edit_and_ux.test.mjs tests/release_pipeline.test.mjs tests/round2.test.mjs tests/round3.test.mjs tests/round4.test.mjs tests/security_batch1.test.mjs tests/security_batch2.test.mjs tests/security_batch3.test.mjs tests/md_refs_and_media_quality.test.mjs tests/entity_actions_and_p1.test.mjs",
+    "test": "node --test --test-concurrency=2 tests/encoding.test.mjs tests/backlink_index.test.mjs tests/group_lru.test.mjs tests/preview_service.test.mjs tests/video_service.test.mjs tests/update_service.test.mjs tests/directory_nav.test.mjs tests/document_renderer.test.mjs tests/adobe_formats.test.mjs tests/system_explorer.test.mjs tests/server_api.test.mjs tests/native_logic.test.mjs tests/edit_and_ux.test.mjs tests/release_pipeline.test.mjs tests/round2.test.mjs tests/round3.test.mjs tests/round4.test.mjs tests/security_batch1.test.mjs tests/security_batch2.test.mjs tests/security_batch3.test.mjs tests/md_refs_and_media_quality.test.mjs tests/entity_actions_and_p1.test.mjs tests/cut_and_board_backend.test.mjs tests/review_e2e.test.mjs",
     "install:plugin": "node scripts/install-plugin.mjs",
     "remove:plugin": "node scripts/remove-plugin.mjs",
     "package:release": "node scripts/package-release.mjs",
@@ -25,6 +25,8 @@
     "pie-menu",
     "backlinks",
     "markdown",
-    "encoding"
+    "encoding",
+    "image-board",
+    "video-review"
   ]
 }

@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AnnotationStore } from './annotation_store.mjs';
+import { ImageBoardService } from './image_board_service.mjs';
 import { ConversationFileSearchService } from './conversation_file_search.mjs';
+import { CutDetectorService } from './cut_detector_service.mjs';
 import { openExternalDocument, renderDocument } from './document_renderer.mjs';
 import { EditService } from './edit_service.mjs';
 import { convertFileToUtf8, inspectFileEncoding } from './encoding.mjs';
@@ -75,6 +77,8 @@ export function createRouterHandlers({
   conversationFileSearch,
   previewService,
   videoService,
+  cutDetectorService,
+  imageBoardService,
   ffmpegManager,
   editService,
   updateService,
@@ -89,6 +93,15 @@ export function createRouterHandlers({
   const effectiveFileSearch = conversationFileSearch || new ConversationFileSearchService();
   const effectivePreviewService = previewService || new PreviewService(stateStore.dataDir);
   const effectiveVideoService = videoService || new VideoService(stateStore.dataDir);
+  const effectiveCutDetectorService =
+    cutDetectorService || new CutDetectorService(stateStore.dataDir, { videoService: effectiveVideoService });
+  const effectiveImageBoardService =
+    imageBoardService ||
+    new ImageBoardService(stateStore.dataDir, {
+      previewService: effectivePreviewService,
+      videoService: effectiveVideoService,
+      backlinkIndex,
+    });
   const effectiveFfmpegManager =
     ffmpegManager ||
     new FfmpegManager({
@@ -96,6 +109,8 @@ export function createRouterHandlers({
       onChanged: (status) => {
         effectiveVideoService.refreshBinaries();
         effectivePreviewService.refreshBinaries();
+        effectiveCutDetectorService.refreshBinaries();
+        effectiveImageBoardService.refreshBinaries();
         if (typeof pushNativeSync === 'function') {
           try { pushNativeSync({ ffmpegStatus: status }); } catch {}
         }
@@ -121,6 +136,7 @@ export function createRouterHandlers({
     ['/styles.css', 'frontend/styles.css', 'text/css; charset=utf-8'],
     ['/app.js', 'frontend/app.js', 'application/javascript; charset=utf-8'],
     ['/wheel.css', 'shared/wheel_styles.css', 'text/css; charset=utf-8'],
+    ['/review_styles.css', 'shared/review_styles.css', 'text/css; charset=utf-8'],
     ['/nav_shared.js', 'shared/nav_shared.js', 'application/javascript; charset=utf-8'],
     ['/entity_actions.js', 'shared/entity_actions.js', 'application/javascript; charset=utf-8'],
     ['/soundwave_orb.js', 'shared/soundwave_orb.js', 'application/javascript; charset=utf-8'],
@@ -131,6 +147,9 @@ export function createRouterHandlers({
     ['/settings_modal.js', 'shared/settings_modal.js', 'application/javascript; charset=utf-8'],
     ['/file_finder_modal.js', 'shared/file_finder_modal.js', 'application/javascript; charset=utf-8'],
     ['/markdown.js', 'shared/markdown_render.js', 'application/javascript; charset=utf-8'],
+    ['/review_annot_core.js', 'shared/review_annot_core.js', 'application/javascript; charset=utf-8'],
+    ['/image_board.js', 'shared/image_board.js', 'application/javascript; charset=utf-8'],
+    ['/cut_inspector.js', 'shared/cut_inspector.js', 'application/javascript; charset=utf-8'],
     ['/media_studio.js', 'shared/media_studio.js', 'application/javascript; charset=utf-8'],
     ['/doc_viewer.js', 'shared/doc_viewer.js', 'application/javascript; charset=utf-8'],
     ['/text_editor.js', 'shared/text_editor.js', 'application/javascript; charset=utf-8'],
@@ -563,6 +582,97 @@ export function createRouterHandlers({
       pngBase64: typeof data?.pngBase64 === 'string' ? data.pngBase64 : '',
       imageBase64: typeof data?.imageBase64 === 'string' ? data.imageBase64 : '',
       tag: typeof data?.tag === 'string' ? data.tag : '',
+    });
+  });
+
+  routes.set('POST /api/media/cuts/detect', async (data) => {
+    return effectiveCutDetectorService.detectSceneCuts(data?.path || '', {
+      sensitivity: data?.sensitivity || 'standard',
+      threshold: data?.threshold ?? null,
+      minIntervalSec: data?.minIntervalSec !== undefined ? Number(data.minIntervalSec) : 0.25,
+      rangeStartSec: data?.rangeStartSec !== undefined && data?.rangeStartSec !== null && data?.rangeStartSec !== '' ? Number(data.rangeStartSec) : null,
+      rangeEndSec: data?.rangeEndSec !== undefined && data?.rangeEndSec !== null && data?.rangeEndSec !== '' ? Number(data.rangeEndSec) : null,
+      force: parseBoolFlag(data?.force, false),
+    });
+  });
+
+  routes.set('POST /api/media/cuts/cancel', (data) => {
+    return effectiveCutDetectorService.cancelCutDetection(data?.path || '');
+  });
+
+  routes.set('POST /api/media/cuts/strip', async (data) => {
+    return effectiveCutDetectorService.extractCutFrameStrip(data?.path || '', {
+      centerTimeSec: Number(data?.centerTimeSec ?? data?.timeSec ?? 0),
+      radius: Number(data?.radius ?? 3),
+      fpsHint: Number(data?.fpsHint ?? data?.fps ?? 0),
+      thumbWidth: Number(data?.thumbWidth ?? 220),
+      saveComposite: parseBoolFlag(data?.saveComposite, false),
+    });
+  });
+
+  routes.set('POST /api/board/resolve', (data) => {
+    const wsRoots = Array.isArray(data?.workspaceRoots) ? data.workspaceRoots : [];
+    return effectiveImageBoardService.resolveBoard(data?.path || '', {
+      sourceType: data?.sourceType || 'auto',
+      workspaceRoots: wsRoots,
+      maxImages: data?.maxImages !== undefined ? Number(data.maxImages) : 200,
+      mediaBaseUrl: '',
+      includeSiblings: parseBoolFlag(data?.includeSiblings, false),
+    });
+  });
+
+  routes.set('POST /api/board/layout/save', (data) => {
+    return effectiveImageBoardService.saveLayout(data?.sourcePath || data?.path || '', {
+      sourceType: data?.sourceType || 'auto',
+      viewport: data?.viewport && typeof data.viewport === 'object' ? data.viewport : null,
+      items: data?.items !== undefined ? data.items : {},
+      extraItems: Array.isArray(data?.extraItems) ? data.extraItems : undefined,
+      removedKeys: Array.isArray(data?.removedKeys) ? data.removedKeys : undefined,
+      prefs: data?.prefs && typeof data.prefs === 'object' ? data.prefs : undefined,
+    });
+  });
+
+  routes.set('POST /api/board/layout/reset', (data) => {
+    return effectiveImageBoardService.resetLayout(data?.sourcePath || data?.path || '', {
+      sourceType: data?.sourceType || 'auto',
+    });
+  });
+
+  routes.set('POST /api/board/resolve-item', (data) => {
+    return effectiveImageBoardService.resolveItemOrFolder(data?.input || data?.path || '', {
+      maxImages: data?.maxImages !== undefined ? Number(data.maxImages) : 60,
+      mediaBaseUrl: '',
+    });
+  });
+
+  routes.set('POST /api/board/import-drop', async (data) => {
+    return effectiveImageBoardService.importDroppedImage({
+      dataBase64:
+        typeof data?.dataBase64 === 'string'
+          ? data.dataBase64
+          : typeof data?.imageBase64 === 'string'
+          ? data.imageBase64
+          : '',
+      fileName: typeof data?.fileName === 'string' ? data.fileName : '',
+      mediaBaseUrl: '',
+    });
+  });
+
+  routes.set('POST /api/board/thumb', async (data) => {
+    return effectiveImageBoardService.getImageThumb(data?.path || '', {
+      width: Number(data?.width ?? 320),
+    });
+  });
+
+  routes.set('POST /api/board/save-capture', async (data) => {
+    return effectiveImageBoardService.saveCompositeCapture(data?.sourcePath || data?.path || '', {
+      imageBase64:
+        typeof data?.imageBase64 === 'string'
+          ? data.imageBase64
+          : typeof data?.pngBase64 === 'string'
+          ? data.pngBase64
+          : '',
+      tag: typeof data?.tag === 'string' ? data.tag : 'board',
     });
   });
 
