@@ -946,6 +946,11 @@
         }
       },
       flushIfValid: () => performSave({ forceSave: false }),
+      canCloseSafely(path) {
+        return !destroyed && ta.isConnected && filePath === path && !isComposing &&
+          !saveInFlight && !pendingSaveAfterFlight && !debounceTimer && !conflictState &&
+          (saveState === 'clean' || saveState === 'saved') && ta.value === lastDiskText;
+      },
       isDirty: () => ta.value !== lastDiskText,
       getScrollEl: () => ta,
       destroy() {

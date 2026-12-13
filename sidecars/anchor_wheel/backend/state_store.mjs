@@ -115,6 +115,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   tabTriggerEnabled: true,
   tabMode: 'ae_tree', // 'ae_tree' | 'bilateral_wheel' | 'classic_wheel' | 'off'
   tabCustomHotkey: 'Tab', // canonical hotkey spec e.g. 'Tab' | 'Backquote' | 'Alt+Q' | 'Ctrl+Shift+W'
+  closeAllTabsHotkey: '', // optional hotkey for closing all right-pane tabs e.g. 'Alt+Shift+W' (empty = unbound)
   tabTriggerAction: 'toggle', // 'toggle' | 'hold'
   tabCloseOnSelect: false,
   childSourceScope: 'opened_and_outlinks', // 'opened_and_outlinks' | 'opened_only'
@@ -452,6 +453,15 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   if (src.tabCustomHotkey !== undefined) {
     const cleanHotkey = normalizeHotkeySpec(src.tabCustomHotkey);
     if (cleanHotkey) next.tabCustomHotkey = cleanHotkey;
+  }
+  if (src.closeAllTabsHotkey !== undefined) {
+    const rawCloseAll = String(src.closeAllTabsHotkey ?? '').trim();
+    if (!rawCloseAll) {
+      next.closeAllTabsHotkey = '';
+    } else {
+      const cleanCloseAll = normalizeHotkeySpec(rawCloseAll);
+      if (cleanCloseAll) next.closeAllTabsHotkey = cleanCloseAll;
+    }
   }
   if (VALID_TAB_ACTIONS.has(src.tabTriggerAction)) next.tabTriggerAction = src.tabTriggerAction;
   if (typeof src.tabCloseOnSelect === 'boolean') next.tabCloseOnSelect = src.tabCloseOnSelect;

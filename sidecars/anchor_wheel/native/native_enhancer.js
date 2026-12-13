@@ -575,7 +575,156 @@
     return promoted;
   }
 
-  function openPathInNativeTab(targetPath, { background = false, lineStart = null, isDirectory = false } = {}) {
+  // A navigation group may contain several generations. Only a witnessed V2
+  // open can confer ownership. Keep references to detect recycled IDs/URIs.
+  const reportPanes = new Map();
+
+  function readReportPane() {
+    const { reduxStore, browserCtx, router } = discoverHostBridge();
+    const { hasV2, treeId, pane } = getPaneSlice(reduxStore, browserCtx);
+    const id = treeId?.cascadeId;
+    const cid = resolveConversationId();
+    if (!hasV2 || treeId?.kind !== 'cascadeId' || !id || (cid !== 'default' && id !== cid) ||
+        !Array.isArray(pane?.tabs) || !pane.activeTabId) return null;
+    if (pane.tabs.some(t => !t?.id)) return null;
+    const tabs = new Map(pane.tabs.map(t => [t.id, t]));
+    if (tabs.size !== pane.tabs.length || !tabs.get(pane.activeTabId)) return null;
+    let scope = reportPanes.get(id);
+    if (scope?.reduxStore !== reduxStore) {
+      scope = { reduxStore, reports: new Map() };
+      reportPanes.set(id, scope);
+    }
+    for (const [key, report] of scope.reports) {
+      if (!sameNativeTab(tabs.get(key), report)) {
+        scope.reports.delete(key);
+        continue;
+      }
+      for (const [childId, child] of report.children) {
+        if (!sameNativeTab(tabs.get(childId), child)) report.children.delete(childId);
+      }
+    }
+    return { scope, treeId, pane, tabs, router };
+  }
+
+  function sameNativeTab(tab, ref) {
+    return Boolean(tab && tab.id === ref.id && tab.content === ref.content && extractUriFromTab(tab) === ref.uri);
+  }
+
+  function reportForPath(live, path) {
+    if (!live || !path) return null;
+    const matches = [...live.tabs.values()].filter(t => isSameFilePath(uriToPath(extractUriFromTab(t)), path));
+    const tab = matches[0];
+    if (matches.length !== 1 || !['fileView', 'artifactView'].includes(tab.content?.type ?? tab.content?.case)) return null;
+    const cascade = tab.content.fileView?.cascadeId ?? tab.content.artifactView?.cascadeId;
+    if (cascade && cascade !== live.treeId.cascadeId) return null;
+    return live.scope.reports.get(tab.id) || {
+      scope: live.scope, id: tab.id, content: tab.content, uri: extractUriFromTab(tab), path, children: new Map(),
+    };
+  }
+
+  function rememberReportOpen(report, tab, created) {
+    const live = readReportPane();
+    if (!tab?.id || !live || live.tabs.get(tab.id) !== tab) return;
+    // Once shared, a tab never becomes exclusive again in this lifetime.
+    for (const owner of live.scope.reports.values()) {
+      const child = owner.children.get(tab.id);
+      if (child && owner.id !== report?.id) child.exclusive = false;
+    }
+    if (!report || live.scope !== report.scope || !sameNativeTab(live.tabs.get(report.id), report) ||
+        report.id === tab.id) return;
+    const owner = live.scope.reports.get(report.id) || report;
+    live.scope.reports.set(report.id, owner);
+    if (!owner.children.has(tab.id)) {
+      owner.children.set(tab.id, { id: tab.id, uri: extractUriFromTab(tab), content: tab.content, exclusive: created });
+    }
+  }
+
+  function safeReportChild(live, child) {
+    const tab = live.tabs.get(child.id);
+    if (!child.exclusive || !sameNativeTab(tab, child) || tab.content.type !== 'fileView' ||
+        !child.uri.startsWith('file:') || tab.isPreview || !session) return false;
+    const view = tab.content.fileView;
+    // Only the known file preview contract created by setContent is eligible.
+    if (view?.cascadeId !== live.treeId.cascadeId || !Array.isArray(session.groups)) return false;
+    for (const obj of [tab, tab.content, view]) {
+      if (('canClose' in obj && obj.canClose !== true) || ('closable' in obj && obj.closable !== true)) return false;
+      for (const key of Object.keys(obj)) {
+        if (!/edit|dirty|unsaved|saving|conflict|modified|saveState|saveError|pinned|locked|^(pin|lock)$/i.test(key)) continue;
+        if (obj[key] === false || (key === 'editState' && obj[key] === 'clean') ||
+            (key === 'saveState' && ['clean', 'saved'].includes(obj[key]))) continue;
+        return false;
+      }
+    }
+    for (const key of ['pinnedTabIds', 'lockedTabIds', 'dirtyTabIds']) {
+      if (key in live.pane && (!Array.isArray(live.pane[key]) || live.pane[key].includes(tab.id))) return false;
+    }
+    const path = uriToPath(child.uri);
+    if (session.groups?.some(g => isSameFilePath(g.anchorPath, path) ||
+        g.children?.some(c => (c.locked || c.pinned) && isSameFilePath(c.path, path)))) return false;
+    if (editorOverlayVisible || editorInstance) {
+      if (live.pane.activeTabId === tab.id || isSameFilePath(path, activeFilePath)) {
+        return live.pane.activeTabId === tab.id && isSameFilePath(path, activeFilePath) &&
+          editorInstance?.canCloseSafely?.(activeFilePath) === true;
+      }
+    }
+    return true;
+  }
+
+  function closeReportChildren(report) {
+    const read = () => {
+      const live = readReportPane();
+      return live?.scope === report.scope && sameNativeTab(live.tabs.get(report.id), report) ? live : null;
+    };
+    const start = read();
+    if (!start) return showToast('面板或报告已变化，请重新打开层级树');
+    const active = start.pane.activeTabId;
+    if ((editorOverlayVisible || editorInstance) &&
+        !isSameFilePath(getActiveNativeTabInfo(start.pane).path, activeFilePath)) {
+      return showToast('编辑器与当前标签不一致，已跳过关闭');
+    }
+    const children = [...(start.scope.reports.get(report.id)?.children.values() || [])];
+    children.sort((a, b) => Number(a.id === active) - Number(b.id === active));
+    const attempted = new Set();
+    for (const child of children) {
+      const live = read();
+      if (!live || live.pane.activeTabId !== active) break;
+      if (!safeReportChild(live, child)) continue;
+      attempted.add(child.id);
+      try {
+        live.scope.reduxStore.dispatch({
+          type: 'sidePanelV2/clearContent',
+          payload: { panelScope: live.treeId, tabId: child.id, recordClosed: true },
+        });
+      } catch { /* A rejected action is not proof of removal. */ }
+      const after = read();
+      if (!after) break;
+      if (after.tabs.has(child.id)) continue;
+      if (child.id === active) {
+        try {
+          after.scope.reduxStore.dispatch({
+            type: 'sidePanelV2/setActiveTab',
+            payload: { panelScope: after.treeId, treeId: after.treeId, tabId: report.id },
+          });
+        } catch {}
+        if (read()?.pane.activeTabId === report.id) {
+          setHostRouterTab(after.router, report.id);
+          // Returning after cleanup is not a new navigation/history entry.
+          teardownActiveFileOverlaysForSwitch();
+          activeFilePath = report.path;
+          activeIsDirectory = false;
+          void refreshState();
+        }
+      }
+    }
+    const final = read();
+    if (!final) return showToast('面板或报告已变化，已停止关闭');
+    const closed = children.filter(child => attempted.has(child.id) && !final.tabs.has(child.id)).length;
+    showToast('已关闭 ' + closed + ' 个，保留 ' + (children.length - closed) + ' 个');
+    applyNonDestructiveTabFolding();
+    void refreshPersistentNavigatorIfOpen();
+  }
+
+  function openPathInNativeTab(targetPath, { sourceReport = null, background = false, lineStart = null, isDirectory = false } = {}) {
     const { browserCtx, reduxStore, router } = discoverHostBridge();
     const { hasV2, treeId, pane } = getPaneSlice(reduxStore, browserCtx);
     if (!reduxStore || !treeId) return false;
@@ -605,6 +754,7 @@
     }
 
     if (existingTab) {
+      rememberReportOpen(sourceReport, existingTab, false);
       if (hasV2 && existingTab.isPreview) {
         reduxStore.dispatch({
           type: 'sidePanelV2/promoteTab',
@@ -646,6 +796,7 @@
     };
     if (!hasV2) setPayload.tabId = `${resolvedIsDir ? 'directory' : 'file'}__${fileUri}`;
 
+    const before = sourceReport && readReportPane();
     reduxStore.dispatch({
       type: hasV2 ? 'sidePanelV2/setContent' : 'sidePanel/setContent',
       payload: setPayload,
@@ -656,6 +807,13 @@
       const u = extractUriFromTab(t);
       return u && normKey(uriToPath(u)) === targetKey;
     });
+    if (before && matchedNewTab && !resolvedIsDir) {
+      const created = before.scope === sourceReport.scope && !before.tabs.has(matchedNewTab.id) &&
+        paneAfter.tabs.length === before.tabs.size + 1 &&
+        paneAfter.tabs.every(t => t === matchedNewTab || before.tabs.has(t.id)) &&
+        matchedNewTab.content?.fileView?.fileUri === fileUri;
+      rememberReportOpen(sourceReport, matchedNewTab, created);
+    }
     const newTabId = matchedNewTab?.id || (!background ? paneAfter?.activeTabId : '') || setPayload.tabId || '';
 
     if (!background && newTabId) {
@@ -674,12 +832,279 @@
     try {
       const fk = Object.keys(tabEl).find((k) => k.startsWith('__reactFiber'));
       let cur = fk ? tabEl[fk] : null;
-      for (let i = 0; i < 6 && cur; i++, cur = cur.return) {
+      for (let i = 0; i < 10 && cur; i++, cur = cur.return) {
         const tab = cur.memoizedProps?.tab;
         if (tab && typeof tab === 'object' && tab.id) return tab;
       }
     } catch {}
     return null;
+  }
+
+  function inspectHostTabProtection(pane, tab, { respectPinned = true } = {}) {
+    if (!pane || !tab) return { protected: false, reason: '' };
+    const uri = extractUriFromTab(tab);
+    const tabPath = uri ? uriToPath(uri).replace(/[\\/]+$/, '') : '';
+    if (editorOverlayVisible || editorInstance) {
+      const isEditorTab =
+        pane.activeTabId === tab.id || (Boolean(tabPath) && Boolean(activeFilePath) && isSameFilePath(tabPath, activeFilePath));
+      if (isEditorTab) {
+        const safe =
+          pane.activeTabId === tab.id &&
+          Boolean(tabPath) &&
+          isSameFilePath(tabPath, activeFilePath) &&
+          editorInstance?.canCloseSafely?.(activeFilePath) === true;
+        if (!safe) return { protected: true, reason: 'aw_editor_dirty' };
+      }
+    }
+    const objs = [tab, tab.content, tab.content?.fileView, tab.content?.artifactView].filter(Boolean);
+    for (const obj of objs) {
+      if (('canClose' in obj && obj.canClose !== true) || ('closable' in obj && obj.closable !== true)) {
+        return { protected: true, reason: 'host_locked' };
+      }
+      for (const key of Object.keys(obj)) {
+        if (/^(?:is|has)?(?:dirty|unsaved|saving|conflict|modified)$|^(?:saveState|saveError|editState)$/i.test(key)) {
+          const v = obj[key];
+          if (v === false || v === null || v === undefined || v === '') continue;
+          if (key === 'editState' && v === 'clean') continue;
+          if (key === 'saveState' && (v === 'clean' || v === 'saved')) continue;
+          return { protected: true, reason: 'host_dirty' };
+        }
+        if (respectPinned && /^(?:is)?(?:pinned|locked|pin|lock)$/i.test(key)) {
+          const v = obj[key];
+          if (v && v !== 'none') return { protected: true, reason: 'host_locked' };
+        }
+      }
+    }
+    if (Array.isArray(pane.dirtyTabIds) && pane.dirtyTabIds.includes(tab.id)) {
+      return { protected: true, reason: 'host_dirty' };
+    }
+    if (respectPinned) {
+      for (const key of ['pinnedTabIds', 'lockedTabIds']) {
+        if (Array.isArray(pane[key]) && pane[key].includes(tab.id)) {
+          return { protected: true, reason: 'host_locked' };
+        }
+      }
+    }
+    return { protected: false, reason: '' };
+  }
+
+  function getAnchorProtectedPathSet() {
+    const out = new Set();
+    for (const g of session?.groups || []) {
+      if (g?.anchorPath) out.add(normKey(g.anchorPath));
+    }
+    return out;
+  }
+
+  function getTabCleanupSummary(paneOverride = null) {
+    const pane = paneOverride || (() => {
+      const { browserCtx, reduxStore } = discoverHostBridge();
+      return getPaneSlice(reduxStore, browserCtx).pane;
+    })();
+    const tabs = Array.isArray(pane?.tabs) ? pane.tabs : [];
+    const anchorKeys = getAnchorProtectedPathSet();
+    let anchorOpenCount = 0;
+    let nonAnchorCount = 0;
+    for (const t of tabs) {
+      const uri = extractUriFromTab(t);
+      const p = uri ? uriToPath(uri).replace(/[\\/]+$/, '') : '';
+      if (p && anchorKeys.has(normKey(p))) anchorOpenCount++;
+      else nonAnchorCount++;
+    }
+    const hasUnsavedEditor = Boolean(
+      (editorOverlayVisible || editorInstance) &&
+      activeFilePath &&
+      editorInstance?.canCloseSafely?.(activeFilePath) !== true
+    );
+    return {
+      totalTabs: tabs.length,
+      anchorOpenCount,
+      nonAnchorCount,
+      hasUnsavedEditor,
+    };
+  }
+
+  function findNativeTabElement(tabId, tabPath = '') {
+    const tabBar = getNativeTabBar(getRightPaneColumn());
+    if (!tabBar) return null;
+    const normTarget = tabPath ? normKey(tabPath) : '';
+    for (const tabEl of tabBar.querySelectorAll('.agy-aux-tab')) {
+      const meta = readTabMetaFromElement(tabEl);
+      if (tabId && (meta?.id === tabId || tabEl.getAttribute('data-tab-id') === tabId || tabEl.getAttribute('data-id') === tabId)) {
+        return tabEl;
+      }
+      if (normTarget) {
+        const u = extractUriFromTab(meta);
+        if (u && normKey(uriToPath(u)) === normTarget) return tabEl;
+      }
+    }
+    return null;
+  }
+
+  function clickNativeTabCloseButton(tabEl) {
+    if (!tabEl) return false;
+    const btn =
+      tabEl.querySelector('button[aria-label^="Close "], button[aria-label*="关闭"], button[title^="Close"], button[title*="关闭"]') ||
+      tabEl.querySelector('button');
+    if (!btn || btn.disabled) return false;
+    try {
+      btn.click();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function closeNativeTabsBatch(mode, { anchorTabId = '', respectPinned = true } = {}) {
+    const { browserCtx, reduxStore, router } = discoverHostBridge();
+    const { hasV2, treeId, pane } = getPaneSlice(reduxStore, browserCtx);
+    if (!reduxStore || !treeId || !Array.isArray(pane?.tabs) || !pane.tabs.length) {
+      showToast('当前没有可关闭的标签页');
+      return { ok: false, closed: 0, protectedCount: 0 };
+    }
+    const tabs = pane.tabs.slice();
+    const resolvedAnchorId = anchorTabId || pane.activeTabId || tabs[0]?.id || '';
+    const targetIdx = tabs.findIndex((t) => t.id === resolvedAnchorId);
+    let candidates = [];
+    if (mode === 'one') {
+      if (targetIdx >= 0) candidates = [tabs[targetIdx]];
+    } else if (mode === 'others') {
+      candidates = targetIdx >= 0 ? tabs.filter((t) => t.id !== tabs[targetIdx].id) : [];
+    } else if (mode === 'left') {
+      candidates = targetIdx > 0 ? tabs.slice(0, targetIdx) : [];
+    } else if (mode === 'right') {
+      candidates = targetIdx >= 0 && targetIdx < tabs.length - 1 ? tabs.slice(targetIdx + 1) : [];
+    } else if (mode === 'keep_anchors') {
+      const anchorKeys = getAnchorProtectedPathSet();
+      candidates = tabs.filter((t) => {
+        const uri = extractUriFromTab(t);
+        const p = uri ? uriToPath(uri).replace(/[\\/]+$/, '') : '';
+        return !(p && anchorKeys.has(normKey(p)));
+      });
+    } else if (mode === 'all') {
+      candidates = tabs;
+    }
+
+    if (!candidates.length) {
+      if (mode === 'keep_anchors') showToast('已保留母页，暂无其他可关闭标签');
+      else showToast('没有可关闭的标签页');
+      return { ok: true, closed: 0, protectedCount: 0 };
+    }
+
+    const activeIdBefore = pane.activeTabId;
+    const closable = [];
+    const protectedList = [];
+    const enforcePin = mode !== 'one' && respectPinned;
+    for (const t of candidates) {
+      const guard = inspectHostTabProtection(pane, t, { respectPinned: enforcePin });
+      if (guard.protected) protectedList.push({ tab: t, reason: guard.reason });
+      else closable.push(t);
+    }
+
+    // Close background tabs first and the currently active tab last to avoid redundant active-tab thrashing
+    closable.sort((a, b) => Number(a.id === activeIdBefore) - Number(b.id === activeIdBefore));
+    const closableIds = new Set(closable.map((t) => t.id));
+    const survivingTabs = tabs.filter((t) => !closableIds.has(t.id));
+    const nextActiveAfterClose = survivingTabs.length ? survivingTabs[survivingTabs.length - 1].id : '';
+    const activeWasClosable = closableIds.has(activeIdBefore);
+
+    const dispatchCloseTab = (tabId) => {
+      try {
+        if (hasV2) {
+          reduxStore.dispatch({
+            type: 'sidePanelV2/clearContent',
+            payload: { panelScope: treeId, tabId, recordClosed: true },
+          });
+        } else {
+          reduxStore.dispatch({
+            type: 'sidePanel/clearContent',
+            payload: { treeId, tabId, recordClosed: true },
+          });
+        }
+      } catch {}
+    };
+
+    const isTabStillOpen = (tabId) => {
+      const cur = getPaneSlice(reduxStore, browserCtx).pane;
+      return Boolean(Array.isArray(cur?.tabs) && cur.tabs.some((x) => x.id === tabId));
+    };
+
+    for (const t of closable) {
+      const uri = extractUriFromTab(t);
+      const tPath = uri ? uriToPath(uri).replace(/[\\/]+$/, '') : '';
+      if (t.id === activeIdBefore) {
+        // Clear/redirect host URL ?tab= first so Antigravity router cannot resurrect the closed active tab
+        setHostRouterTab(router, nextActiveAfterClose);
+        // Prefer Antigravity's own tab close button for the active/last tab so host closes tab + empty panel cleanly
+        const activeTabEl = findNativeTabElement(t.id, tPath);
+        clickNativeTabCloseButton(activeTabEl);
+        if (isTabStillOpen(t.id)) {
+          dispatchCloseTab(t.id);
+        }
+      } else {
+        dispatchCloseTab(t.id);
+        if (isTabStillOpen(t.id)) {
+          clickNativeTabCloseButton(findNativeTabElement(t.id, tPath));
+        }
+      }
+    }
+
+    const afterPane = getPaneSlice(reduxStore, browserCtx).pane;
+    const remainingTabs = Array.isArray(afterPane?.tabs) ? afterPane.tabs : [];
+    const remainingIds = new Set(remainingTabs.map((t) => t.id));
+    const closedCount = closable.filter((t) => !remainingIds.has(t.id)).length;
+    const keptProtected = protectedList.length + (closable.length - closedCount);
+
+    if (remainingTabs.length === 0) {
+      setHostRouterTab(router, '');
+      if (readReduxRightOpen(reduxStore, treeId) !== false) {
+        try {
+          reduxStore.dispatch({
+            type: 'sidePanel/setSidePanelOpen',
+            payload: { panelScope: treeId, treeId, isOpen: false },
+          });
+        } catch {}
+      }
+      teardownActiveFileOverlaysForSwitch();
+      closeAllNavigators();
+      closePopover();
+      activeFilePath = '';
+      activeIsDirectory = false;
+      scheduleSync();
+    } else if (activeWasClosable && !remainingIds.has(activeIdBefore)) {
+      setHostRouterTab(router, afterPane?.activeTabId || nextActiveAfterClose || '');
+      teardownActiveFileOverlaysForSwitch();
+      scheduleSync();
+      void refreshPersistentNavigatorIfOpen();
+    } else {
+      applyNonDestructiveTabFolding();
+      renderStrip();
+      void refreshPersistentNavigatorIfOpen();
+    }
+
+    const hasDirtyProtected = protectedList.some(
+      (x) => x.reason === 'aw_editor_dirty' || x.reason === 'host_dirty'
+    );
+    const protLabel = hasDirtyProtected ? '未保存或受保护' : '受保护';
+    if (mode === 'all') {
+      if (closedCount > 0 && keptProtected === 0) showToast(`已关闭全部 ${closedCount} 个标签页`);
+      else if (closedCount > 0) showToast(`已关闭 ${closedCount} 个标签页，保留 ${keptProtected} 个${protLabel}标签`);
+      else if (keptProtected > 0) showToast(`已保护 ${keptProtected} 个${hasDirtyProtected ? '未保存编辑' : '受保护'}标签，未执行关闭`);
+    } else if (mode === 'keep_anchors') {
+      if (closedCount > 0 && keptProtected === 0) showToast(`已保留母页，关闭其余 ${closedCount} 个标签页`);
+      else if (closedCount > 0) showToast(`已保留母页及 ${keptProtected} 个受保护标签，关闭 ${closedCount} 个标签页`);
+      else showToast(`已保留母页${keptProtected > 0 ? `及 ${keptProtected} 个受保护标签` : ''}，暂无其他可关闭标签`);
+    } else if (mode === 'one') {
+      if (closedCount === 0 && keptProtected > 0) {
+        showToast(hasDirtyProtected ? '当前标签存在未保存改动，已跳过关闭' : '当前标签受保护，已跳过关闭');
+      }
+    } else {
+      if (closedCount > 0 && keptProtected === 0) showToast(`已关闭 ${closedCount} 个标签页`);
+      else if (closedCount > 0) showToast(`已关闭 ${closedCount} 个标签页，保留 ${keptProtected} 个${protLabel}标签`);
+      else if (keptProtected > 0) showToast(`已保护 ${keptProtected} 个${hasDirtyProtected ? '未保存编辑' : '受保护'}标签，未执行关闭`);
+    }
+
+    return { ok: true, closed: closedCount, protectedCount: keptProtected, remaining: remainingTabs.length };
   }
 
   function closeNativeTabsByKeys(keysToClose) {
@@ -1428,6 +1853,7 @@
         lineStart: picked.lineStart || null,
         isDirectory: Boolean(picked.isDirectory),
         skipLineage: isGoingUp,
+        sourceReport: picked.sourceReport,
       },
       { background: false }
     );
@@ -1484,7 +1910,20 @@
     const col = getRightPaneColumn();
     const anchorRect = col ? col.getBoundingClientRect() : null;
     activeTabTriggerMode = Boolean(fromTabMode && !holdMode);
+    const treeScope = readReportPane()?.scope;
     aeTreeInstance.open({
+      getRowActions(row) {
+        const live = readReportPane();
+        const report = live?.scope === treeScope && !row.isDirectory ? reportForPath(live, row.path) : null;
+        return {
+          report,
+          closeChildren: report && (report.children.size || /\.(md|mdx|markdown)$/i.test(row.path))
+            ? closeReportChildren : null,
+        };
+      },
+      onOpenTabCleanup(rect) {
+        openTabCleanupMenu(rect, { keepTree: true });
+      },
       context: ctx,
       anchorRect,
       scope: navScopeOverride || ctx.childSourceScope || settings.childSourceScope || 'opened_and_outlinks',
@@ -2519,19 +2958,412 @@
     return true;
   }
 
+  const NATIVE_TAB_MENU_ITEM_RE =
+    /^(?:Close Tab|Close Other Tabs|Close Tabs to the Left|Close Tabs to the Right|Close Panel|关闭标签页?|关闭当前标签|关闭其他标签页?|关闭左侧标签页?|关闭右侧标签页?|关闭面板)$/i;
+  const NATIVE_CLOSE_ALL_ITEM_RE = /^(?:Close All Tabs|Close All|关闭全部标签页?|关闭所有标签页?)$/i;
+
+  function findOpenNativeTabContextMenus() {
+    const found = new Set();
+    const candidates = Array.from(D.querySelectorAll('[role="menu"]')).filter(
+      (el) => el.getAttribute('data-aw-owned') !== '1'
+    );
+    for (const menu of candidates) {
+      const r = menu.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const items = Array.from(menu.querySelectorAll('[role="menuitem"], button')).filter(
+        (el) => el.getAttribute('data-aw-owned') !== '1'
+      );
+      const texts = items.map((el) => String(el.textContent || el.getAttribute('aria-label') || '').trim());
+      const matches = texts.filter((txt) => NATIVE_TAB_MENU_ITEM_RE.test(txt));
+      if (matches.length >= 2) found.add(menu);
+    }
+    if (!found.size) {
+      // Fallback: support host React portals that omit role="menu" or use <div>/<li> items
+      for (const el of D.querySelectorAll('button, [role="menuitem"], div, li, a')) {
+        if (el.getAttribute('data-aw-owned') === '1') continue;
+        if (el.children.length > 2) continue;
+        const txt = String(el.textContent || '').trim();
+        if (!txt || txt.length > 40) continue;
+        if (!/^(?:Close Other Tabs|Close Tabs to the (?:Left|Right)|关闭其他标签页?|关闭(?:左侧|右侧)标签页?)$/i.test(txt)) continue;
+        let box = el.parentElement;
+        for (let up = 0; up < 2 && box && box !== D.body; up++, box = box.parentElement) {
+          if (box.getAttribute?.('data-aw-owned') === '1') break;
+          const r = box.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0 || r.width > 420 || r.height > 460) continue;
+          const sibTexts = Array.from(box.children)
+            .filter((c) => c.getAttribute?.('data-aw-owned') !== '1')
+            .map((c) => String(c.textContent || '').trim());
+          if (sibTexts.filter((t) => NATIVE_TAB_MENU_ITEM_RE.test(t)).length >= 2) {
+            found.add(box);
+            break;
+          }
+        }
+      }
+    }
+    return Array.from(found);
+  }
+
+  function enhanceNativeTabContextMenus() {
+    if (destroyed) return false;
+    const menus = findOpenNativeTabContextMenus();
+    if (!menus.length) return false;
+    let enhanced = false;
+    for (const menuEl of menus) {
+      let nativeItems = Array.from(menuEl.querySelectorAll('[role="menuitem"], button')).filter(
+        (el) => el.getAttribute('data-aw-owned') !== '1'
+      );
+      if (nativeItems.length < 2) {
+        nativeItems = Array.from(menuEl.children).filter((el) => el.getAttribute?.('data-aw-owned') !== '1');
+      }
+      const nativeTexts = nativeItems.map((el) => String(el.textContent || el.getAttribute('aria-label') || '').trim());
+      if (nativeTexts.some((txt) => NATIVE_CLOSE_ALL_ITEM_RE.test(txt))) {
+        menuEl.querySelector('[data-aw-role="close-all-tabs-menu-item"]')?.remove();
+        continue;
+      }
+      const preferEnglish = nativeTexts.length > 0 && !/[\u4e00-\u9fff]/.test(nativeTexts.join(' '));
+      const labelText = preferEnglish ? 'Close All Tabs' : '关闭全部标签页';
+      let item = menuEl.querySelector('[data-aw-role="close-all-tabs-menu-item"]');
+      if (item) {
+        const lbl = item.querySelector('.aw-host-menuitem-label');
+        if (lbl) lbl.textContent = labelText;
+        enhanced = true;
+        continue;
+      }
+      item = markOwned(D.createElement('button'));
+      item.type = 'button';
+      item.className = 'aw-host-menuitem';
+      item.setAttribute('data-aw-role', 'close-all-tabs-menu-item');
+      item.setAttribute('data-aw-tone', 'danger');
+      item.setAttribute('role', 'menuitem');
+      item.tabIndex = 0;
+      const hkLabel = settings.closeAllTabsHotkey && S?.formatHotkeyLabel
+        ? S.formatHotkeyLabel(settings.closeAllTabsHotkey, { compact: true })
+        : (settings.closeAllTabsHotkey || '');
+      item.innerHTML = `${S.ICONS.closeAllTabs || S.ICONS.close}<span class="aw-host-menuitem-label">${S?.esc ? S.esc(labelText) : labelText}</span>${
+        hkLabel ? `<span class="aw-ctx-kbd">${S?.esc ? S.esc(hkLabel) : hkLabel}</span>` : ''
+      }`;
+      item.addEventListener('mousedown', (ev) => ev.stopPropagation());
+      item.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        dismissNativeOverflowMenu(menuEl, null);
+        closeNativeTabsBatch('all');
+      });
+      menuEl.appendChild(item);
+      enhanced = true;
+    }
+    return enhanced;
+  }
+
+  function extractNativeTabTargetFromEvent(rawEl) {
+    const el = rawEl && rawEl.nodeType === 1 ? rawEl : rawEl?.parentElement;
+    if (!el || el.closest?.('[data-aw-owned="1"]')) return null;
+    const tabEl = el.closest?.('.agy-aux-tab');
+    if (!tabEl || !isInsideNativeTabBar(tabEl)) return null;
+    const { browserCtx, reduxStore } = discoverHostBridge();
+    const { pane } = getPaneSlice(reduxStore, browserCtx);
+    const tabs = Array.isArray(pane?.tabs) ? pane.tabs : [];
+    if (!tabs.length) return null;
+
+    let tab = null;
+    const meta = readTabMetaFromElement(tabEl);
+    if (meta?.id) {
+      tab = tabs.find((t) => t.id === meta.id) || null;
+    }
+    if (!tab && meta) {
+      const mUri = extractUriFromTab(meta);
+      const mKey = mUri ? normKey(uriToPath(mUri)) : '';
+      if (mKey) {
+        tab = tabs.find((t) => {
+          const u = extractUriFromTab(t);
+          return u && normKey(uriToPath(u)) === mKey;
+        }) || null;
+      }
+    }
+    if (!tab) {
+      const attrId = tabEl.getAttribute('data-tab-id') || tabEl.getAttribute('data-id') || '';
+      if (attrId) tab = tabs.find((t) => t.id === attrId) || null;
+    }
+    if (!tab) {
+      const tabBar = getNativeTabBar(getRightPaneColumn());
+      const tabEls = tabBar ? Array.from(tabBar.querySelectorAll('.agy-aux-tab')) : [];
+      const domIdx = tabEls.indexOf(tabEl);
+      if (domIdx >= 0 && domIdx < tabs.length) tab = tabs[domIdx];
+    }
+    if (!tab) return null;
+
+    const tabIndex = tabs.findIndex((t) => t.id === tab.id);
+    const uri = extractUriFromTab(tab);
+    const filePath = uri ? uriToPath(uri).replace(/[\\/]+$/, '') : '';
+    const isDirectory = Boolean(tab?.content?.type === 'directoryView' || (uri && /[\\/]$/.test(uri)));
+    const domLabel = String(tabEl.textContent || '').replace(/[×✕]\s*$/, '').trim();
+    const title = (filePath ? baseName(filePath) : '') || tab.title || tab.label || domLabel || '当前标签';
+    return {
+      tab,
+      tabEl,
+      tabId: tab.id,
+      tabIndex,
+      totalTabs: tabs.length,
+      leftCount: Math.max(0, tabIndex),
+      rightCount: Math.max(0, tabs.length - 1 - tabIndex),
+      otherCount: Math.max(0, tabs.length - 1),
+      filePath,
+      isDirectory,
+      title,
+      pane,
+    };
+  }
+
+  function openTabCleanupMenu(anchorRect, { keepTree = false } = {}) {
+    if (!W.AnchorWheelEntityActions?.openActionMenu) return false;
+    if (!keepTree) closeAllNavigators();
+    closePopover();
+    const summary = getTabCleanupSummary();
+    if (summary.totalTabs <= 0) {
+      showToast('当前没有已打开的标签页');
+      return false;
+    }
+    const hkLabel = settings.closeAllTabsHotkey && S?.formatHotkeyLabel
+      ? S.formatHotkeyLabel(settings.closeAllTabsHotkey, { compact: true })
+      : (settings.closeAllTabsHotkey || '');
+    const items = [
+      {
+        tabAct: 'close-all',
+        icon: S.ICONS.closeAllTabs || S.ICONS.close,
+        label: '关闭全部标签页',
+        tone: 'danger',
+        kbd: hkLabel || `共 ${summary.totalTabs} 页`,
+        onClick: () => closeNativeTabsBatch('all'),
+      },
+      {
+        tabAct: 'close-others',
+        icon: S.ICONS.closeOtherTabs || S.ICONS.close,
+        label: '关闭其他标签页',
+        disabled: summary.totalTabs <= 1,
+        kbd: summary.totalTabs > 1 ? String(summary.totalTabs - 1) : '',
+        onClick: () => closeNativeTabsBatch('others'),
+      },
+    ];
+    if (summary.anchorOpenCount > 0 && summary.nonAnchorCount > 0) {
+      items.push({
+        tabAct: 'keep-anchors',
+        icon: S.ICONS.anchor,
+        label: '保留母页，关闭其余标签',
+        tone: 'accent',
+        kbd: `关 ${summary.nonAnchorCount}`,
+        onClick: () => closeNativeTabsBatch('keep_anchors'),
+      });
+    }
+    const liveRep = readReportPane();
+    const activeReport = activeFilePath && !activeIsDirectory ? reportForPath(liveRep, activeFilePath) : null;
+    if (activeReport && activeReport.children.size > 0) {
+      items.push({
+        tabAct: 'close-report-children',
+        icon: S.ICONS.tree,
+        label: '关闭从此页打开的子标签',
+        kbd: String(activeReport.children.size),
+        onClick: () => closeReportChildren(activeReport),
+      });
+    }
+    if (summary.hasUnsavedEditor) {
+      items.push({ sep: true });
+      items.push({
+        tabAct: 'unsaved-guard-hint',
+        icon: W.AnchorWheelEditor?.EDITOR_ICONS?.edit || S.ICONS.file,
+        label: '未保存编辑将自动跳过保护',
+        disabled: true,
+      });
+    }
+    if (!keepTree) activePopoverName = 'tab-cleanup-menu';
+    W.AnchorWheelEntityActions.openActionMenu({
+      doc: D,
+      anchorRect,
+      alignRight: true,
+      roleAttr: 'tab-cleanup-menu',
+      headerIconHtml: S.ICONS.cleanTabs || S.ICONS.closeAllTabs,
+      headerText: '批量清理标签页',
+      headerBadge: `共 ${summary.totalTabs} 页`,
+      items,
+      theme: getTheme(),
+      onClose: () => {
+        if (!keepTree && activePopoverName === 'tab-cleanup-menu') activePopoverName = '';
+      },
+    });
+    return true;
+  }
+
+  function openTabContextMenu(tabInfo, x, y) {
+    if (!tabInfo || !W.AnchorWheelEntityActions?.openActionMenu) return false;
+    closeAllNavigators();
+    closePopover();
+    activePopoverName = 'tab-ctx-menu';
+    const summary = getTabCleanupSummary(tabInfo.pane);
+    const hkLabel = settings.closeAllTabsHotkey && S?.formatHotkeyLabel
+      ? S.formatHotkeyLabel(settings.closeAllTabsHotkey, { compact: true })
+      : (settings.closeAllTabsHotkey || '');
+
+    const items = [
+      {
+        tabAct: 'close-one',
+        icon: S.ICONS.close,
+        label: '关闭当前标签',
+        onClick: () => closeNativeTabsBatch('one', { anchorTabId: tabInfo.tabId }),
+      },
+      {
+        tabAct: 'close-others',
+        icon: S.ICONS.closeOtherTabs || S.ICONS.close,
+        label: '关闭其他标签页',
+        disabled: tabInfo.otherCount <= 0,
+        kbd: tabInfo.otherCount > 0 ? String(tabInfo.otherCount) : '',
+        onClick: () => closeNativeTabsBatch('others', { anchorTabId: tabInfo.tabId }),
+      },
+      {
+        tabAct: 'close-left',
+        icon: S.ICONS.closeLeftTabs || S.ICONS.close,
+        label: '关闭左侧标签页',
+        disabled: tabInfo.leftCount <= 0,
+        kbd: tabInfo.leftCount > 0 ? String(tabInfo.leftCount) : '',
+        onClick: () => closeNativeTabsBatch('left', { anchorTabId: tabInfo.tabId }),
+      },
+      {
+        tabAct: 'close-right',
+        icon: S.ICONS.closeRightTabs || S.ICONS.close,
+        label: '关闭右侧标签页',
+        disabled: tabInfo.rightCount <= 0,
+        kbd: tabInfo.rightCount > 0 ? String(tabInfo.rightCount) : '',
+        onClick: () => closeNativeTabsBatch('right', { anchorTabId: tabInfo.tabId }),
+      },
+      { sep: true },
+      {
+        tabAct: 'close-all',
+        icon: S.ICONS.closeAllTabs || S.ICONS.close,
+        label: '关闭全部标签页',
+        tone: 'danger',
+        kbd: hkLabel || `共 ${tabInfo.totalTabs} 页`,
+        onClick: () => closeNativeTabsBatch('all'),
+      },
+    ];
+
+    if (summary.anchorOpenCount > 0 && summary.nonAnchorCount > 0) {
+      items.push({
+        tabAct: 'keep-anchors',
+        icon: S.ICONS.anchor,
+        label: '保留母页，关闭其余标签',
+        tone: 'accent',
+        kbd: `关 ${summary.nonAnchorCount}`,
+        onClick: () => closeNativeTabsBatch('keep_anchors'),
+      });
+    }
+
+    const liveRep = readReportPane();
+    const tabReport = tabInfo.filePath && !tabInfo.isDirectory ? reportForPath(liveRep, tabInfo.filePath) : null;
+    if (tabReport && tabReport.children.size > 0) {
+      items.push({
+        tabAct: 'close-report-children',
+        icon: S.ICONS.tree,
+        label: '关闭从此页打开的子标签',
+        kbd: String(tabReport.children.size),
+        onClick: () => closeReportChildren(tabReport),
+      });
+    }
+
+    const canLocalAct = Boolean(
+      tabInfo.filePath &&
+      isLocalAbsolutePath(tabInfo.filePath) &&
+      !W.AnchorWheelEntityActions?.isBlockedSensitivePath?.(tabInfo.filePath)
+    );
+    if (canLocalAct) {
+      const tabRole = findGroupRole(tabInfo.filePath);
+      const canPinTab = Boolean(
+        (tabInfo.isDirectory || /\.(?:md|mdx|markdown|txt)$/i.test(tabInfo.filePath)) &&
+        (!tabRole || tabRole.role !== 'anchor')
+      );
+      const canUnpinTab = Boolean(tabRole && tabRole.role === 'anchor');
+      const expLabels = getSystemExplorerLabels({ preferEnglish: false });
+      items.push({ sep: true });
+      if (canPinTab) {
+        items.push({
+          tabAct: 'pin-anchor',
+          icon: S.ICONS.anchor,
+          label: '设为母页',
+          onClick: async () => {
+            const res = await callRpc('sessionOp', {
+              op: 'pinAnchor',
+              path: tabInfo.filePath,
+              title: baseName(tabInfo.filePath),
+              isDirectory: tabInfo.isDirectory,
+            });
+            if (res.ok && res.session) session = res.session;
+            applyNonDestructiveTabFolding();
+            renderStrip();
+            showToast(`已设「${baseName(tabInfo.filePath)}」为优先母页`);
+          },
+        });
+      } else if (canUnpinTab) {
+        items.push({
+          tabAct: 'unpin-anchor',
+          icon: S.ICONS.anchor,
+          label: '解绑母页',
+          onClick: async () => {
+            if (!tabRole?.group?.id) return;
+            const res = await callRpc('sessionOp', { op: 'unpinGroup', groupId: tabRole.group.id });
+            if (res.ok && res.session) session = res.session;
+            applyNonDestructiveTabFolding();
+            renderStrip();
+            showToast(`已解绑母页「${baseName(tabInfo.filePath)}」`);
+          },
+        });
+      }
+      items.push({
+        tabAct: 'reveal',
+        icon: S.ICONS.folderOpen,
+        label: tabInfo.isDirectory ? expLabels.openDir : expLabels.revealFile,
+        onClick: () => void revealPathInExplorer(tabInfo.filePath, { isDirectory: tabInfo.isDirectory }),
+      });
+      items.push({
+        tabAct: 'copy-path',
+        icon: S.ICONS.copy,
+        label: expLabels.copyPath,
+        onClick: () => void copyPathToClipboard(tabInfo.filePath, tabInfo.title),
+      });
+    }
+
+    const headerIconHtml = tabInfo.filePath
+      ? S.pickIconForItem({ path: tabInfo.filePath, isDirectory: tabInfo.isDirectory })
+      : S.ICONS.file;
+    W.AnchorWheelEntityActions.openActionMenu({
+      doc: D,
+      x,
+      y,
+      roleAttr: 'tab-ctx-menu',
+      headerIconHtml,
+      headerText: tabInfo.title,
+      headerTitle: tabInfo.filePath || tabInfo.title,
+      headerBadge: `${tabInfo.tabIndex + 1} / ${tabInfo.totalTabs}`,
+      items,
+      theme: getTheme(),
+      onClose: () => {
+        if (activePopoverName === 'tab-ctx-menu') activePopoverName = '';
+      },
+    });
+    return true;
+  }
+
   function scheduleOverflowMenuEnhance({ retries = false } = {}) {
     if (destroyed) return;
     if (!menuEnhanceRaf) {
       menuEnhanceRaf = requestAnimationFrame(() => {
         menuEnhanceRaf = 0;
         enhanceNativeOverflowMenus();
+        enhanceNativeTabContextMenus();
       });
     }
     if (retries) {
-      for (const delay of [35, 110]) {
+      for (const delay of [35, 110, 240]) {
         const tid = setTimeout(() => {
           menuEnhanceTimers = menuEnhanceTimers.filter((x) => x !== tid);
           enhanceNativeOverflowMenus();
+          enhanceNativeTabContextMenus();
         }, delay);
         menuEnhanceTimers.push(tid);
       }
@@ -3621,6 +4453,16 @@
 
   function closeEditorOverlay({ restoreSiblings = true } = {}) {
     editorRenderSeq++;
+    // A detached draft can no longer prove it is safe to close in the background.
+    if (editorOverlayVisible && !editorInstance?.canCloseSafely?.(activeFilePath)) {
+      for (const scope of reportPanes.values()) {
+        for (const report of scope.reports.values()) {
+          for (const child of report.children.values()) {
+            if (isSameFilePath(uriToPath(child.uri), activeFilePath)) child.exclusive = false;
+          }
+        }
+      }
+    }
     try { editorInstance?.destroy?.(); } catch {}
     editorInstance = null;
     const existing = D.getElementById(EDITOR_OVERLAY_ID);
@@ -5147,6 +5989,7 @@
         pill.removeAttribute('data-dragover');
         if (dragPayload?.path) {
           const dropped = dragPayload;
+          const dropSource = reportForPath(readReportPane(), activeFilePath);
           dragPayload = null;
           const res = await callRpc('sessionOp', {
             op: 'adoptChild',
@@ -5158,7 +6001,7 @@
           });
           if (res.ok && res.session) session = res.session;
           if (res.evicted?.length) closeNativeTabsByKeys(res.evicted.map((x) => x.path));
-          openPathInNativeTab(dropped.path, { lineStart: dropped.lineStart, isDirectory: Boolean(dropped.isDirectory) });
+          openPathInNativeTab(dropped.path, { sourceReport: dropSource, lineStart: dropped.lineStart, isDirectory: Boolean(dropped.isDirectory) });
           await refreshState();
         }
       });
@@ -5314,6 +6157,31 @@
           dividerBefore: items.length > 0,
           onSelect: () => openFileFinderModal(),
         });
+        const narrowTabSummary = getTabCleanupSummary();
+        if (narrowTabSummary.totalTabs > 0) {
+          const hkCloseAll = settings.closeAllTabsHotkey && S?.formatHotkeyLabel
+            ? S.formatHotkeyLabel(settings.closeAllTabsHotkey, { compact: true })
+            : (settings.closeAllTabsHotkey || '');
+          items.push({
+            id: 'close-all-tabs',
+            label: '关闭全部标签页',
+            icon: S.ICONS.closeAllTabs || S.ICONS.close,
+            tone: 'danger',
+            hint: hkCloseAll || `共 ${narrowTabSummary.totalTabs} 页`,
+            dividerBefore: true,
+            onSelect: () => closeNativeTabsBatch('all'),
+          });
+          if (narrowTabSummary.anchorOpenCount > 0 && narrowTabSummary.nonAnchorCount > 0) {
+            items.push({
+              id: 'keep-anchors-close-rest',
+              label: '保留母页，关闭其余标签',
+              icon: S.ICONS.anchor,
+              tone: 'accent',
+              hint: `关 ${narrowTabSummary.nonAnchorCount}`,
+              onSelect: () => closeNativeTabsBatch('keep_anchors'),
+            });
+          }
+        }
         if (hasUpdateNotice) {
           items.push({
             id: 'update',
@@ -5354,6 +6222,9 @@
           ? `层级导览 (按住 ${hkDisplay} 呼出、松开确认)`
           : `常驻层级导览 (按 ${hkDisplay} 呼出与关闭)`;
         treeBtn.innerHTML = `${S.ICONS.tree}<span class="aw-strip-compact-hide">层级</span>`;
+        treeBtn.addEventListener('mousedown', e => {
+          if (editorOverlayVisible) e.preventDefault();
+        });
         treeBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           triggerTabNavigator();
@@ -5419,6 +6290,30 @@
         strip.appendChild(updPill);
       }
 
+      const stripTabSummary = getTabCleanupSummary();
+      const showStripCleanupBtn =
+        stripTier === 'full' ? stripTabSummary.totalTabs >= 1 : stripTabSummary.totalTabs >= 2;
+      if (showStripCleanupBtn) {
+        const cleanBtn = markOwned(D.createElement('button'));
+        cleanBtn.className = 'aw-tray-btn';
+        cleanBtn.setAttribute('data-aw-role', 'tab-cleanup-btn');
+        cleanBtn.setAttribute('aria-label', '批量关闭标签页');
+        cleanBtn.title = `批量关闭标签页（当前已开 ${stripTabSummary.totalTabs} 个 · 支持清空全部 / 保留母页）`;
+        cleanBtn.innerHTML = S.ICONS.cleanTabs || S.ICONS.closeAllTabs || S.ICONS.close;
+        cleanBtn.addEventListener('mousedown', (e) => {
+          if (editorOverlayVisible) e.preventDefault();
+        });
+        cleanBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (D.querySelector('[data-aw-role="tab-cleanup-menu"]')) {
+            W.AnchorWheelEntityActions?.closeMenu?.();
+            return;
+          }
+          openTabCleanupMenu(cleanBtn.getBoundingClientRect());
+        });
+        strip.appendChild(cleanBtn);
+      }
+
       const finderBtn = markOwned(D.createElement('button'));
       finderBtn.className = 'aw-tray-btn';
       finderBtn.setAttribute('data-aw-role', 'file-finder-btn');
@@ -5454,6 +6349,7 @@
     const curCid = resolveConversationId();
     const switchedConv = Boolean(lastConversationId && curCid !== lastConversationId);
     if (switchedConv) {
+      reportPanes.clear();
       // Isolate session state cleanly when user switches Antigravity conversations
       if (editorInstance?.isDirty?.()) void editorInstance.flushIfValid?.();
       closeEditorOverlay({ restoreSiblings: true });
@@ -5567,6 +6463,13 @@
       }
     }
 
+    // Background tab changes must not replace a mounted or loading editor.
+    if (editorOverlayVisible && !changedFile) {
+      renderStrip();
+      applyNonDestructiveTabFolding();
+      await refreshPersistentNavigatorIfOpen();
+      return;
+    }
     const activeDocMeta = getActiveRichDocMeta();
     // Fast-path: when user configured media to always open in plugin preview (or explicitly forced it),
     // mount & start `prepareVideo`/`prepareMedia` IMMEDIATELY in parallel with backlinks & navContext
@@ -5915,9 +6818,13 @@
   }
 
   async function handleLinkActivation(meta, { background = false } = {}) {
-    const openerPath = activeFilePath;
-    const openerIsDir = activeIsDirectory;
-    const openerTitle = (!openerIsDir && activeFileLinks.title) || baseName(openerPath);
+    const live = readReportPane();
+    const current = reportForPath(live, activeFilePath);
+    const activeReport = current && current.id === live.pane.activeTabId ? current : null;
+    const sourceReport = meta.skipLineage ? null : (meta.sourceReport === undefined ? activeReport : meta.sourceReport);
+    const openerPath = sourceReport?.path || activeFilePath;
+    const openerIsDir = !sourceReport && activeIsDirectory;
+    const openerTitle = (!openerIsDir && isSameFilePath(openerPath, activeFilePath) && activeFileLinks.title) || baseName(openerPath);
     const targetIsDir = inferKnownDirectoryFlag(meta?.path, Boolean(meta?.isDirectory));
     await pushCurrentScroll();
 
@@ -5943,7 +6850,7 @@
     const role = findGroupRole(openerPath);
     if (role) {
       targetGroupId = role.group.id;
-    } else if (settings.autoAnchorSummaryMd && openerPath && !openerIsDir && /\.(md|mdx|markdown)$/i.test(openerPath) && (activeFileLinks.outlinks?.length || 0) >= 3) {
+    } else if (settings.autoAnchorSummaryMd && isSameFilePath(openerPath, activeFilePath) && openerPath && !openerIsDir && /\.(md|mdx|markdown)$/i.test(openerPath) && (activeFileLinks.outlinks?.length || 0) >= 3) {
       const pinRes = await callRpc('sessionOp', { op: 'pinAnchor', path: openerPath, title: openerTitle, isDirectory: false });
       if (pinRes.ok && pinRes.session) {
         session = pinRes.session;
@@ -5972,6 +6879,7 @@
     }
 
     openPathInNativeTab(meta.path, {
+      sourceReport,
       background,
       lineStart: meta.lineStart,
       isDirectory: targetIsDir,
@@ -6182,13 +7090,26 @@
       cancelPendingHold();
     }
     // Shift + Right-click acts as an explicit escape hatch to always open the host's native context menu
-    if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
+    if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+      if (ev.target?.closest?.('.agy-aux-tab')) {
+        scheduleOverflowMenuEnhance({ retries: true });
+      }
+      return;
+    }
     const selCtx = extractRightSelectionContext(ev.target);
     if (selCtx) {
       ev.preventDefault();
       ev.stopPropagation();
       ev.stopImmediatePropagation();
       openRightSelectionContextMenu(selCtx, ev.clientX, ev.clientY);
+      return;
+    }
+    const tabTarget = extractNativeTabTargetFromEvent(ev.target);
+    if (tabTarget) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      openTabContextMenu(tabTarget, ev.clientX, ev.clientY);
       return;
     }
     const ctxTarget = extractContextTargetFromEvent(ev.target);
@@ -6464,6 +7385,13 @@
     return false;
   }
 
+  function matchesCloseAllTabsHotkey(ev) {
+    const hk = typeof settings.closeAllTabsHotkey === 'string' ? settings.closeAllTabsHotkey.trim() : '';
+    if (!hk) return false;
+    if (S?.matchesHotkeyEvent) return S.matchesHotkeyEvent(ev, hk);
+    return false;
+  }
+
   function onCaptureKeyDown(ev) {
     if (destroyed) return;
     if (ev.key === 'Escape') {
@@ -6482,6 +7410,19 @@
       scheduleOverflowMenuEnhance({ retries: true });
     }
     if (isEditableElement(ev.target)) return;
+
+    if (!isVideoFullscreenActive() && matchesCloseAllTabsHotkey(ev)) {
+      const col = getRightPaneColumn();
+      const colRect = col ? col.getBoundingClientRect() : null;
+      if (col && colRect && colRect.width > 80) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        if (ev.repeat) return;
+        closeNativeTabsBatch('all');
+        return;
+      }
+    }
 
     if (!isVideoFullscreenActive() && matchesTabHotkey(ev)) {
       const col = getRightPaneColumn();
@@ -6549,6 +7490,7 @@
         storeUnsubscribe = reduxStore.subscribe(() => {
           if (destroyed) return;
           const { pane } = getPaneSlice(reduxStore, browserCtx);
+          if (reportPanes.size) readReportPane();
           if (
             settings.preventPreviewTabOverwrite !== false &&
             !promotingPreviewTabs &&
@@ -6605,7 +7547,11 @@
         if (!m.addedNodes || !m.addedNodes.length) continue;
         for (const node of m.addedNodes) {
           if (node.nodeType !== 1 || node.getAttribute?.('data-aw-owned') === '1') continue;
-          if (node.matches?.('[role="menu"]') || node.querySelector?.('[role="menu"]')) {
+          if (
+            node.matches?.('[role="menu"]') ||
+            node.querySelector?.('[role="menu"]') ||
+            (node.textContent && /(?:Close Other Tabs|Close Tabs to the (?:Left|Right)|关闭其他标签|关闭(?:左侧|右侧)标签)/i.test(node.textContent))
+          ) {
             scheduleOverflowMenuEnhance({ retries: false });
             break;
           }
@@ -6704,6 +7650,7 @@
         mainChatLayoutWheelEnabled: Boolean(settings.mainChatLayoutWheelEnabled),
         mainChatLayoutSlots: settings.mainChatLayoutSlots || null,
         tabCustomHotkey: settings.tabCustomHotkey || 'Tab',
+        closeAllTabsHotkey: settings.closeAllTabsHotkey || '',
         tabTriggerAction: settings.tabTriggerAction || 'toggle',
         updateShouldNotify: updState.shouldNotify,
         updateIgnored: updState.isIgnored,

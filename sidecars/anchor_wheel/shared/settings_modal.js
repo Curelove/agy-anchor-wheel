@@ -1105,9 +1105,12 @@
     let editingRules = [];
     let currentCallbacks = null;
     let isRecordingHotkey = false;
+    let isRecordingCloseAllHotkey = false;
     let isRecordingMediaHotkey = false;
     let hotkeyFeedback = '';
     let hotkeyFeedbackTimer = null;
+    let closeAllHotkeyFeedback = '';
+    let closeAllHotkeyFeedbackTimer = null;
     let mediaHotkeyFeedback = '';
     let mediaHotkeyFeedbackTimer = null;
     let presetFeedback = '';
@@ -1211,11 +1214,35 @@
       }
     }
 
+    function clearCloseAllHotkeyFeedback() {
+      clearTimeout(closeAllHotkeyFeedbackTimer);
+      closeAllHotkeyFeedbackTimer = null;
+      closeAllHotkeyFeedback = '';
+    }
+
+    function setCloseAllHotkeyFeedback(msg, modalEl) {
+      clearTimeout(closeAllHotkeyFeedbackTimer);
+      closeAllHotkeyFeedback = msg;
+      updateLiveGuides(modalEl);
+      if (msg) {
+        closeAllHotkeyFeedbackTimer = setTimeout(() => {
+          closeAllHotkeyFeedback = '';
+          closeAllHotkeyFeedbackTimer = null;
+          if (backdropEl) updateLiveGuides(backdropEl.querySelector('.aw-settings-modal'));
+        }, 2600);
+      }
+    }
+
     function stopHotkeyRecording(modalEl) {
       let changed = false;
       if (isRecordingHotkey) {
         isRecordingHotkey = false;
         clearHotkeyFeedback();
+        changed = true;
+      }
+      if (isRecordingCloseAllHotkey) {
+        isRecordingCloseAllHotkey = false;
+        clearCloseAllHotkeyFeedback();
         changed = true;
       }
       if (isRecordingMediaHotkey || recordingMediaKeyTarget) {
@@ -1264,12 +1291,14 @@
 
     function close() {
       clearHotkeyFeedback();
+      clearCloseAllHotkeyFeedback();
       clearTimeout(mediaHotkeyFeedbackTimer);
       mediaHotkeyFeedbackTimer = null;
       mediaHotkeyFeedback = '';
       clearPresetFeedback();
       clearFfmpegPoll();
       isRecordingHotkey = false;
+      isRecordingCloseAllHotkey = false;
       isRecordingMediaHotkey = false;
       recordingMediaKeyTarget = '';
       closeAllCustomSelects();
@@ -1332,6 +1361,32 @@
             : '该按键暂不支持绑定（支持空格键 Space、方向键、字母键、功能键或组合键）',
           modalEl
         );
+        return;
+      }
+      if (isRecordingCloseAllHotkey) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        const res = S.eventToHotkeyString ? S.eventToHotkeyString(ev) : { ok: false, reason: 'unsupported' };
+        if (res.ok && res.hotkey) {
+          isRecordingCloseAllHotkey = false;
+          clearCloseAllHotkeyFeedback();
+          if (draft) draft.closeAllTabsHotkey = res.hotkey;
+          updateLiveGuides(modalEl);
+          return;
+        }
+        if (res.reason === 'cancel') {
+          stopHotkeyRecording(modalEl);
+          return;
+        }
+        if (res.reason === 'modifier_only') {
+          return;
+        }
+        if (res.reason === 'need_modifier') {
+          setCloseAllHotkeyFeedback('请搭配 Alt / Ctrl / Shift 组合键（如 Alt+Shift+W），避免打字误关全部标签', modalEl);
+          return;
+        }
+        setCloseAllHotkeyFeedback('该按键暂不支持绑定，请换用组合键或功能键', modalEl);
         return;
       }
       if (isRecordingHotkey) {
@@ -1643,6 +1698,34 @@
         } else {
           hkSub.textContent = '点击右侧键帽直接按键录入（支持 Tab / ` / F1-F12 或修饰组合键）';
           hkSub.removeAttribute('data-tone');
+        }
+      }
+
+      const closeAllRaw = typeof draft.closeAllTabsHotkey === 'string' ? draft.closeAllTabsHotkey.trim() : '';
+      const closeAllDisp = closeAllRaw ? (S.formatHotkeyLabel ? S.formatHotkeyLabel(closeAllRaw) : closeAllRaw) : '未绑定';
+      const closeAllRec = modalEl.querySelector('#aw-sm-closeall-rec');
+      if (closeAllRec) {
+        closeAllRec.setAttribute('data-recording', isRecordingCloseAllHotkey ? '1' : '0');
+        closeAllRec.textContent = isRecordingCloseAllHotkey ? '请按下组合键…' : closeAllDisp;
+      }
+      const closeAllClear = modalEl.querySelector('#aw-sm-closeall-clear');
+      if (closeAllClear) {
+        closeAllClear.hidden = !closeAllRaw || isRecordingCloseAllHotkey;
+      }
+      const closeAllSub = modalEl.querySelector('#aw-sm-closeall-sub');
+      if (closeAllSub) {
+        if (closeAllHotkeyFeedback) {
+          closeAllSub.textContent = closeAllHotkeyFeedback;
+          closeAllSub.setAttribute('data-tone', 'warn');
+        } else if (isRecordingCloseAllHotkey) {
+          closeAllSub.textContent = '直接按下目标组合键即可录入（建议 Alt+Shift+W），按 Esc 取消';
+          closeAllSub.setAttribute('data-tone', 'accent');
+        } else if (closeAllRaw) {
+          closeAllSub.textContent = `按 ${closeAllDisp} 一键关闭右侧全部标签页（存在未保存的就地编辑时自动跳过保护）`;
+          closeAllSub.removeAttribute('data-tone');
+        } else {
+          closeAllSub.textContent = '可选：为「关闭全部标签页」绑定快捷键（右键标签页或点伴随条清理按钮随时可用）';
+          closeAllSub.removeAttribute('data-tone');
         }
       }
 
@@ -3494,6 +3577,16 @@
               <div class="aw-form-label"><strong>点击对话文件时不覆盖当前标签页</strong><span>自动保留右侧栏临时预览标签，连续打开多个文件时逐个并列打开</span></div>
               <input type="checkbox" id="aw-sm-preserve-tabs" ${s.preventPreviewTabOverwrite !== false ? 'checked' : ''} />
             </div>
+            <div class="aw-form-row" id="aw-sm-row-closeall-key">
+              <div class="aw-form-label">
+                <strong>一键关闭全部标签页快捷键</strong>
+                <span id="aw-sm-closeall-sub">可选：为「关闭全部标签页」绑定快捷键（右键标签页或点伴随条清理按钮随时可用）</span>
+              </div>
+              <div class="aw-hotkey-ctrl">
+                <button type="button" id="aw-sm-closeall-rec" class="aw-hotkey-btn" data-recording="0" title="点击后直接按下组合键，Esc 取消">${S.esc(s.closeAllTabsHotkey ? (S.formatHotkeyLabel ? S.formatHotkeyLabel(s.closeAllTabsHotkey) : s.closeAllTabsHotkey) : '未绑定')}</button>
+                <button type="button" id="aw-sm-closeall-clear" class="aw-hotkey-reset" title="清除快捷键绑定" ${s.closeAllTabsHotkey ? '' : 'hidden'}>清除</button>
+              </div>
+            </div>
             <details class="aw-settings-fold" id="aw-sm-storage-adv-fold" ${storageAdvExpanded ? 'open' : ''}>
               <summary>子文件上限、母页识别与额外扫描目录（进阶）</summary>
               <div class="aw-settings-fold-body">
@@ -3704,6 +3797,7 @@
         if (isRecordingHotkey) {
           stopHotkeyRecording(modal);
         } else {
+          stopHotkeyRecording(modal);
           clearHotkeyFeedback();
           isRecordingHotkey = true;
           updateLiveGuides(modal);
@@ -3715,6 +3809,26 @@
         stopHotkeyRecording(modal);
         if (draft) draft.tabCustomHotkey = 'Tab';
         focusChannel = 'tab';
+        updateLiveGuides(modal);
+      });
+
+      modal.querySelector('#aw-sm-closeall-rec')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        syncDraftFromDom(modal);
+        if (isRecordingCloseAllHotkey) {
+          stopHotkeyRecording(modal);
+        } else {
+          stopHotkeyRecording(modal);
+          clearCloseAllHotkeyFeedback();
+          isRecordingCloseAllHotkey = true;
+          updateLiveGuides(modal);
+        }
+      });
+
+      modal.querySelector('#aw-sm-closeall-clear')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        stopHotkeyRecording(modal);
+        if (draft) draft.closeAllTabsHotkey = '';
         updateLiveGuides(modal);
       });
 
@@ -4170,9 +4284,11 @@
       currentUpdateApplyState = updateInfo?.applyState || null;
       savedAnnotSummary = null;
       isRecordingHotkey = false;
+      isRecordingCloseAllHotkey = false;
       isRecordingMediaHotkey = false;
       recordingMediaKeyTarget = '';
       clearHotkeyFeedback();
+      clearCloseAllHotkeyFeedback();
       clearPresetFeedback();
       initialSavedTheme = settings?.theme || options.theme || 'auto';
       const sanitizedRules = S.sanitizeRulesClient(settings?.categoryRules).map((r) => ({ ...r, extensions: [...r.extensions] }));
@@ -4184,6 +4300,7 @@
       const soundwaveByTheme = normalizeDraftSoundwaveByTheme(settings, doc.defaultView);
       draft = {
         ...settings,
+        closeAllTabsHotkey: typeof settings?.closeAllTabsHotkey === 'string' ? settings.closeAllTabsHotkey : '',
         explicitThemePanelScope: settings?.explicitThemePanelScope === 'full_panel' ? 'full_panel' : 'controls_only',
         videoWheelZoomEnabled: settings?.videoWheelZoomEnabled !== false,
         videoFullscreenStripSide: normalizeFsSideValue(settings?.videoFullscreenStripSide, settings?.videoFullscreenControlMode),
@@ -4277,7 +4394,7 @@
       modal.className = 'aw-settings-modal';
       modal.addEventListener('click', (e) => {
         e.stopPropagation();
-        if ((isRecordingHotkey || isRecordingMediaHotkey || recordingMediaKeyTarget) && !e.target?.closest?.('.aw-hotkey-btn')) {
+        if ((isRecordingHotkey || isRecordingCloseAllHotkey || isRecordingMediaHotkey || recordingMediaKeyTarget) && !e.target?.closest?.('.aw-hotkey-btn')) {
           stopHotkeyRecording(modal);
         }
       });

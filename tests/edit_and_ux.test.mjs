@@ -363,6 +363,8 @@ test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu 
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(profileDir, { recursive: true });
 
+  const reportPath = path.join(wsDir, 'report.md');
+  fs.writeFileSync(reportPath, '[settings](settings_demo.json)', 'utf8');
   const jsonPath = path.join(wsDir, 'settings_demo.json');
   fs.writeFileSync(jsonPath, '{\n  "title": "初始标题",\n  "enabled": true\n}\n', 'utf8');
   const jsonUri = pathToFileURL(jsonPath).href;
@@ -457,7 +459,8 @@ test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu 
             parentDirection: stateStore.getSettings().parentDirection,
             current: { path: jsonPath, key: jsonPath.toLowerCase(), title: 'settings_demo.json', isDirectory: false, children: [] },
             parent: null,
-            ancestors: [],
+            ancestors: req.path.endsWith('settings_demo.json')
+              ? [{ path: reportPath, title: 'report.md', siblings: [] }] : [],
             totalCurrentChildren: 2,
             categories: [
               { id: 'images', label: '图片', items: [{ path: path.join(wsDir, 'a.png'), title: 'a.png' }] },
@@ -488,11 +491,11 @@ test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu 
         sidePanelV2: {
           conversationPanes: {
             [cid]: {
-              activeTabId: 'file__' + fileUri,
+              activeTabId: 'report',
               tabs: [
                 {
-                  id: 'file__' + fileUri,
-                  content: { case: 'fileView', fileView: { fileUri } },
+                  id: 'report',
+                  content: { type: 'fileView', fileView: { fileUri: ${JSON.stringify(pathToFileURL(reportPath).href)} } },
                   isPreview: false,
                 },
               ],
@@ -508,7 +511,16 @@ test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu 
           storeListener = fn;
           return () => {};
         },
-        dispatch: () => {},
+        dispatch: ({ type, payload }) => {
+          const pane = storeState.sidePanelV2.conversationPanes[cid];
+          if (type === 'sidePanelV2/setContent') {
+            pane.tabs.push({ id: 'settings', content: payload.content });
+            pane.activeTabId = 'settings';
+            storeListener?.();
+          } else if (type === 'sidePanelV2/clearContent') {
+            window.unexpectedClose = payload.tabId;
+          }
+        },
         __notifyTest: () => storeListener?.(),
       };
       const browserCtx = {
@@ -583,6 +595,10 @@ test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu 
 
     await cdp.evalAsync(bundleCode);
     await new Promise((r) => setTimeout(r, 260));
+
+    // Open the temporary file through a report link so the real bundle owns its tab.
+    await cdp.evalAsync(`document.getElementById('file-link-chip').click()`);
+    await new Promise(r => setTimeout(r, 260));
 
     // 1. Verify official view remains default until user clicks 编辑
     const initialCheck = await cdp.evalAsync(`(() => ({
@@ -670,6 +686,24 @@ test('Mode 1 Headless Integration: in-sidebar editor, right-pane selection menu 
     assert.equal(selMenuCheck.locatedSlice, '"初始标题"');
 
     // 3. Test Editor: unclosed JSON pauses auto-save, closing JSON auto-saves, and "发给 AI 查看" sends diff to chat box!
+    const originalDisk = fs.readFileSync(jsonPath, 'utf8');
+    const pausedGuard = await cdp.evalAsync(`(async () => {
+      const ta = document.getElementById('aw-ed-ta');
+      ta.value = '{"paused":';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.focus();
+      const tree = () => document.querySelector('[data-aw-role="tree-btn"]');
+      tree().click();
+      await new Promise(r => setTimeout(r, 100));
+      document.querySelector('.aw-tree-row:not([data-current]) .aw-tree-close-children').click();
+      await new Promise(r => setTimeout(r, 750));
+      const message = document.getElementById('aw-native-toast').textContent;
+      tree().click();
+      return [ta.isConnected, ta.value, document.getElementById('aw-ed-status').dataset.state,
+        document.activeElement === ta, !window.unexpectedClose, message];
+    })()`);
+    assert.deepEqual(pausedGuard, [true, '{"paused":', 'paused', true, true, '已关闭 0 个，保留 1 个']);
+    assert.equal(fs.readFileSync(jsonPath, 'utf8'), originalDisk);
     const editorCheck = await cdp.evalAsync(`(async () => {
       const waitStatus = async (expected, timeoutMs = 3500) => {
         const deadline = Date.now() + timeoutMs;

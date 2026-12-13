@@ -36,6 +36,10 @@ export function readRepoMetadata(repoRoot = REPO_ROOT) {
   };
 }
 
+export function isPrereleaseVersion(raw) {
+  return /^v?\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/.test(String(raw || '').trim());
+}
+
 export function extractCompatTarget(compatibility = {}) {
   const range = String(compatibility?.testedRange || '').trim();
   const mRange = /([0-9]+\.[0-9]+\.[0-9A-Za-z._-]+)/.exec(range);
@@ -154,6 +158,7 @@ export function parseArgs(argv = []) {
     skipPackage: false,
     dryRun: false,
     draft: false,
+    prerelease: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -166,6 +171,8 @@ export function parseArgs(argv = []) {
     else if (a === '--skip-package') opts.skipPackage = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--draft') opts.draft = true;
+    else if (a === '--prerelease') opts.prerelease = true;
+    else if (a === '--stable') opts.prerelease = false;
   }
   return opts;
 }
@@ -256,8 +263,10 @@ function runReleaseCli() {
     }
   }
 
+  const isPrerelease = opts.prerelease !== null ? Boolean(opts.prerelease) : isPrereleaseVersion(tag);
+
   if (opts.dryRun) {
-    console.log(`[release:publish] DRY RUN OK for ${tag}`);
+    console.log(`[release:publish] DRY RUN OK for ${tag} (${isPrerelease ? 'prerelease' : 'stable'})`);
     console.log(`  Title : ${notes.title}`);
     console.log(`  Source: ${notes.source}`);
     for (const f of artifacts) console.log(`  Asset : ${path.basename(f)} (${(fs.statSync(f).size / 1024).toFixed(1)} KB)`);
@@ -289,8 +298,18 @@ function runReleaseCli() {
     }
 
     if (exists) {
-      console.log(`[release:publish] Updating existing GitHub Release ${tag}...`);
-      const editArgs = ['release', 'edit', tag, '--title', notes.title, '--notes-file', notesPath];
+      console.log(`[release:publish] Updating existing GitHub Release ${tag} (${isPrerelease ? 'prerelease' : 'stable'})...`);
+      const editArgs = [
+        'release',
+        'edit',
+        tag,
+        '--title',
+        notes.title,
+        '--notes-file',
+        notesPath,
+        `--prerelease=${isPrerelease ? 'true' : 'false'}`,
+        `--latest=${isPrerelease ? 'false' : 'true'}`,
+      ];
       if (!opts.draft) editArgs.push('--draft=false');
       execFileSync(ghExe, editArgs, { cwd: REPO_ROOT, stdio: 'inherit' });
       execFileSync(ghExe, ['release', 'upload', tag, ...artifacts, '--clobber'], {
@@ -298,9 +317,11 @@ function runReleaseCli() {
         stdio: 'inherit',
       });
     } else {
-      console.log(`[release:publish] Creating GitHub Release ${tag}...`);
+      console.log(`[release:publish] Creating GitHub Release ${tag} (${isPrerelease ? 'prerelease' : 'stable'})...`);
       const createArgs = ['release', 'create', tag, ...artifacts, '--title', notes.title, '--notes-file', notesPath, '--verify-tag'];
       if (opts.draft) createArgs.push('--draft');
+      if (isPrerelease) createArgs.push('--prerelease');
+      else createArgs.push('--latest');
       execFileSync(ghExe, createArgs, { cwd: REPO_ROOT, stdio: 'inherit' });
     }
     console.log(`[release:publish] Published ${tag} successfully.`);

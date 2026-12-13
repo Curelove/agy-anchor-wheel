@@ -675,6 +675,7 @@
     headerIconHtml = '',
     headerText = '',
     headerTitle = '',
+    headerBadge = '',
     items = [],
     theme = '',
     onClose = null,
@@ -710,7 +711,9 @@
       const header = mark(doc.createElement('div'));
       header.className = 'aw-ctx-header';
       if (headerTitle) header.title = headerTitle;
-      header.innerHTML = `${headerIconHtml || ''}<span class="aw-ctx-header-name">${esc(headerText)}</span>`;
+      header.innerHTML = `${headerIconHtml || ''}<span class="aw-ctx-header-name">${esc(headerText)}</span>${
+        headerBadge ? `<span class="aw-ctx-header-badge">${esc(headerBadge)}</span>` : ''
+      }`;
       menu.appendChild(header);
     }
 
@@ -736,8 +739,11 @@
       btn.type = 'button';
       btn.className = 'aw-host-menuitem';
       btn.setAttribute('role', 'menuitem');
+      btn.style.setProperty('--aw-i', String(Math.min(menuButtons.length, 8)));
+      if (item.tone) btn.setAttribute('data-aw-tone', String(item.tone));
       if (item.ctxAct) btn.setAttribute('data-aw-ctx-act', item.ctxAct);
       if (item.selAct) btn.setAttribute('data-aw-sel-act', item.selAct);
+      if (item.tabAct) btn.setAttribute('data-aw-tab-act', item.tabAct);
       if (item.menuAct || item.id) btn.setAttribute(item.actionAttr || 'data-aw-menu-act', item.menuAct || item.id);
       if (item.disabled) btn.disabled = true;
       if (item.title) btn.title = item.title;
@@ -779,15 +785,22 @@
     let finalTop = anchorRect ? anchorRect.bottom + 6 : y;
     if (finalLeft + rect.width > vw - 8) finalLeft = vw - rect.width - 8;
     if (finalLeft < 8) finalLeft = 8;
+    let openedAbove = false;
     if (finalTop + rect.height > vh - 8) {
       if (anchorRect) {
         const above = anchorRect.top - rect.height - 6;
-        finalTop = above >= 8 ? above : Math.max(8, vh - rect.height - 8);
+        if (above >= 8) {
+          finalTop = above;
+          openedAbove = true;
+        } else {
+          finalTop = Math.max(8, vh - rect.height - 8);
+        }
       } else {
         finalTop = Math.max(8, vh - rect.height - 8);
       }
     }
     if (finalTop < 8) finalTop = 8;
+    menu.setAttribute('data-aw-origin', openedAbove ? 'bottom' : 'top');
     menu.style.left = `${Math.round(finalLeft)}px`;
     menu.style.top = `${Math.round(finalTop)}px`;
 
@@ -804,14 +817,20 @@
         closeMenu();
         return;
       }
-      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Home' || ev.key === 'End') {
         ev.preventDefault();
         ev.stopPropagation();
         const enabled = menuButtons.filter((b) => !b.disabled);
         if (!enabled.length) return;
-        focusIdx = ev.key === 'ArrowDown'
-          ? (focusIdx + 1) % enabled.length
-          : (focusIdx <= 0 ? enabled.length - 1 : focusIdx - 1);
+        if (ev.key === 'Home') {
+          focusIdx = 0;
+        } else if (ev.key === 'End') {
+          focusIdx = enabled.length - 1;
+        } else {
+          focusIdx = ev.key === 'ArrowDown'
+            ? (focusIdx + 1) % enabled.length
+            : (focusIdx <= 0 ? enabled.length - 1 : focusIdx - 1);
+        }
         try { enabled[focusIdx].focus(); } catch {}
       }
     };

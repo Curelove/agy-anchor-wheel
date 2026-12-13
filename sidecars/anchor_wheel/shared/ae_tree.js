@@ -154,13 +154,17 @@
 
       const head = S.markNode(doc.createElement('div'));
       head.className = 'aw-tree-head';
+      const hasCleanup = typeof state.onOpenTabCleanup === 'function';
       head.innerHTML = `
         <div class="aw-tree-head-title">${S.ICONS.tree}<span>层级导览</span></div>
-        <div class="aw-tray" style="padding:2px">
-          <button type="button" class="aw-tray-btn" data-aw-tree-scope="opened_and_outlinks" data-active="${scope !== 'opened_only' ? '1' : '0'}">${curIsDir ? '全部文件' : '全部链接'}</button>
-          <button type="button" class="aw-tray-btn" data-aw-tree-scope="opened_only" data-active="${scope === 'opened_only' ? '1' : '0'}">仅已开</button>
+        <div class="aw-tree-head-actions">
+          <div class="aw-tray" style="padding:2px">
+            <button type="button" class="aw-tray-btn" data-aw-tree-scope="opened_and_outlinks" data-active="${scope !== 'opened_only' ? '1' : '0'}">${curIsDir ? '全部文件' : '全部链接'}</button>
+            <button type="button" class="aw-tray-btn" data-aw-tree-scope="opened_only" data-active="${scope === 'opened_only' ? '1' : '0'}">仅已开</button>
+          </div>
+          ${hasCleanup ? `<button type="button" class="aw-tray-btn" data-aw-tree-cleanup="1" title="批量关闭右侧标签页（清空全部 / 保留母页）">${S.ICONS.cleanTabs || S.ICONS.closeAllTabs || S.ICONS.close}</button>` : ''}
+          <button type="button" class="aw-tray-btn" data-aw-tree-close="1" title="关闭 (Tab / Esc)">${S.ICONS.close}</button>
         </div>
-        <button type="button" class="aw-tray-btn" data-aw-tree-close="1" title="关闭 (Tab / Esc)">${S.ICONS.close}</button>
       `;
       head.querySelectorAll('[data-aw-tree-scope]').forEach((btn) => {
         btn.addEventListener('click', (e) => {
@@ -173,6 +177,15 @@
           }
         });
       });
+      const cleanupBtn = head.querySelector('[data-aw-tree-cleanup]');
+      if (cleanupBtn) {
+        cleanupBtn.addEventListener('mousedown', (e) => e.preventDefault());
+        cleanupBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          previewCtrl.hide();
+          state?.onOpenTabCleanup?.(cleanupBtn.getBoundingClientRect());
+        });
+      }
       head.querySelector('[data-aw-tree-close]')?.addEventListener('click', (e) => {
         e.stopPropagation();
         close();
@@ -232,6 +245,23 @@
           });
         }
         trunkCol.appendChild(nodeCard);
+        const actions = state.getRowActions?.(row);
+        if (actions?.closeChildren) {
+          const closeBtn = S.markNode(doc.createElement('button'));
+          closeBtn.type = 'button';
+          closeBtn.className = 'aw-tree-close-children';
+          closeBtn.textContent = '关闭已打开的子标签';
+          closeBtn.title = '仅关闭从此页新打开且可安全关闭的直接子标签';
+          closeBtn.addEventListener('mousedown', e => e.preventDefault());
+          closeBtn.addEventListener('click', e => {
+            e.stopPropagation();
+            if (!closeBtn.isConnected || !state) return;
+            state.hoveredPickItem = null;
+            previewCtrl.hide();
+            actions.closeChildren(actions.report);
+          });
+          trunkCol.appendChild(closeBtn);
+        }
         rowEl.appendChild(trunkCol);
 
         // Right branch: horizontal/stacked children rounded rects (dimmed until row hover)
@@ -251,6 +281,7 @@
           const hiddenCount = Math.max(0, items.length - visible.length);
 
           visible.forEach((child, cIdx) => {
+            const pick = actions ? { ...child, sourceReport: actions.report } : child;
             const cardWrap = S.markNode(doc.createElement('div'));
             cardWrap.className = 'aw-tree-child-wrap';
             const isLastStacked = hiddenCount > 0 && cIdx === visible.length - 1;
@@ -272,16 +303,16 @@
             card.title = child.path;
             bindNodeContextMenu(card, child);
             card.addEventListener('mouseenter', () => {
-              if (state) state.hoveredPickItem = child;
+              if (state) state.hoveredPickItem = pick;
               previewCtrl.scheduleShow(child, card.getBoundingClientRect());
             });
             card.addEventListener('mouseleave', () => {
-              if (state && state.hoveredPickItem === child) state.hoveredPickItem = null;
+              if (state && state.hoveredPickItem === pick) state.hoveredPickItem = null;
               previewCtrl.hide();
             });
             card.addEventListener('click', (e) => {
               e.stopPropagation();
-              handlePick(child);
+              handlePick(pick);
             });
             cardWrap.appendChild(card);
 
@@ -367,6 +398,8 @@
       holdMode = false,
       holdHotkey = '',
       onSelect,
+      getRowActions,
+      onOpenTabCleanup,
       onSwitchScope,
       onContextMenuNode,
       onClose,
@@ -407,6 +440,8 @@
         hoveredPickItem: null,
         expandedCounts: {},
         onSelect,
+        getRowActions,
+        onOpenTabCleanup: typeof onOpenTabCleanup === 'function' ? onOpenTabCleanup : options.onOpenTabCleanup || null,
         onSwitchScope,
         onContextMenuNode: typeof onContextMenuNode === 'function' ? onContextMenuNode : options.onContextMenuNode || null,
         onClose,

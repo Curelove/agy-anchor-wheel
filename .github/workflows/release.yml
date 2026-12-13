@@ -55,9 +55,15 @@ jobs:
             echo "::error::Tag (${TAG}) does not match plugin.json version (${EXPECTED})."
             exit 1
           fi
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag: ${TAG} (version ${VERSION})"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG} (version ${VERSION}, prerelease=${IS_PRERELEASE})"
 
       - name: Run automated test suite
         run: npm test
@@ -82,6 +88,7 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           RELEASE_TITLE: ${{ steps.notes.outputs.title }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
           ZIP_FILE="dist/agy-anchor-wheel-v${RELEASE_VERSION}.zip"
           TAR_FILE="dist/agy-anchor-wheel-v${RELEASE_VERSION}.tar.gz"
@@ -95,19 +102,30 @@ jobs:
           done
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Release ${RELEASE_TAG} already exists; updating notes and assets..."
+            echo "Release ${RELEASE_TAG} already exists; updating notes and assets (prerelease=${IS_PRERELEASE})..."
+            LATEST_FLAG="true"
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              LATEST_FLAG="false"
+            fi
             gh release edit "$RELEASE_TAG" \
               --title "$RELEASE_TITLE" \
               --notes-file /tmp/release_body.md \
+              --prerelease="$IS_PRERELEASE" \
+              --latest="$LATEST_FLAG" \
               --draft=false
             gh release upload "$RELEASE_TAG" \
               "$ZIP_FILE" "$TAR_FILE" "$SHA_FILE" \
               --clobber
           else
-            echo "Creating new GitHub Release ${RELEASE_TAG}..."
+            echo "Creating new GitHub Release ${RELEASE_TAG} (prerelease=${IS_PRERELEASE})..."
+            EXTRA_FLAGS=("--latest")
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EXTRA_FLAGS=("--prerelease")
+            fi
             gh release create "$RELEASE_TAG" \
               "$ZIP_FILE" "$TAR_FILE" "$SHA_FILE" \
               --title "$RELEASE_TITLE" \
               --notes-file /tmp/release_body.md \
+              "${EXTRA_FLAGS[@]}" \
               --verify-tag
           fi

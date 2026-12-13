@@ -142,6 +142,7 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
     await cdp.send('Runtime.enable');
 
     // Mount Antigravity DOM + sidePanelV2 Redux mock inside page
+    const editorJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/text_editor.js'), 'utf8');
     const setupResult = await cdp.evalAsync(`(async () => {
       const root = document.createElement('div');
       root.id = 'root';
@@ -192,6 +193,13 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
               pane.tabs.push({ id: k, content: f });
             }
             if (!action.payload.background) pane.activeTabId = k;
+          } else if (action.type === 'sidePanelV2/clearContent') {
+            const { tabId, panelScope } = action.payload;
+            const target = storeState.sidePanelV2.conversationPanes[panelScope.cascadeId];
+            if (fixture.reject !== tabId) {
+              target.tabs = target.tabs.filter(t => t.id !== tabId);
+              if (target.activeTabId === tabId) target.activeTabId = target.tabs.at(-1).id;
+            }
           } else if (action.type === 'sidePanelV2/setActiveTab') {
             pane.activeTabId = action.payload.tabId;
           }
@@ -314,12 +322,30 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
           lineStart: idx + 10,
         })),
       ];
+      const fixture = window.reportFixture = { enabled: false, session: mockSession, saves: [] };
       window.__agAnchorWheelCall = (raw) => {
         const req = JSON.parse(raw);
         const replyDelay = req.action === 'getPreview' ? 35 : 0;
         setTimeout(() => {
           let res = { ok: true, session: mockSession };
-          if (req.action === 'getBoot') {
+          if (fixture.enabled && req.action === 'getNavContext') {
+            const report = 'C:/Users/demo/report.md';
+            const items = ['0.txt', 'pin.txt', 'unopened.txt'].map(title => ({
+              title, path: 'C:/Users/demo/' + title, isOpenedTab: req.openTabs.some(t => t.path.endsWith(title)),
+            }));
+            const current = req.path.endsWith('report.md');
+            res = { ok: true, activePath: req.path, current: { path: req.path, children: current ? items : [] },
+              ancestors: current ? [] : [{ path: report, title: 'report.md', siblings: items }] };
+          } else if (fixture.enabled && req.action === 'openForEdit') {
+            res = { ok: true, path: req.path, text: '{}', syntaxKind: 'json' };
+          } else if (fixture.enabled && req.action === 'saveEditedFile') {
+            fixture.saves.push(req);
+            fixture.finish = result => {
+              fixture.finish = null;
+              window.__agAnchorWheelResolve(req.id, result);
+            };
+            return;
+          } else if (req.action === 'getBoot') {
             res = {
               ok: true,
               version: ${JSON.stringify(PLUGIN_VERSION)},
@@ -448,6 +474,7 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
       eval(${JSON.stringify(aeTreeJs)});
       eval(${JSON.stringify(settingsModalJs)});
       eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(editorJs)});
       eval(${JSON.stringify(nativeJs)});
 
       const deadline = Date.now() + 800;
@@ -852,6 +879,170 @@ test('Mode 1 native_enhancer: DOM container tracking, non-overwriting tab dispat
     assert.ok(linkResult.activeAfterBack.includes('02_%E5%AE%A1%E6%A0%A1%E6%8A%A5%E5%91%8A.md'));
     assert.equal(linkResult.fwdEnabled, true);
     assert.equal(linkResult.activeAfterFwd, linkResult.activeTabId);
+
+    await t.test('报告行只关闭 9 个直属标签，保护编辑器、复用和跨会话标签', async () => {
+      const result = await cdp.evalAsync('(' + (async function reportScenario() {
+        const { store, value } = document.getElementById('root').__reactContainer$test.memoizedProps;
+        const scope = value.getTargetTreeId();
+        const panes = store.getState().sidePanelV2.conversationPanes;
+        const pane = panes[scope.cascadeId];
+        const wait = ms => new Promise(r => setTimeout(r, ms));
+        const until = async (fn, name) => {
+          for (let i = 0; i < 120; i++) {
+            const found = fn();
+            if (found) return found;
+            await wait(20);
+          }
+          throw Error('Timeout: ' + name + ' / ' + document.querySelector('#aw-native-toast')?.textContent);
+        };
+        const uri = name => 'file:///c%3A/Users/demo/' + name;
+        const add = name => pane.tabs.push({ id: name, content: { type: 'fileView', fileView: { fileUri: uri(name) } } });
+        const activate = async tabId => {
+          store.dispatch({ type: 'sidePanelV2/setActiveTab', payload: { panelScope: scope, tabId } });
+          await wait(180);
+        };
+        const tab = name => pane.tabs.find(t => t.content.fileView.fileUri.endsWith('/' + name));
+        const open = async name => {
+          const pill = document.querySelector('#test-pill');
+          pill.dataset.uri = uri(name);
+          pill.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }));
+          await until(() => tab(name), name);
+          await wait(25);
+        };
+        const q = sel => document.querySelector(sel);
+        const button = () => [...document.querySelectorAll('.aw-tree-row')].find(
+          row => row.querySelector('.aw-tree-node').title.endsWith('report.md')
+        )?.querySelector('.aw-tree-close-children');
+        const click = () => {
+          const btn = button();
+          btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+          btn.click();
+          return q('#aw-native-toast').textContent;
+        };
+        const fixture = window.reportFixture;
+        fixture.enabled = true;
+        window.__agAnchorWheel.onBackendSync({ settings: { tabMode: 'ae_tree', autoAnchorSummaryMd: true, foldChildTabsInNativeBar: true } });
+        add('report.md');
+        add('unrelated.txt');
+        add('pre.txt');
+        await activate('report.md');
+        for (let i = 0; i < 9; i++) await open(i + '.txt');
+        await open('pin.txt');
+        tab('pin.txt').isPinned = true;
+        await open('pre.txt');
+        await open('draft.json');
+        const ids = pane.tabs.map(t => t.id);
+        const folded = document.createElement('div');
+        folded.className = 'agy-aux-tab';
+        folded.__reactFiber$test = { memoizedProps: { tab: tab('0.txt') } };
+        q('.agy-aux-tab').parentNode.appendChild(folded);
+        await activate(tab('draft.json').id);
+        await open('grand.txt');
+        const hidden = folded.getAttribute('data-aw-hidden-tab');
+        panes.other = structuredClone(pane);
+        const other = JSON.stringify(panes.other);
+        q('[data-aw-role="edit-btn"]').click();
+        const ta = await until(() => q('#aw-ed-ta'), 'editor');
+        const input = text => {
+          ta.value = text;
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        input('{"draft":');
+        ta.focus();
+        q('[data-aw-role="tree-btn"]').click();
+        await until(button, 'report row');
+        const draftId = tab('draft.json').id;
+        const intact = () => ta.isConnected && ta === q('#aw-ed-ta') && document.activeElement === ta &&
+          pane.activeTabId === draftId;
+        const attempts = () => window.__dispatchedActions.filter(a => a.type === 'sidePanelV2/clearContent');
+        const original = value.getTargetTreeId;
+        value.getTargetTreeId = () => ({ kind: 'cascadeId', cascadeId: 'other' });
+        click();
+        const stale = attempts().length;
+        value.getTargetTreeId = original;
+        const history = JSON.stringify(fixture.session);
+        const first = click();
+        const removed = ids.filter(id => !pane.tabs.some(t => t.id === id));
+        await wait(220);
+        const paused = intact() && ta.value === '{"draft":' && fixture.saves.length === 0;
+        const unchanged = JSON.stringify(fixture.session) === history;
+        const repeat = click();
+        const records = attempts().map(a => a.payload);
+        const markers = [...document.querySelectorAll('.aw-tree-row:first-child .aw-tree-child')].map(el => el.dataset.opened || '0');
+        const protectedStates = [];
+        const check = async state => {
+          await until(() => q('#aw-ed-status').dataset.state === state, state);
+          const before = ta.value;
+          const count = fixture.saves.length;
+          click();
+          protectedStates.push(intact() && before === ta.value && count === fixture.saves.length);
+        };
+        input('{"draft":1}');
+        await check('dirty');
+        await check('saving');
+        await until(() => fixture.finish, 'save RPC');
+        fixture.finish({ ok: false, conflict: true });
+        await check('conflict');
+        input('{"draft":2}');
+        await check('saving');
+        await until(() => fixture.finish, 'retry RPC');
+        fixture.finish({ ok: false, error: 'test write failure' });
+        await check('error');
+        const saves = fixture.saves.slice();
+        input('{"draft":3}');
+        await until(() => q('#aw-ed-status').dataset.state === 'saving', 'retry');
+        await until(() => fixture.finish, 'clean RPC');
+        fixture.finish({ ok: true });
+        await until(() => q('#aw-ed-status').dataset.state === 'saved', 'clean');
+        fixture.reject = draftId;
+        const refused = click();
+        const kept = intact();
+        fixture.reject = null;
+        const clean = click();
+        await wait(200);
+        const active = pane.activeTabId;
+        const router = window.__routerSearch.tab;
+        await open('shared.txt');
+        await open('unknown.txt');
+        await open('locked.txt');
+        await open('recycled.txt');
+        tab('unknown.txt').editorState = 'unknown';
+        tab('locked.txt').locked = true;
+        const recycled = tab('recycled.txt');
+        pane.tabs[pane.tabs.indexOf(recycled)] = structuredClone(recycled);
+        add('other.md');
+        await activate('other.md');
+        await open('shared.txt');
+        await until(button, 'ancestor after report switch');
+        const prior = attempts().length;
+        const shared = click();
+        const sharedSafe = prior === attempts().length && pane.activeTabId === 'other.md';
+        return { active, router, shared, sharedSafe, hidden, stale, first, removed, paused, unchanged, repeat, markers, records, protectedStates,
+          saves, refused, kept, clean,
+          otherSafe: other === JSON.stringify(panes.other), grand: Boolean(tab('grand.txt')) };
+      }).toString() + ')()');
+      assert.equal(result.hidden, '1');
+      assert.equal(result.stale, 0);
+      assert.equal(result.first, '已关闭 9 个，保留 3 个');
+      assert.deepEqual(result.removed.map(id => id.split('/').pop()), Array.from({ length: 9 }, (_, i) => i + '.txt'));
+      assert.equal(result.records.length, 9);
+      assert.ok(result.records.every(p => p.recordClosed && result.removed.includes(p.tabId)));
+      assert.equal(result.repeat, '已关闭 0 个，保留 3 个');
+      assert.deepEqual(result.markers, ['0', '1', '0']);
+      assert.ok(result.paused && result.unchanged && result.otherSafe && result.grand);
+      assert.deepEqual(result.protectedStates, [true, true, true, true, true]);
+      assert.equal(result.saves.length, 2);
+      assert.ok(result.saves.every(s => !s.forceSave && !s.forceOverwrite));
+      assert.equal(result.refused, '已关闭 0 个，保留 3 个');
+      assert.ok(result.kept);
+      assert.equal(result.clean, '已关闭 1 个，保留 2 个');
+      assert.equal(result.active, 'report.md');
+      assert.equal(result.router, result.active);
+      assert.ok(result.sharedSafe);
+      assert.equal(result.shared, '已关闭 0 个，保留 5 个');
+      assert.deepEqual(cdp.errors, []);
+    });
+
   } finally {
     try { ws?.close(); } catch {}
     if (browserProc) {
@@ -4114,6 +4305,564 @@ test('Mode 1 native_enhancer: Media Studio decoupled strategy, zero-double-audio
       `Expected frame capture quote in composer, got: ${res.composerAfterFrameQuote}`
     );
     assert.equal(res.vidSilentDrawerCollapsed, true);
+  } finally {
+    try { ws?.close(); } catch {}
+    if (browserProc) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        browserProc.once('exit', () => { clearTimeout(timer); resolve(); });
+        try { browserProc.kill(); } catch { resolve(); }
+      });
+    }
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
+    } catch {}
+  }
+});
+
+test('Mode 1 native_enhancer: Tab Context Menu, Close All Tabs, Anchor & Unsaved Editor Protection, Native Fallback Injection & Optional Hotkey', async (t) => {
+  const { DEFAULT_SETTINGS, sanitizeSettings } = await import('../sidecars/anchor_wheel/backend/state_store.mjs');
+  assert.equal(DEFAULT_SETTINGS.closeAllTabsHotkey, '');
+  assert.equal(sanitizeSettings({ closeAllTabsHotkey: 'alt+shift+w' }).closeAllTabsHotkey, 'Alt+Shift+W');
+  assert.equal(
+    sanitizeSettings({ closeAllTabsHotkey: '' }, { ...DEFAULT_SETTINGS, closeAllTabsHotkey: 'Alt+Shift+W' }).closeAllTabsHotkey,
+    ''
+  );
+  assert.equal(sanitizeSettings({ closeAllTabsHotkey: 'w' }).closeAllTabsHotkey, '');
+
+  const exe = findBrowserExe();
+  if (!exe) {
+    t.skip('No local Chromium/Edge binary available for headless browser test');
+    return;
+  }
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aw-tab-closeall-'));
+  const profileDir = path.join(tmpRoot, 'profile');
+  fs.mkdirSync(profileDir, { recursive: true });
+
+  let browserProc = null;
+  let ws = null;
+  try {
+    browserProc = spawn(
+      exe,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-extensions',
+        '--disable-sync',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${profileDir}`,
+        'about:blank',
+      ],
+      { stdio: 'ignore' }
+    );
+
+    const port = await waitForPortFile(profileDir, 15000);
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const pageTarget = targets.find((x) => x.type === 'page' && x.webSocketDebuggerUrl) || targets[0];
+    assert.ok(pageTarget?.webSocketDebuggerUrl, 'Expected page target');
+
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener('open', resolve, { once: true });
+      ws.addEventListener('error', reject, { once: true });
+    });
+
+    const cdp = new MiniCdp(ws);
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 820, deviceScaleFactor: 1, mobile: false });
+
+    const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/wheel_styles.css'), 'utf8');
+    const navSharedJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/nav_shared.js'), 'utf8');
+    const entityActionsJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/entity_actions.js'), 'utf8');
+    const wheelJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/radial_wheel.js'), 'utf8');
+    const bilateralJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/bilateral_wheel.js'), 'utf8');
+    const aeTreeJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/ae_tree.js'), 'utf8');
+    const settingsModalJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/settings_modal.js'), 'utf8');
+    const mdJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/markdown_render.js'), 'utf8');
+    const editorJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/text_editor.js'), 'utf8');
+    const nativeJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/native/native_enhancer.js'), 'utf8');
+
+    const res = await cdp.evalAsync(`(async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const cid = 'conv-closeall';
+      const mkUri = (name) => 'file:///C:/Users/demo/' + name;
+      const mkTab = (name, extra = {}) => ({
+        id: 'tab-' + name,
+        content: { type: 'fileView', fileView: { fileUri: mkUri(name), cascadeId: cid } },
+        isPreview: false,
+        ...extra,
+      });
+
+      const storeState = {
+        sidePanelV2: {
+          conversationPanes: {
+            [cid]: {
+              activeTabId: 'tab-report.md',
+              tabs: [
+                mkTab('report.md'),
+                mkTab('a.txt'),
+                mkTab('b.txt'),
+                mkTab('c.txt'),
+                mkTab('draft.json'),
+              ],
+            },
+          },
+        },
+      };
+
+      const listeners = [];
+      let tabBarEl = null;
+      let refuseClearLastActive = false;
+      let nativeCloseBtnClicks = 0;
+      let routerTabSearch = 'tab-report.md';
+      let panelOpenDispatchedFalse = false;
+      const syncTabBarDom = () => {
+        if (!tabBarEl) return;
+        tabBarEl.innerHTML = '';
+        const pane = storeState.sidePanelV2.conversationPanes[cid];
+        for (const t of pane.tabs) {
+          const el = document.createElement('div');
+          el.className = 'agy-aux-tab';
+          el.style.cssText = 'padding:4px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;';
+          const lbl = document.createElement('span');
+          lbl.textContent = t.id.replace(/^tab-/, '');
+          const closeBtn = document.createElement('button');
+          closeBtn.type = 'button';
+          closeBtn.setAttribute('aria-label', 'Close ' + lbl.textContent);
+          closeBtn.textContent = '×';
+          closeBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            nativeCloseBtnClicks++;
+            pane.tabs = pane.tabs.filter((x) => x.id !== t.id);
+            if (pane.activeTabId === t.id) {
+              pane.activeTabId = pane.tabs.length ? pane.tabs[pane.tabs.length - 1].id : '';
+            }
+            syncTabBarDom();
+            for (const fn of listeners.slice()) fn();
+          });
+          el.append(lbl, closeBtn);
+          el.__reactFiber$test = { memoizedProps: { tab: t } };
+          tabBarEl.appendChild(el);
+        }
+      };
+
+      const reduxStore = {
+        getState: () => storeState,
+        subscribe: (fn) => {
+          listeners.push(fn);
+          return () => {
+            const idx = listeners.indexOf(fn);
+            if (idx >= 0) listeners.splice(idx, 1);
+          };
+        },
+        dispatch: (action) => {
+          const pane = storeState.sidePanelV2.conversationPanes[cid];
+          if (action.type === 'sidePanelV2/clearContent') {
+            const tid = action.payload?.tabId;
+            if (refuseClearLastActive && pane.tabs.length === 1 && pane.activeTabId === tid) {
+              return;
+            }
+            pane.tabs = pane.tabs.filter((t) => t.id !== tid);
+            if (pane.activeTabId === tid) {
+              pane.activeTabId = pane.tabs.length ? pane.tabs[pane.tabs.length - 1].id : '';
+            }
+            syncTabBarDom();
+          } else if (action.type === 'sidePanelV2/setActiveTab') {
+            pane.activeTabId = action.payload?.tabId || '';
+          } else if (action.type === 'sidePanel/setSidePanelOpen' && action.payload?.isOpen === false) {
+            panelOpenDispatchedFalse = true;
+          }
+          for (const fn of listeners.slice()) fn();
+        },
+      };
+
+      const browserCtx = {
+        openUrlInBrowserPane: () => {},
+        getTargetTreeId: () => ({ kind: 'cascadeId', cascadeId: cid }),
+      };
+
+      document.body.innerHTML = '';
+      document.body.style.cssText = 'margin:0;width:1280px;height:820px;overflow:hidden;';
+      const root = document.createElement('div');
+      root.id = 'root';
+      root.innerHTML = \`
+        <div data-testid="aux-pane-split" style="display:flex;width:1280px;height:820px;">
+          <div style="width:520px;height:820px;padding:12px;">
+            <div data-testid="agent-input-box"><textarea id="chat-input" style="width:420px;height:48px;"></textarea></div>
+          </div>
+          <div style="flex:1;min-width:0;">
+            <div id="right-col" class="flex flex-col browser-hole-ancestor" style="width:760px;height:820px;display:flex;flex-direction:column;">
+              <div id="native-tabbar" class="agy-layout-vars shrink-0 flex items-center" style="height:36px;display:flex;align-items:center;gap:6px;"></div>
+              <div id="native-content" class="flex-grow basis-0 overflow-hidden" style="flex:1;position:relative;display:flex;flex-direction:column;">
+                <div id="native-body" style="flex:1;">doc body</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      \`;
+      document.body.appendChild(root);
+      tabBarEl = document.getElementById('native-tabbar');
+      syncTabBarDom();
+
+      root.__reactContainer$test = {
+        memoizedProps: {
+          store: reduxStore,
+          value: browserCtx,
+          router: {
+            navigate: ({ search } = {}) => {
+              if (typeof search === 'function') {
+                const next = search({ tab: routerTabSearch });
+                routerTabSearch = next?.tab || '';
+              }
+              return Promise.resolve();
+            },
+            buildLocation: () => ({}),
+          },
+        },
+        child: null,
+        sibling: null,
+      };
+
+      let savedSettings = {
+        middleMode: 'bilateral_wheel',
+        tabMode: 'ae_tree',
+        tabCustomHotkey: 'Tab',
+        closeAllTabsHotkey: '',
+        foldChildTabsInNativeBar: false,
+        autoCheckUpdates: false,
+      };
+      const mockSession = {
+        groups: [{ id: 'g-report', anchorPath: 'C:/Users/demo/report.md', anchorTitle: 'report.md', children: [] }],
+        history: { entries: [], index: -1 },
+        recentlyEvicted: [],
+        lineage: { parentByKey: {} },
+      };
+
+      window.__agAnchorWheelCall = (raw) => {
+        const req = JSON.parse(raw);
+        let reply = { ok: true, session: mockSession };
+        if (req.action === 'getBoot') {
+          reply = { ok: true, version: ${JSON.stringify(PLUGIN_VERSION)}, settings: savedSettings, session: mockSession };
+        } else if (req.action === 'getBacklinks') {
+          reply = { ok: true, path: req.path, backlinks: [], outlinks: [] };
+        } else if (req.action === 'getNavContext') {
+          reply = {
+            ok: true,
+            activePath: req.path,
+            current: { path: req.path, title: req.path.split('/').pop(), isDirectory: false, children: [] },
+            ancestors: [],
+            parent: null,
+            categories: [],
+          };
+        } else if (req.action === 'openForEdit') {
+          reply = { ok: true, path: req.path, text: '{"title":"demo"}', syntaxKind: 'json' };
+        } else if (req.action === 'saveEditedFile') {
+          reply = { ok: true, path: req.path };
+        } else if (req.action === 'updateSettings') {
+          savedSettings = { ...savedSettings, ...(req.settings || {}) };
+          reply = { ok: true, settings: savedSettings };
+          window.__agAnchorWheel.onBackendSync({ settings: savedSettings });
+        }
+        setTimeout(() => window.__agAnchorWheelResolve?.(req.id, reply), 0);
+      };
+
+      window.__agAnchorWheelBoot = { version: ${JSON.stringify(PLUGIN_VERSION)}, settings: savedSettings, wheelCss: ${JSON.stringify(wheelCss)} };
+      eval(${JSON.stringify(navSharedJs)});
+      eval(${JSON.stringify(entityActionsJs)});
+      eval(${JSON.stringify(wheelJs)});
+      eval(${JSON.stringify(bilateralJs)});
+      eval(${JSON.stringify(aeTreeJs)});
+      eval(${JSON.stringify(settingsModalJs)});
+      eval(${JSON.stringify(mdJs)});
+      eval(${JSON.stringify(editorJs)});
+      eval(${JSON.stringify(nativeJs)});
+      await wait(240);
+
+      const pane = storeState.sidePanelV2.conversationPanes[cid];
+      const rightClickTab = (idx, extra = {}) => {
+        const el = tabBarEl.querySelectorAll('.agy-aux-tab')[idx];
+        const r = el.getBoundingClientRect();
+        el.dispatchEvent(new MouseEvent('contextmenu', {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: r.left + 10,
+          clientY: r.top + 10,
+          ...extra,
+        }));
+      };
+
+      // 1. Right-click 2nd tab (a.txt) -> custom .aw-ctx-menu with full parity + Close All + Keep Anchors
+      rightClickTab(1);
+      await wait(40);
+      const tabMenu = document.querySelector('.aw-ctx-menu[data-aw-role="tab-ctx-menu"]');
+      const tabMenuCheck = {
+        opened: Boolean(tabMenu),
+        badge: tabMenu?.querySelector('.aw-ctx-header-badge')?.textContent || '',
+        hasCloseOne: Boolean(tabMenu?.querySelector('[data-aw-tab-act="close-one"]')),
+        hasCloseOthers: Boolean(tabMenu?.querySelector('[data-aw-tab-act="close-others"]')),
+        hasCloseLeft: Boolean(tabMenu?.querySelector('[data-aw-tab-act="close-left"]')),
+        hasCloseRight: Boolean(tabMenu?.querySelector('[data-aw-tab-act="close-right"]')),
+        hasCloseAll: Boolean(tabMenu?.querySelector('[data-aw-tab-act="close-all"][data-aw-tone="danger"]')),
+        hasKeepAnchors: Boolean(tabMenu?.querySelector('[data-aw-tab-act="keep-anchors"][data-aw-tone="accent"]')),
+      };
+
+      // Boundary checks: leftmost tab disables close-left; rightmost disables close-right
+      rightClickTab(0);
+      await wait(30);
+      const leftDisabledAtFirst = Boolean(document.querySelector('[data-aw-role="tab-ctx-menu"] [data-aw-tab-act="close-left"]')?.disabled);
+      rightClickTab(4);
+      await wait(30);
+      const rightDisabledAtLast = Boolean(document.querySelector('[data-aw-role="tab-ctx-menu"] [data-aw-tab-act="close-right"]')?.disabled);
+
+      // Click Close Right from index 2 (b.txt) -> closes c.txt & draft.json
+      rightClickTab(2);
+      await wait(30);
+      document.querySelector('[data-aw-role="tab-ctx-menu"] [data-aw-tab-act="close-right"]')?.click();
+      await wait(60);
+      const afterCloseRight = pane.tabs.map((t) => t.id);
+
+      // 2. Companion Strip cleanup button -> Keep Anchors closes non-anchor tabs (a.txt, b.txt) while preserving report.md
+      const stripCleanBtn = document.querySelector('#aw-companion-strip [data-aw-role="tab-cleanup-btn"]');
+      const hasStripCleanBtn = Boolean(stripCleanBtn);
+      stripCleanBtn?.click();
+      await wait(40);
+      const cleanupMenuOpened = Boolean(document.querySelector('.aw-ctx-menu[data-aw-role="tab-cleanup-menu"]'));
+      document.querySelector('[data-aw-role="tab-cleanup-menu"] [data-aw-tab-act="keep-anchors"]')?.click();
+      await wait(80);
+      const afterKeepAnchors = pane.tabs.map((t) => t.id);
+      const keepAnchorsToast = document.getElementById('aw-native-toast')?.textContent || '';
+
+      // 3. Unsaved editor protection via AE Tree header cleanup button
+      pane.tabs.push(mkTab('x.txt'), mkTab('y.txt'), mkTab('draft.json'));
+      pane.activeTabId = 'tab-draft.json';
+      syncTabBarDom();
+      for (const fn of listeners.slice()) fn();
+      await wait(240);
+      document.querySelector('#aw-companion-strip [data-aw-role="edit-btn"]')?.click();
+      for (let i = 0; i < 60 && !document.getElementById('aw-ed-ta'); i++) await wait(25);
+      const ta = document.getElementById('aw-ed-ta');
+      ta.value = '{"unsaved":';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.focus();
+      await wait(60);
+
+      document.querySelector('#aw-companion-strip [data-aw-role="tree-btn"]')?.click();
+      await wait(120);
+      const treeCleanBtn = document.querySelector('.aw-tree-panel [data-aw-tree-cleanup="1"]');
+      const hasTreeCleanBtn = Boolean(treeCleanBtn);
+      treeCleanBtn?.click();
+      await wait(40);
+      const hasUnsavedHint = Boolean(document.querySelector('[data-aw-role="tab-cleanup-menu"] [data-aw-tab-act="unsaved-guard-hint"]'));
+      document.querySelector('[data-aw-role="tab-cleanup-menu"] [data-aw-tab-act="close-all"]')?.click();
+      await wait(120);
+      const afterDirtyCloseAll = {
+        remainingIds: pane.tabs.map((t) => t.id),
+        editorIntact: Boolean(ta.isConnected && ta.value === '{"unsaved":' && document.activeElement === ta),
+        toast: document.getElementById('aw-native-toast')?.textContent || '',
+      };
+
+      // Fix JSON to valid so auto-save completes cleanly, exit editor, then Close All Tabs closes everything
+      // even when Redux clearContent refuses to close the last active tab and tabs carry lastModified metadata!
+      ta.value = '{"title":"saved"}';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      for (let i = 0; i < 80 && document.getElementById('aw-ed-status')?.dataset?.state !== 'saved'; i++) await wait(25);
+      document.getElementById('aw-ed-exit')?.click();
+      await wait(80);
+      pane.tabs.push(mkTab('extra1.txt', { lastModified: 1734000000 }), mkTab('extra2.txt', { modifiedAt: '2026-12-13' }));
+      pane.activeTabId = 'tab-extra2.txt';
+      routerTabSearch = 'tab-extra2.txt';
+      refuseClearLastActive = true;
+      panelOpenDispatchedFalse = false;
+      syncTabBarDom();
+      for (const fn of listeners.slice()) fn();
+      await wait(120);
+      rightClickTab(2);
+      await wait(30);
+      document.querySelector('[data-aw-role="tab-ctx-menu"] [data-aw-tab-act="close-all"]')?.click();
+      await wait(100);
+      refuseClearLastActive = false;
+      const afterCleanCloseAll = {
+        remainingCount: pane.tabs.length,
+        routerCleared: routerTabSearch === '',
+        usedNativeCloseBtn: nativeCloseBtnClicks > 0,
+        panelClosed: panelOpenDispatchedFalse,
+        toast: document.getElementById('aw-native-toast')?.textContent || '',
+      };
+
+      // 4. Shift + Right-click escape hatch + Native Tab Menu Fallback Injection (no duplication)
+      pane.tabs.push(mkTab('n1.txt'), mkTab('n2.txt'));
+      pane.activeTabId = 'tab-n1.txt';
+      syncTabBarDom();
+      for (const fn of listeners.slice()) fn();
+      await wait(180);
+
+      rightClickTab(0, { shiftKey: true });
+      await wait(30);
+      const shiftSkippedCustomMenu = !document.querySelector('.aw-ctx-menu[data-aw-role="tab-ctx-menu"]');
+
+      const hostMenu = document.createElement('div');
+      hostMenu.setAttribute('role', 'menu');
+      hostMenu.style.cssText = 'position:fixed;top:40px;left:600px;width:200px;background:#fff;padding:4px;';
+      hostMenu.innerHTML = \`
+        <button role="menuitem">Close Tab</button>
+        <button role="menuitem">Close Other Tabs</button>
+        <button role="menuitem">Close Tabs to the Left</button>
+        <button role="menuitem">Close Tabs to the Right</button>
+      \`;
+      document.body.appendChild(hostMenu);
+      await wait(120);
+      const injectedNativeItem = hostMenu.querySelector('[data-aw-role="close-all-tabs-menu-item"]');
+      const injectedLabel = injectedNativeItem?.querySelector('.aw-host-menuitem-label')?.textContent || '';
+      injectedNativeItem?.click();
+      await wait(80);
+      const closedByNativeInjected = pane.tabs.length === 0;
+      hostMenu.remove();
+
+      // Also verify plain <div> portal menu (no role="menu" / role="menuitem") gets English Close All Tabs injected
+      const hostDivMenu = document.createElement('div');
+      hostDivMenu.style.cssText = 'position:fixed;top:40px;left:600px;width:210px;background:#fff;padding:4px;';
+      hostDivMenu.innerHTML = \`
+        <div>Close Tab</div>
+        <div>Close Other Tabs</div>
+        <div>Close Tabs to the Left</div>
+        <div>Close Tabs to the Right</div>
+      \`;
+      document.body.appendChild(hostDivMenu);
+      await wait(120);
+      const divInjectedLabel = hostDivMenu.querySelector('[data-aw-role="close-all-tabs-menu-item"] .aw-host-menuitem-label')?.textContent || '';
+      hostDivMenu.remove();
+
+      // Verify zero duplicate if host natively adds Close All Tabs
+      const hostMenuWithNative = document.createElement('div');
+      hostMenuWithNative.setAttribute('role', 'menu');
+      hostMenuWithNative.style.cssText = 'position:fixed;top:40px;left:600px;width:200px;background:#fff;padding:4px;';
+      hostMenuWithNative.innerHTML = \`
+        <button role="menuitem">Close Tab</button>
+        <button role="menuitem">Close Other Tabs</button>
+        <button role="menuitem">Close All Tabs</button>
+      \`;
+      document.body.appendChild(hostMenuWithNative);
+      await wait(120);
+      const noDupWhenHostHasIt = !hostMenuWithNative.querySelector('[data-aw-role="close-all-tabs-menu-item"]');
+      hostMenuWithNative.remove();
+
+      // 5. Optional hotkey binding in Settings Modal (storage tab) + editable input guard + global trigger
+      pane.tabs.push(mkTab('h1.txt'), mkTab('h2.txt'), mkTab('h3.txt'));
+      pane.activeTabId = 'tab-h1.txt';
+      syncTabBarDom();
+      for (const fn of listeners.slice()) fn();
+      await wait(180);
+
+      document.querySelector('#aw-companion-strip [data-aw-role="settings-btn"]')?.click();
+      await wait(60);
+      document.querySelector('[data-aw-sm-tab="storage"]')?.click();
+      await wait(60);
+      document.getElementById('aw-sm-closeall-rec')?.click();
+      await wait(30);
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'W', code: 'KeyW', altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await wait(40);
+      const recordedBtnText = document.getElementById('aw-sm-closeall-rec')?.textContent || '';
+      document.getElementById('aw-sm-save')?.click();
+      await wait(80);
+
+      // Inside chat input -> must NOT trigger
+      const chatInput = document.getElementById('chat-input');
+      chatInput.focus();
+      chatInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'W', code: 'KeyW', altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await wait(50);
+      const tabsAfterInputGuard = pane.tabs.length;
+
+      // Outside editable input -> triggers Close All Tabs!
+      chatInput.blur();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'W', code: 'KeyW', altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await wait(80);
+      const tabsAfterHotkey = pane.tabs.length;
+
+      // 6. Narrow strip ⋯ menu includes Close All Tabs with zero strip clipping
+      pane.tabs.push(mkTab('narrow1.txt'), mkTab('narrow2.txt'));
+      pane.activeTabId = 'tab-narrow1.txt';
+      syncTabBarDom();
+      const rightCol = document.getElementById('right-col');
+      rightCol.style.width = '340px';
+      for (const fn of listeners.slice()) fn();
+      await wait(180);
+      const strip = document.getElementById('aw-companion-strip');
+      const narrowNoClip = strip.scrollWidth <= strip.clientWidth + 1;
+      document.querySelector('#aw-companion-strip [data-aw-role="strip-more-btn"]')?.click();
+      await wait(40);
+      const narrowHasCloseAll = Boolean(document.querySelector('[data-aw-role="strip-more-menu"] [data-aw-more-act="close-all-tabs"]'));
+      window.AnchorWheelEntityActions.closeMenu();
+
+      return {
+        tabMenuCheck,
+        leftDisabledAtFirst,
+        rightDisabledAtLast,
+        afterCloseRight,
+        hasStripCleanBtn,
+        cleanupMenuOpened,
+        afterKeepAnchors,
+        keepAnchorsToast,
+        hasTreeCleanBtn,
+        hasUnsavedHint,
+        afterDirtyCloseAll,
+        afterCleanCloseAll,
+        shiftSkippedCustomMenu,
+        injectedLabel,
+        divInjectedLabel,
+        closedByNativeInjected,
+        noDupWhenHostHasIt,
+        recordedBtnText,
+        savedHotkey: savedSettings.closeAllTabsHotkey,
+        tabsAfterInputGuard,
+        tabsAfterHotkey,
+        narrowNoClip,
+        narrowHasCloseAll,
+      };
+    })()`);
+
+    assert.deepEqual(cdp.errors, []);
+    assert.deepEqual(res.tabMenuCheck, {
+      opened: true,
+      badge: '2 / 5',
+      hasCloseOne: true,
+      hasCloseOthers: true,
+      hasCloseLeft: true,
+      hasCloseRight: true,
+      hasCloseAll: true,
+      hasKeepAnchors: true,
+    });
+    assert.equal(res.leftDisabledAtFirst, true);
+    assert.equal(res.rightDisabledAtLast, true);
+    assert.deepEqual(res.afterCloseRight, ['tab-report.md', 'tab-a.txt', 'tab-b.txt']);
+    assert.equal(res.hasStripCleanBtn, true);
+    assert.equal(res.cleanupMenuOpened, true);
+    assert.deepEqual(res.afterKeepAnchors, ['tab-report.md']);
+    assert.ok(res.keepAnchorsToast.includes('已保留母页') && res.keepAnchorsToast.includes('2'));
+    assert.equal(res.hasTreeCleanBtn, true);
+    assert.equal(res.hasUnsavedHint, true);
+    assert.deepEqual(res.afterDirtyCloseAll.remainingIds, ['tab-draft.json']);
+    assert.equal(res.afterDirtyCloseAll.editorIntact, true);
+    assert.ok(res.afterDirtyCloseAll.toast.includes('保留 1 个'));
+    assert.equal(res.afterCleanCloseAll.remainingCount, 0);
+    assert.equal(res.afterCleanCloseAll.routerCleared, true);
+    assert.equal(res.afterCleanCloseAll.usedNativeCloseBtn, true);
+    assert.equal(res.afterCleanCloseAll.panelClosed, true);
+    assert.ok(res.afterCleanCloseAll.toast.includes('已关闭全部'));
+    assert.equal(res.shiftSkippedCustomMenu, true);
+    assert.equal(res.injectedLabel, 'Close All Tabs');
+    assert.equal(res.divInjectedLabel, 'Close All Tabs');
+    assert.equal(res.closedByNativeInjected, true);
+    assert.equal(res.noDupWhenHostHasIt, true);
+    assert.equal(res.savedHotkey, 'Alt+Shift+W');
+    assert.ok(res.recordedBtnText.includes('W'));
+    assert.equal(res.tabsAfterInputGuard, 3);
+    assert.equal(res.tabsAfterHotkey, 0);
+    assert.equal(res.narrowNoClip, true);
+    assert.equal(res.narrowHasCloseAll, true);
   } finally {
     try { ws?.close(); } catch {}
     if (browserProc) {

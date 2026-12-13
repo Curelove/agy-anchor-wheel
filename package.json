@@ -1,6 +1,6 @@
 {
   "name": "agy-anchor-wheel",
-  "version": "0.19.0",
+  "version": "0.19.1-beta.1",
   "description": "Dual-mode Antigravity side-pane enhancer & workbench: WebGL2 GPU light-table Image Board, video cut detection & +-3 frame seam inspection with timestamp contact sheets, unified 6-surface entity context menu & Mode 2 CDP composer bridge, cross-format coordinate citations, manual Markdown Plugin Preview, 3-tier video/audio review studio, zero-dep Adobe & Office/PDF/Notebook/SQLite/3D preview, Bilateral Wheel, folder navigation, Obsidian backlinks, and encoding repair.",
   "type": "module",
   "main": "sidecars/anchor_wheel/main.mjs",
@@ -10,6 +10,7 @@
     "remove:plugin": "node scripts/remove-plugin.mjs",
     "package:release": "node scripts/package-release.mjs",
     "release:publish": "node scripts/publish-release.mjs",
+    "release:promote": "node scripts/promote-beta.mjs",
     "standalone": "node sidecars/anchor_wheel/main.mjs --standalone --no-cdp --port 18920",
     "audit:visual": "node tests/visual_audit.mjs"
   },

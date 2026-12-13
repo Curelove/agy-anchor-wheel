@@ -6,10 +6,12 @@ import { fileURLToPath } from 'node:url';
 import {
   extractCompatTarget,
   getExpectedArtifacts,
+  isPrereleaseVersion,
   parseReleaseNotesMarkdown,
   readRepoMetadata,
   resolveReleaseNotes,
 } from '../scripts/publish-release.mjs';
+import { computePromotedVersion, promoteReleaseNotesText } from '../scripts/promote-beta.mjs';
 import { extractTargetAgyFromNotes } from '../sidecars/anchor_wheel/backend/update_service.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -61,4 +63,23 @@ test('current version release notes and GitHub Actions workflow are configured c
   assert.ok(wf.includes('npm run package:release'));
   assert.ok(wf.includes('gh release create'));
   assert.ok(wf.includes('gh release upload'));
+  assert.ok(wf.includes('--prerelease'));
+});
+
+test('beta prerelease detection and one-command beta-to-stable promotion helpers work cleanly', () => {
+  assert.equal(isPrereleaseVersion('v0.19.1-beta.1'), true);
+  assert.equal(isPrereleaseVersion('0.20.0-rc.2'), true);
+  assert.equal(isPrereleaseVersion('v0.19.1'), false);
+  assert.equal(computePromotedVersion('0.19.1-beta.1'), '0.19.1');
+  assert.throws(() => computePromotedVersion('0.19.1'));
+
+  const promoted = promoteReleaseNotesText(
+    '# v0.19.1-beta.1 [Beta 测试版] — 标签批量清理\n\n<!-- aw-compat: agy=2.34.x -->\n\n> [!NOTE]\n> 本版本为 Beta 预发布测试版，验证通过后将转正。\n\n- 下载 `agy-anchor-wheel-v0.19.1-beta.1.zip`',
+    '0.19.1-beta.1',
+    '0.19.1'
+  );
+  assert.ok(promoted.startsWith('# v0.19.1 — 标签批量清理'));
+  assert.ok(promoted.includes('<!-- aw-compat: agy=2.34.x -->'));
+  assert.ok(promoted.includes('agy-anchor-wheel-v0.19.1.zip'));
+  assert.equal(promoted.includes('beta.1'), false);
 });
