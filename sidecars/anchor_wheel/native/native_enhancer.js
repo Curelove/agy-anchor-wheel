@@ -2958,103 +2958,6 @@
     return true;
   }
 
-  const NATIVE_TAB_MENU_ITEM_RE =
-    /^(?:Close Tab|Close Other Tabs|Close Tabs to the Left|Close Tabs to the Right|Close Panel|关闭标签页?|关闭当前标签|关闭其他标签页?|关闭左侧标签页?|关闭右侧标签页?|关闭面板)$/i;
-  const NATIVE_CLOSE_ALL_ITEM_RE = /^(?:Close All Tabs|Close All|关闭全部标签页?|关闭所有标签页?)$/i;
-
-  function findOpenNativeTabContextMenus() {
-    const found = new Set();
-    const candidates = Array.from(D.querySelectorAll('[role="menu"]')).filter(
-      (el) => el.getAttribute('data-aw-owned') !== '1'
-    );
-    for (const menu of candidates) {
-      const r = menu.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      const items = Array.from(menu.querySelectorAll('[role="menuitem"], button')).filter(
-        (el) => el.getAttribute('data-aw-owned') !== '1'
-      );
-      const texts = items.map((el) => String(el.textContent || el.getAttribute('aria-label') || '').trim());
-      const matches = texts.filter((txt) => NATIVE_TAB_MENU_ITEM_RE.test(txt));
-      if (matches.length >= 2) found.add(menu);
-    }
-    if (!found.size) {
-      // Fallback: support host React portals that omit role="menu" or use <div>/<li> items
-      for (const el of D.querySelectorAll('button, [role="menuitem"], div, li, a')) {
-        if (el.getAttribute('data-aw-owned') === '1') continue;
-        if (el.children.length > 2) continue;
-        const txt = String(el.textContent || '').trim();
-        if (!txt || txt.length > 40) continue;
-        if (!/^(?:Close Other Tabs|Close Tabs to the (?:Left|Right)|关闭其他标签页?|关闭(?:左侧|右侧)标签页?)$/i.test(txt)) continue;
-        let box = el.parentElement;
-        for (let up = 0; up < 2 && box && box !== D.body; up++, box = box.parentElement) {
-          if (box.getAttribute?.('data-aw-owned') === '1') break;
-          const r = box.getBoundingClientRect();
-          if (r.width <= 0 || r.height <= 0 || r.width > 420 || r.height > 460) continue;
-          const sibTexts = Array.from(box.children)
-            .filter((c) => c.getAttribute?.('data-aw-owned') !== '1')
-            .map((c) => String(c.textContent || '').trim());
-          if (sibTexts.filter((t) => NATIVE_TAB_MENU_ITEM_RE.test(t)).length >= 2) {
-            found.add(box);
-            break;
-          }
-        }
-      }
-    }
-    return Array.from(found);
-  }
-
-  function enhanceNativeTabContextMenus() {
-    if (destroyed) return false;
-    const menus = findOpenNativeTabContextMenus();
-    if (!menus.length) return false;
-    let enhanced = false;
-    for (const menuEl of menus) {
-      let nativeItems = Array.from(menuEl.querySelectorAll('[role="menuitem"], button')).filter(
-        (el) => el.getAttribute('data-aw-owned') !== '1'
-      );
-      if (nativeItems.length < 2) {
-        nativeItems = Array.from(menuEl.children).filter((el) => el.getAttribute?.('data-aw-owned') !== '1');
-      }
-      const nativeTexts = nativeItems.map((el) => String(el.textContent || el.getAttribute('aria-label') || '').trim());
-      if (nativeTexts.some((txt) => NATIVE_CLOSE_ALL_ITEM_RE.test(txt))) {
-        menuEl.querySelector('[data-aw-role="close-all-tabs-menu-item"]')?.remove();
-        continue;
-      }
-      const preferEnglish = nativeTexts.length > 0 && !/[\u4e00-\u9fff]/.test(nativeTexts.join(' '));
-      const labelText = preferEnglish ? 'Close All Tabs' : '关闭全部标签页';
-      let item = menuEl.querySelector('[data-aw-role="close-all-tabs-menu-item"]');
-      if (item) {
-        const lbl = item.querySelector('.aw-host-menuitem-label');
-        if (lbl) lbl.textContent = labelText;
-        enhanced = true;
-        continue;
-      }
-      item = markOwned(D.createElement('button'));
-      item.type = 'button';
-      item.className = 'aw-host-menuitem';
-      item.setAttribute('data-aw-role', 'close-all-tabs-menu-item');
-      item.setAttribute('data-aw-tone', 'danger');
-      item.setAttribute('role', 'menuitem');
-      item.tabIndex = 0;
-      const hkLabel = settings.closeAllTabsHotkey && S?.formatHotkeyLabel
-        ? S.formatHotkeyLabel(settings.closeAllTabsHotkey, { compact: true })
-        : (settings.closeAllTabsHotkey || '');
-      item.innerHTML = `${S.ICONS.closeAllTabs || S.ICONS.close}<span class="aw-host-menuitem-label">${S?.esc ? S.esc(labelText) : labelText}</span>${
-        hkLabel ? `<span class="aw-ctx-kbd">${S?.esc ? S.esc(hkLabel) : hkLabel}</span>` : ''
-      }`;
-      item.addEventListener('mousedown', (ev) => ev.stopPropagation());
-      item.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        dismissNativeOverflowMenu(menuEl, null);
-        closeNativeTabsBatch('all');
-      });
-      menuEl.appendChild(item);
-      enhanced = true;
-    }
-    return enhanced;
-  }
-
   function extractNativeTabTargetFromEvent(rawEl) {
     const el = rawEl && rawEl.nodeType === 1 ? rawEl : rawEl?.parentElement;
     if (!el || el.closest?.('[data-aw-owned="1"]')) return null;
@@ -3355,15 +3258,13 @@
       menuEnhanceRaf = requestAnimationFrame(() => {
         menuEnhanceRaf = 0;
         enhanceNativeOverflowMenus();
-        enhanceNativeTabContextMenus();
       });
     }
     if (retries) {
-      for (const delay of [35, 110, 240]) {
+      for (const delay of [35, 110]) {
         const tid = setTimeout(() => {
           menuEnhanceTimers = menuEnhanceTimers.filter((x) => x !== tid);
           enhanceNativeOverflowMenus();
-          enhanceNativeTabContextMenus();
         }, delay);
         menuEnhanceTimers.push(tid);
       }
@@ -7090,12 +6991,7 @@
       cancelPendingHold();
     }
     // Shift + Right-click acts as an explicit escape hatch to always open the host's native context menu
-    if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
-      if (ev.target?.closest?.('.agy-aux-tab')) {
-        scheduleOverflowMenuEnhance({ retries: true });
-      }
-      return;
-    }
+    if (ev.shiftKey && !ev.altKey && !ev.ctrlKey && !ev.metaKey) return;
     const selCtx = extractRightSelectionContext(ev.target);
     if (selCtx) {
       ev.preventDefault();
@@ -7547,11 +7443,7 @@
         if (!m.addedNodes || !m.addedNodes.length) continue;
         for (const node of m.addedNodes) {
           if (node.nodeType !== 1 || node.getAttribute?.('data-aw-owned') === '1') continue;
-          if (
-            node.matches?.('[role="menu"]') ||
-            node.querySelector?.('[role="menu"]') ||
-            (node.textContent && /(?:Close Other Tabs|Close Tabs to the (?:Left|Right)|关闭其他标签|关闭(?:左侧|右侧)标签)/i.test(node.textContent))
-          ) {
+          if (node.matches?.('[role="menu"]') || node.querySelector?.('[role="menu"]')) {
             scheduleOverflowMenuEnhance({ retries: false });
             break;
           }

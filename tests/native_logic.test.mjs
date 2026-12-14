@@ -4320,7 +4320,7 @@ test('Mode 1 native_enhancer: Media Studio decoupled strategy, zero-double-audio
   }
 });
 
-test('Mode 1 native_enhancer: Tab Context Menu, Close All Tabs, Anchor & Unsaved Editor Protection, Native Fallback Injection & Optional Hotkey', async (t) => {
+test('Mode 1 native_enhancer: Tab Context Menu, Close All Tabs, Anchor & Unsaved Editor Protection & Optional Hotkey', async (t) => {
   const { DEFAULT_SETTINGS, sanitizeSettings } = await import('../sidecars/anchor_wheel/backend/state_store.mjs');
   assert.equal(DEFAULT_SETTINGS.closeAllTabsHotkey, '');
   assert.equal(sanitizeSettings({ closeAllTabsHotkey: 'alt+shift+w' }).closeAllTabsHotkey, 'Alt+Shift+W');
@@ -4693,7 +4693,7 @@ test('Mode 1 native_enhancer: Tab Context Menu, Close All Tabs, Anchor & Unsaved
         toast: document.getElementById('aw-native-toast')?.textContent || '',
       };
 
-      // 4. Shift + Right-click escape hatch + Native Tab Menu Fallback Injection (no duplication)
+      // 4. Shift + Right-click cleanly yields to the host's untouched native context menu
       pane.tabs.push(mkTab('n1.txt'), mkTab('n2.txt'));
       pane.activeTabId = 'tab-n1.txt';
       syncTabBarDom();
@@ -4704,6 +4704,7 @@ test('Mode 1 native_enhancer: Tab Context Menu, Close All Tabs, Anchor & Unsaved
       await wait(30);
       const shiftSkippedCustomMenu = !document.querySelector('.aw-ctx-menu[data-aw-role="tab-ctx-menu"]');
 
+      // Verify host native tab menus are left completely untouched (no injected Close All item)
       const hostMenu = document.createElement('div');
       hostMenu.setAttribute('role', 'menu');
       hostMenu.style.cssText = 'position:fixed;top:40px;left:600px;width:200px;background:#fff;padding:4px;';
@@ -4715,40 +4716,11 @@ test('Mode 1 native_enhancer: Tab Context Menu, Close All Tabs, Anchor & Unsaved
       \`;
       document.body.appendChild(hostMenu);
       await wait(120);
-      const injectedNativeItem = hostMenu.querySelector('[data-aw-role="close-all-tabs-menu-item"]');
-      const injectedLabel = injectedNativeItem?.querySelector('.aw-host-menuitem-label')?.textContent || '';
-      injectedNativeItem?.click();
-      await wait(80);
-      const closedByNativeInjected = pane.tabs.length === 0;
+      const hostMenuUntouched = !hostMenu.querySelector('[data-aw-role="close-all-tabs-menu-item"]');
       hostMenu.remove();
-
-      // Also verify plain <div> portal menu (no role="menu" / role="menuitem") gets English Close All Tabs injected
-      const hostDivMenu = document.createElement('div');
-      hostDivMenu.style.cssText = 'position:fixed;top:40px;left:600px;width:210px;background:#fff;padding:4px;';
-      hostDivMenu.innerHTML = \`
-        <div>Close Tab</div>
-        <div>Close Other Tabs</div>
-        <div>Close Tabs to the Left</div>
-        <div>Close Tabs to the Right</div>
-      \`;
-      document.body.appendChild(hostDivMenu);
-      await wait(120);
-      const divInjectedLabel = hostDivMenu.querySelector('[data-aw-role="close-all-tabs-menu-item"] .aw-host-menuitem-label')?.textContent || '';
-      hostDivMenu.remove();
-
-      // Verify zero duplicate if host natively adds Close All Tabs
-      const hostMenuWithNative = document.createElement('div');
-      hostMenuWithNative.setAttribute('role', 'menu');
-      hostMenuWithNative.style.cssText = 'position:fixed;top:40px;left:600px;width:200px;background:#fff;padding:4px;';
-      hostMenuWithNative.innerHTML = \`
-        <button role="menuitem">Close Tab</button>
-        <button role="menuitem">Close Other Tabs</button>
-        <button role="menuitem">Close All Tabs</button>
-      \`;
-      document.body.appendChild(hostMenuWithNative);
-      await wait(120);
-      const noDupWhenHostHasIt = !hostMenuWithNative.querySelector('[data-aw-role="close-all-tabs-menu-item"]');
-      hostMenuWithNative.remove();
+      pane.tabs.length = 0;
+      pane.activeTabId = '';
+      syncTabBarDom();
 
       // 5. Optional hotkey binding in Settings Modal (storage tab) + editable input guard + global trigger
       pane.tabs.push(mkTab('h1.txt'), mkTab('h2.txt'), mkTab('h3.txt'));
@@ -4811,10 +4783,7 @@ test('Mode 1 native_enhancer: Tab Context Menu, Close All Tabs, Anchor & Unsaved
         afterDirtyCloseAll,
         afterCleanCloseAll,
         shiftSkippedCustomMenu,
-        injectedLabel,
-        divInjectedLabel,
-        closedByNativeInjected,
-        noDupWhenHostHasIt,
+        hostMenuUntouched,
         recordedBtnText,
         savedHotkey: savedSettings.closeAllTabsHotkey,
         tabsAfterInputGuard,
@@ -4853,10 +4822,7 @@ test('Mode 1 native_enhancer: Tab Context Menu, Close All Tabs, Anchor & Unsaved
     assert.equal(res.afterCleanCloseAll.panelClosed, true);
     assert.ok(res.afterCleanCloseAll.toast.includes('已关闭全部'));
     assert.equal(res.shiftSkippedCustomMenu, true);
-    assert.equal(res.injectedLabel, 'Close All Tabs');
-    assert.equal(res.divInjectedLabel, 'Close All Tabs');
-    assert.equal(res.closedByNativeInjected, true);
-    assert.equal(res.noDupWhenHostHasIt, true);
+    assert.equal(res.hostMenuUntouched, true);
     assert.equal(res.savedHotkey, 'Alt+Shift+W');
     assert.ok(res.recordedBtnText.includes('W'));
     assert.equal(res.tabsAfterInputGuard, 3);
