@@ -33,6 +33,7 @@
   const EDITOR_OVERLAY_ID = 'aw-native-editor-overlay';
   const IMAGE_BOARD_OVERLAY_ID = 'aw-native-board-overlay';
   const UPDATE_PUSH_ID = 'aw-native-update-push';
+  const CONFLICT_NOTICE_ID = 'aw-native-conflict-notice';
   const GUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
   let destroyed = false;
@@ -117,8 +118,17 @@
   };
   let latestUpdateInfo = null;
   let latestFfmpegStatus = BOOT.ffmpegStatus || null;
+  let latestBackendConflictReport = BOOT.conflictReport || null;
   let bgUpdateAttempted = false;
+  let bgConflictAttempted = false;
+  let bgConflictTimer = null;
   let sessionDismissedUpdateVer = '';
+  const liveRuntimeInterceptions = new Map();
+  const notifiedConflictIdsThisSession = new Set();
+  let pendingRightClickProbe = null;
+  let rightClickProbeTimer = null;
+  let lastFocusInRightPane = false;
+  let overlayFindCtrl = null;
 
   function applyThemeAttr(el, { isPanelHost = false } = {}) {
     if (!el || !el.setAttribute) return;
@@ -147,6 +157,7 @@
     applyThemeAttr(D.getElementById(EDITOR_OVERLAY_ID), { isPanelHost: true });
     applyThemeAttr(D.getElementById(IMAGE_BOARD_OVERLAY_ID), { isPanelHost: true });
     applyThemeAttr(D.getElementById(UPDATE_PUSH_ID));
+    applyThemeAttr(D.getElementById(CONFLICT_NOTICE_ID));
     fileFinderModalInstance?.setTheme?.(settings?.theme || 'auto');
     fileFinderModalInstance?.setClickMotion?.(Boolean(settings?.uiClickMotionEnabled));
   }
@@ -4785,6 +4796,7 @@
   }
 
   function teardownActiveFileOverlaysForSwitch() {
+    try { overlayFindCtrl?.close?.(); } catch {}
     if (editorInstance?.isDirty?.()) void editorInstance.flushIfValid?.();
     closeEditorOverlay({ restoreSiblings: true });
     closeImageBoardOverlay({ restoreSiblings: true });
@@ -5396,6 +5408,366 @@
     D.body.appendChild(card);
   }
 
+  function closeConflictNoticeCard() {
+    D.getElementById(CONFLICT_NOTICE_ID)?.remove();
+  }
+
+  function identifyForeignMenuSource(menuEl) {
+    if (!menuEl) return { sourceId: 'unknown-plugin', sourceName: '其他已启用插件', kind: 'right_click_menu' };
+    const cls = String(menuEl.className || '');
+    if (
+      menuEl.hasAttribute?.('data-ag-prism-ctx-menu') ||
+      menuEl.hasAttribute?.('data-ag-cs-prism-box') ||
+      /\bag-cs-ctx-menu\b|\bag-prism/i.test(cls)
+    ) {
+      return { sourceId: 'obsidian-prism', sourceName: 'Obsidian Prism', kind: 'right_click_menu' };
+    }
+    const idAttr = String(menuEl.id || '');
+    if (idAttr && !/^radix-|^menu-/i.test(idAttr)) {
+      return { sourceId: `runtime:${idAttr.slice(0, 32)}`, sourceName: '其他已启用插件', kind: 'right_click_menu' };
+    }
+    return { sourceId: 'runtime:other-plugin', sourceName: '其他已启用插件', kind: 'right_click_menu' };
+  }
+
+  function collectVisibleForeignMenus() {
+    const out = [];
+    const nodes = D.querySelectorAll('[role="menu"], [data-ag-prism-ctx-menu], .ag-cs-ctx-menu');
+    for (const el of nodes) {
+      if (!el || el.closest?.('[data-aw-owned="1"]')) continue;
+      const r = el.getBoundingClientRect?.();
+      if (r && r.width > 20 && r.height > 20) out.push(el);
+    }
+    return out;
+  }
+
+  function collectLiveRuntimeConflictItems() {
+    const items = [];
+    const ownRightClickOn =
+      settings?.tabContextMenuEnabled !== false || settings?.rightPaneSelectionMenuEnabled !== false;
+    try {
+      const prismCtxState = W.__agPrismContextMenu?.getState?.() || W.__agPrismContextMenuBtw?.getState?.();
+      if (ownRightClickOn && prismCtxState && prismCtxState.active) {
+        items.push({
+          id: 'obsidian-prism:right_click_menu',
+          kind: 'right_click_menu',
+          severity: 'confirmed',
+          area: settings?.tabContextMenuEnabled !== false ? 'tabs' : 'preview',
+          areas:
+            settings?.tabContextMenuEnabled !== false && settings?.rightPaneSelectionMenuEnabled !== false
+              ? ['tabs', 'preview', 'interaction']
+              : settings?.tabContextMenuEnabled !== false
+              ? ['tabs', 'interaction']
+              : ['preview', 'interaction'],
+          sourceId: 'obsidian-prism',
+          sourceName: 'Obsidian Prism',
+          sourceVersion: '',
+          title:
+            settings?.tabContextMenuEnabled !== false && settings?.rightPaneSelectionMenuEnabled !== false
+              ? '右侧标签与正文右键菜单冲突'
+              : settings?.tabContextMenuEnabled !== false
+              ? '右侧标签右键菜单冲突'
+              : '右侧正文右键菜单冲突',
+          summary: 'Obsidian Prism 也在接管右侧标签和正文右键，点击时会先弹出它的菜单。',
+          why: 'Obsidian Prism 将右键监听挂在最外层窗口并阻止事件继续传递，本插件在底层无法强行盖过，只能由其中一方关闭右键菜单接管。',
+          switchName: '会话直触右键菜单 (/btw)',
+          evidence: ['运行状态核实：当前窗口内 Obsidian Prism 右键菜单处于激活状态'],
+          suggestions: [
+            '保留 Obsidian Prism 的右键菜单（推荐退让）：点下方「停用本插件右键菜单」，由锚点轮盘让出右侧右键接管即可彻底消除冲突。',
+            '保留锚点轮盘的右键菜单：底层无法绕过对方拦截，需到 Obsidian Prism 设置中关闭「会话直触右键菜单 (/btw)」，或停用对方插件。',
+          ],
+          quickAction: { kind: 'disable_own_ctx_menu', label: '停用本插件右键菜单' },
+          detectedBy: 'runtime',
+        });
+      }
+    } catch {}
+
+    try {
+      if (D.querySelector('[data-ag-vtabs-tab="1"]')) {
+        items.push({
+          id: 'obsidian-prism:vertical_tabs_layout',
+          kind: 'vertical_tabs_layout',
+          severity: 'confirmed',
+          area: 'tabs',
+          areas: ['tabs'],
+          sourceId: 'obsidian-prism',
+          sourceName: 'Obsidian Prism',
+          sourceVersion: '',
+          title: '右侧标签栏排布方式冲突',
+          summary: '当前窗口检测到竖排标签栏正在运行，可能与本插件顶部伴生条及标签定位互相干扰。',
+          why: '竖排标签栏改写了右侧原生标签栏的排布结构。',
+          switchName: '竖排标签栏',
+          evidence: ['运行状态核实：当前页面存在竖排标签栏节点'],
+          suggestions: ['如出现顶部按钮错位，可在对方设置中关闭竖排标签栏，改用锚点轮盘的「竖向层级树」。'],
+          quickAction: { label: '查看层级树设置', targetTab: 'modes' },
+          detectedBy: 'runtime',
+        });
+      }
+    } catch {}
+
+    try {
+      const col = getRightPaneColumn();
+      const contentWrap = getContentContainer(col);
+      if (contentWrap) {
+        const cr = contentWrap.getBoundingClientRect();
+        if (cr.width > 160 && cr.height > 160) {
+          const foreignOverlays = Array.from(contentWrap.children).filter((child) => {
+            if (!child || child.getAttribute?.('data-aw-owned') === '1') return false;
+            const cs = W.getComputedStyle?.(child);
+            if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+            if (cs.position !== 'absolute' && cs.position !== 'fixed') return false;
+            const r = child.getBoundingClientRect();
+            const isPrismOmni = /ag-prism|omni/i.test(`${child.id || ''} ${child.className || ''}`);
+            return isPrismOmni && r.width >= cr.width * 0.72 && r.height >= cr.height * 0.72;
+          });
+          if (foreignOverlays.length) {
+            items.push({
+              id: 'obsidian-prism:preview_and_links',
+              kind: 'preview_and_links',
+              severity: 'confirmed',
+              area: 'preview',
+              areas: ['preview'],
+              sourceId: 'obsidian-prism',
+              sourceName: 'Obsidian Prism',
+              sourceVersion: '',
+              title: '右侧文档预览层发生重叠',
+              summary: '当前右侧预览区域内已存在其他插件的全屏预览覆层，可能盖住锚点轮盘的文档预览或媒体工具条。',
+              why: '两个插件同时在右侧内容区挂载了自己的预览覆层。',
+              switchName: '',
+              evidence: ['运行状态核实：右侧内容容器内检测到第三方全幅预览覆层'],
+              suggestions: ['可在其中一个插件里按需关闭同类文档预览，保留更顺手的一套即可。'],
+              quickAction: { label: '查看内容预览设置', targetTab: 'preview' },
+              detectedBy: 'runtime',
+            });
+          }
+        }
+      }
+    } catch {}
+
+    try {
+      const rootStyle = W.getComputedStyle?.(D.documentElement);
+      const zoomVal = Number.parseFloat(rootStyle?.zoom || '1');
+      if (Number.isFinite(zoomVal) && Math.abs(zoomVal - 1) > 0.05) {
+        items.push({
+          id: 'runtime:root_scale_override',
+          kind: 'global_css_override',
+          severity: 'notice',
+          area: 'appearance',
+          areas: ['appearance'],
+          sourceId: 'runtime:host-style',
+          sourceName: '全局缩放样式',
+          sourceVersion: '',
+          title: '页面根缩放比例被改动',
+          summary: '检测到窗口根样式的缩放比例不是默认值，可能导致悬浮菜单或轮盘落点出现轻微偏移。',
+          why: '有插件或自定义样式改写了 html 的 zoom 属性，会影响基于窗口坐标计算的弹出位置。',
+          switchName: '',
+          evidence: [`运行状态核实：当前页面根 zoom 为 ${zoomVal.toFixed(2)}`],
+          suggestions: ['如发现轮盘或菜单偏离光标，建议改用软件自带缩放（Ctrl + / -）而非自定义样式缩放。'],
+          quickAction: null,
+          detectedBy: 'runtime',
+        });
+      }
+    } catch {}
+
+    try {
+      const diag = getHostCompatibilityDiag();
+      if (diag && (!diag.hasRedux || !diag.hasBrowserCtx)) {
+        const missing = [!diag.hasRedux && '标签状态读取', !diag.hasBrowserCtx && '文件打开接口'].filter(Boolean);
+        items.push({
+          id: 'runtime:host_bridge_degraded',
+          kind: 'host_bridge_degraded',
+          severity: 'potential',
+          area: 'appearance',
+          areas: ['appearance', 'tabs'],
+          sourceId: 'runtime:host-env',
+          sourceName: 'Antigravity 页面接口',
+          sourceVersion: '',
+          title: '右侧栏部分页面接口未就绪',
+          summary: `当前窗口未能读取到${missing.join('与')}，部分原生侧栏功能可能受限。`,
+          why: '软件刚升级或有其他插件重写了页面容器结构时，可能出现界面接口短暂失联。',
+          switchName: '',
+          evidence: [`运行状态核实：缺失 ${missing.join('、')}`],
+          suggestions: [
+            '可先在 Antigravity 插件列表里重新开关一次锚点轮盘，或在「外观与高级」中检查更新。',
+            '若升级后暂未适配，可直接使用官方侧边栏里的「锚点轮盘工作台」。',
+          ],
+          quickAction: { label: '检查插件更新', targetTab: 'storage' },
+          detectedBy: 'runtime',
+        });
+      }
+    } catch {}
+
+    for (const rec of liveRuntimeInterceptions.values()) {
+      if (rec.kind === 'right_click_menu' && !ownRightClickOn) continue;
+      items.push({ ...rec });
+    }
+    return items;
+  }
+
+  function getMergedConflictReport() {
+    const rtItems = collectLiveRuntimeConflictItems();
+    const ignored = Array.isArray(settings?.ignoredConflictIds) ? settings.ignoredConflictIds : [];
+    if (S?.mergeConflictReports) {
+      return S.mergeConflictReports(latestBackendConflictReport, rtItems, ignored);
+    }
+    return {
+      ok: true,
+      scannedCount: Number(latestBackendConflictReport?.scannedCount || 0),
+      hasRuntimeProbe: true,
+      items: rtItems,
+      ignoredConflictIds: ignored,
+      summary: {
+        totalActive: rtItems.length,
+        actionableCount: rtItems.length,
+        confirmedCount: rtItems.filter((x) => x.severity === 'confirmed').length,
+        potentialCount: rtItems.filter((x) => x.severity === 'potential').length,
+        noticeCount: rtItems.filter((x) => x.severity === 'notice').length,
+        ignoredCount: 0,
+        shouldExpandTab: rtItems.length > 0,
+        highestSeverity: rtItems.length ? 'confirmed' : 'none',
+        affectedAreas: [],
+        activeItems: rtItems,
+        ignoredItems: [],
+      },
+    };
+  }
+
+  function showConflictInterceptionNotice(item) {
+    if (destroyed || !item || !item.id) return;
+    const ignored = new Set(Array.isArray(settings?.ignoredConflictIds) ? settings.ignoredConflictIds : []);
+    const muted = new Set(Array.isArray(settings?.mutedConflictToastIds) ? settings.mutedConflictToastIds : []);
+    if (ignored.has(item.id) || muted.has(item.id) || notifiedConflictIdsThisSession.has(item.id)) return;
+    if (settingsModalInstance?.isOpen?.()) return;
+    notifiedConflictIdsThisSession.add(item.id);
+    closeConflictNoticeCard();
+
+    const esc = S?.esc || ((v) => String(v || ''));
+    const card = markOwned(D.createElement('div'));
+    card.id = CONFLICT_NOTICE_ID;
+    card.className = 'aw-conflict-notice-card';
+    applyThemeAttr(card);
+    card.innerHTML = `
+      <div class="aw-conflict-notice-spine" aria-hidden="true"></div>
+      <div class="aw-conflict-notice-main">
+        <div class="aw-conflict-notice-head">
+          <strong class="aw-conflict-notice-title">刚才的右键菜单被其他插件拦住了</strong>
+          <button type="button" class="aw-tray-btn aw-conflict-notice-close" data-aw-cfn-act="dismiss" title="关闭">${S.ICONS.close}</button>
+        </div>
+        <div class="aw-conflict-notice-body">来源可能是 ${esc(item.sourceName || '其他已启用插件')}，导致本插件的右键菜单未能弹出。</div>
+        <div class="aw-conflict-notice-actions">
+          <button type="button" class="aw-ghost-btn" data-aw-cfn-act="mute">不再提醒</button>
+          <button type="button" class="aw-primary-btn" data-aw-cfn-act="detail">查看详情</button>
+        </div>
+      </div>
+    `;
+    card.addEventListener('click', (e) => e.stopPropagation());
+    card.addEventListener('mousedown', (e) => e.stopPropagation());
+    card.querySelector('[data-aw-cfn-act="dismiss"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeConflictNoticeCard();
+    });
+    card.querySelector('[data-aw-cfn-act="mute"]')?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      closeConflictNoticeCard();
+      const res = await callRpc('ignoreConflict', { conflictId: item.id, ignored: true, muteToastOnly: true }, 5000);
+      if (res?.ok && res.settings) settings = res.settings;
+      if (res?.conflictReport) latestBackendConflictReport = res.conflictReport;
+    });
+    card.querySelector('[data-aw-cfn-act="detail"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeConflictNoticeCard();
+      openSettingsModal({ initialTab: 'conflicts' });
+    });
+    D.body.appendChild(card);
+  }
+
+  function evaluatePendingRightClickProbe() {
+    const probe = pendingRightClickProbe;
+    pendingRightClickProbe = null;
+    if (rightClickProbeTimer) {
+      clearTimeout(rightClickProbeTimer);
+      rightClickProbeTimer = null;
+    }
+    if (destroyed || !probe || probe.reachedAw) return;
+    if (holdWheelActiveButton === 2 || wheelInstance?.isOpen?.() || bilateralInstance?.isOpen?.()) return;
+    const nowMenus = collectVisibleForeignMenus();
+    const newMenu = nowMenus.find((m) => !probe.existingMenus.has(m)) || nowMenus[0] || null;
+    if (!newMenu) return;
+    const src = identifyForeignMenuSource(newMenu);
+    const id = `${src.sourceId}:right_click_menu`;
+    const prev = liveRuntimeInterceptions.get(id);
+    const record = {
+      id,
+      kind: 'right_click_menu',
+      severity: 'confirmed',
+      area: probe.kind === 'tab' ? 'tabs' : 'preview',
+      areas: probe.kind === 'tab' ? ['tabs', 'interaction'] : ['preview', 'interaction'],
+      sourceId: src.sourceId,
+      sourceName: src.sourceName,
+      sourceVersion: '',
+      title: probe.kind === 'tab' ? '右侧标签右键菜单冲突' : '右侧正文右键菜单冲突',
+      summary: `刚才在右侧${probe.kind === 'tab' ? '标签页' : '文档区'}点右键时，被 ${src.sourceName} 的菜单提前拦下。`,
+      why: `${src.sourceName} 在更外层拦截了鼠标右键并阻止事件继续传递，本插件无法从底层强行覆盖，只能由其中一方关闭右键菜单接管。`,
+      switchName: src.sourceId === 'obsidian-prism' ? '会话直触右键菜单 (/btw)' : '',
+      evidence: [
+        `刚才实测拦截：在右侧${probe.kind === 'tab' ? '标签页' : '文档区'}点右键后弹出了 ${src.sourceName} 的菜单`,
+      ],
+      suggestions: [
+        `保留 ${src.sourceName} 的右键菜单（推荐退让）：点下方「停用本插件右键菜单」，由锚点轮盘让出右侧右键接管即可彻底消除冲突。`,
+        src.sourceId === 'obsidian-prism'
+          ? '保留锚点轮盘的右键菜单：底层无法绕过对方拦截，需到 Obsidian Prism 设置中关闭「会话直触右键菜单 (/btw)」，或停用对方插件。'
+          : `保留锚点轮盘的右键菜单：底层无法绕过对方拦截，需到 ${src.sourceName} 设置中关闭自定义右键菜单，或停用对方插件。`,
+      ],
+      quickAction: { kind: 'disable_own_ctx_menu', label: '停用本插件右键菜单' },
+      detectedBy: 'runtime',
+      liveCaught: true,
+      liveCaughtAt: Date.now(),
+      liveCaughtCount: (prev?.liveCaughtCount || 0) + 1,
+    };
+    liveRuntimeInterceptions.set(id, record);
+    renderStrip();
+    const merged = getMergedConflictReport();
+    settingsModalInstance?.updateConflictReport?.(merged);
+    showConflictInterceptionNotice(record);
+  }
+
+  function armRightClickInterceptionProbe(ev) {
+    if (destroyed || !ev || ev.button !== 2) return;
+    if (ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    if (ev.target?.closest?.('[data-aw-owned="1"]')) return;
+    const isTab = settings?.tabContextMenuEnabled !== false && Boolean(extractNativeTabTargetFromEvent(ev.target));
+    const isRightBody = !isTab && isInsideRightContent(ev.target) && settings?.rightPaneSelectionMenuEnabled !== false;
+    if (!isTab && !isRightBody) return;
+    clearTimeout(rightClickProbeTimer);
+    pendingRightClickProbe = {
+      kind: isTab ? 'tab' : 'content',
+      startedAt: Date.now(),
+      reachedAw: false,
+      existingMenus: new Set(collectVisibleForeignMenus()),
+    };
+    const onRightUp = (upEv) => {
+      if (upEv && upEv.button !== 2) return;
+      D.removeEventListener('mouseup', onRightUp, true);
+      if (!pendingRightClickProbe || pendingRightClickProbe.reachedAw) return;
+      clearTimeout(rightClickProbeTimer);
+      rightClickProbeTimer = setTimeout(evaluatePendingRightClickProbe, 120);
+    };
+    D.addEventListener('mouseup', onRightUp, true);
+    rightClickProbeTimer = setTimeout(() => {
+      D.removeEventListener('mouseup', onRightUp, true);
+      evaluatePendingRightClickProbe();
+    }, 360);
+  }
+
+  function markRightClickReachedAw() {
+    if (pendingRightClickProbe) {
+      pendingRightClickProbe.reachedAw = true;
+    }
+    if (rightClickProbeTimer) {
+      clearTimeout(rightClickProbeTimer);
+      rightClickProbeTimer = null;
+    }
+  }
+
   async function openConversationById(cid) {
     const cleanId = String(cid || '').trim();
     if (!cleanId) return false;
@@ -5436,6 +5808,7 @@
     closePopover();
     closeAllNavigators();
     closeUpdatePushCard();
+    closeConflictNoticeCard();
     fileFinderModalInstance?.close?.();
     ensureSharedInstances();
     if (!settingsModalInstance) return;
@@ -5451,6 +5824,7 @@
       hostDiag: getHostCompatibilityDiag(),
       updateInfo: latestUpdateInfo,
       ffmpegStatus: latestFfmpegStatus,
+      conflictReport: getMergedConflictReport(),
       initialTab: opts.initialTab || 'modes',
       focusUpdateSection: Boolean(opts.focusUpdateSection),
       autoApplyUpdate: Boolean(opts.autoApplyUpdate),
@@ -5498,6 +5872,52 @@
       onOpenFileFinder: () => openFileFinderModal(),
       onListAnnotations: () => callRpc('listMediaAnnotations', { checkExists: true }, 8000),
       onPruneMissingAnnotations: () => callRpc('pruneMissingMediaAnnotations', {}, 8000),
+      onScanConflicts: async (force = false) => {
+        const res = await callRpc('getConflicts', { force: Boolean(force) }, 10000);
+        if (res && res.ok !== false) {
+          latestBackendConflictReport = res;
+          renderStrip();
+        }
+        return getMergedConflictReport();
+      },
+      onIgnoreConflict: async (payload = {}) => {
+        const rpcPayload = {
+          conflictId: String(payload.conflictId || payload.id || '').trim(),
+          ignored: payload.ignored,
+          muteToastOnly: payload.muteToastOnly,
+          restoreAll: payload.restoreAll,
+        };
+        const res = await callRpc('ignoreConflict', rpcPayload, 6000);
+        if (res?.ok && res.settings) {
+          settings = res.settings;
+        }
+        if (res?.conflictReport) {
+          latestBackendConflictReport = res.conflictReport;
+        }
+        renderStrip();
+        return {
+          ok: Boolean(res?.ok),
+          settings,
+          conflictReport: getMergedConflictReport(),
+        };
+      },
+      onDisableOwnRightClick: async () => {
+        const nextSettings = {
+          ...settings,
+          tabContextMenuEnabled: false,
+          rightPaneSelectionMenuEnabled: false,
+        };
+        const res = await callRpc('updateSettings', { settings: nextSettings }, 6000);
+        if (res?.ok && res.settings) settings = res.settings;
+        else settings = nextSettings;
+        liveRuntimeInterceptions.clear();
+        closeConflictNoticeCard();
+        const cr = await callRpc('getConflicts', { force: true }, 8000);
+        if (cr && cr.ok !== false) latestBackendConflictReport = cr;
+        renderStrip();
+        showToast('已停用本插件的右键菜单接管（可随时在设置中重新开启）');
+        return { ok: true, settings, conflictReport: getMergedConflictReport() };
+      },
       onSave: async (next) => {
         const res = await callRpc('updateSettings', { settings: next });
         if (res.ok && res.settings) {
@@ -6231,9 +6651,19 @@
     const setBtn = markOwned(D.createElement('button'));
     setBtn.className = 'aw-tray-btn';
     setBtn.setAttribute('data-aw-role', 'settings-btn');
-    if (hasUpdateNotice) {
+    const conflictSum = getMergedConflictReport()?.summary || { actionableCount: 0, confirmedCount: 0 };
+    if (conflictSum.actionableCount > 0) {
+      setBtn.setAttribute('data-has-conflict', '1');
+      setBtn.setAttribute('data-conflict-sev', conflictSum.confirmedCount > 0 ? 'confirmed' : 'potential');
+    }
+    if (hasUpdateNotice && conflictSum.actionableCount > 0) {
+      setBtn.setAttribute('data-has-update', '1');
+      setBtn.title = `锚点轮盘设置（发现新版 v${latestUpdateInfo.latestVersion} · 检测到 ${conflictSum.actionableCount} 项插件冲突）`;
+    } else if (hasUpdateNotice) {
       setBtn.setAttribute('data-has-update', '1');
       setBtn.title = `锚点轮盘设置（发现新版 v${latestUpdateInfo.latestVersion}）`;
+    } else if (conflictSum.actionableCount > 0) {
+      setBtn.title = `锚点轮盘设置（检测到 ${conflictSum.actionableCount} 项插件冲突，点击查看）`;
     } else {
       setBtn.title = '锚点轮盘设置与交互图解';
     }
@@ -6304,6 +6734,23 @@
         if (bootRes.updateInfo) {
           latestUpdateInfo = bootRes.updateInfo;
           syncUpdatePushCard();
+        }
+        if (bootRes.conflictReport) {
+          latestBackendConflictReport = bootRes.conflictReport;
+        }
+        if (!bgConflictAttempted) {
+          bgConflictAttempted = true;
+          clearTimeout(bgConflictTimer);
+          bgConflictTimer = setTimeout(async () => {
+            bgConflictTimer = null;
+            if (destroyed) return;
+            const cr = await callRpc('getConflicts', { force: false }, 9000);
+            if (!destroyed && cr && cr.ok !== false) {
+              latestBackendConflictReport = cr;
+              renderStrip();
+              settingsModalInstance?.updateConflictReport?.(getMergedConflictReport());
+            }
+          }, 1200);
         }
         if (settings.autoCheckUpdates !== false && !bgUpdateAttempted) {
           bgUpdateAttempted = true;
@@ -6900,6 +7347,10 @@
 
   function onCaptureMouseDown(ev) {
     if (destroyed) return;
+    updateRightPaneFocusTrack(ev.target);
+    if (ev.button === 2) {
+      armRightClickInterceptionProbe(ev);
+    }
     const trig = getWheelTriggerMeta();
     if (!isInsideRightContent(ev.target)) {
       if (ev.button === 0) promotePreviewTabsInPane();
@@ -6978,6 +7429,7 @@
 
   function onCaptureContextMenu(ev) {
     if (destroyed) return;
+    markRightClickReachedAw();
     if (suppressNextContextMenu || holdWheelActiveButton === 2) {
       suppressNextContextMenu = false;
       ev.preventDefault();
@@ -7000,13 +7452,15 @@
       openRightSelectionContextMenu(selCtx, ev.clientX, ev.clientY);
       return;
     }
-    const tabTarget = extractNativeTabTargetFromEvent(ev.target);
-    if (tabTarget) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      ev.stopImmediatePropagation();
-      openTabContextMenu(tabTarget, ev.clientX, ev.clientY);
-      return;
+    if (settings.tabContextMenuEnabled !== false) {
+      const tabTarget = extractNativeTabTargetFromEvent(ev.target);
+      if (tabTarget) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        openTabContextMenu(tabTarget, ev.clientX, ev.clientY);
+        return;
+      }
     }
     const ctxTarget = extractContextTargetFromEvent(ev.target);
     if (!ctxTarget) return;
@@ -7288,9 +7742,134 @@
     return false;
   }
 
+  function updateRightPaneFocusTrack(rawTarget) {
+    const el = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget?.parentElement;
+    if (!el) return;
+    if (el.closest?.('[data-testid="agent-input-box"], .aw-settings-modal, .aw-finder-modal')) {
+      lastFocusInRightPane = false;
+      return;
+    }
+    if (
+      el.closest?.(`#${DOC_OVERLAY_ID}, #${OVERLAY_ID}, #${IMAGE_BOARD_OVERLAY_ID}, #${EDITOR_OVERLAY_ID}, #${STRIP_ID}`) ||
+      isInsideRightContent(el) ||
+      isInsideNativeTabBar(el)
+    ) {
+      lastFocusInRightPane = true;
+      return;
+    }
+    const col = getRightPaneColumn();
+    if (col && col.contains(el)) {
+      lastFocusInRightPane = true;
+      return;
+    }
+    lastFocusInRightPane = false;
+  }
+
+  function isFocusInRightPreviewForFind(ev) {
+    const t = ev?.target && ev.target.nodeType === 1 ? ev.target : ev?.target?.parentElement;
+    const active = D.activeElement && D.activeElement.nodeType === 1 ? D.activeElement : null;
+    const isForeignInput = (el) => {
+      if (!el) return false;
+      if (el.closest?.('.aw-doc-findbar')) return false;
+      if (el.closest?.('[data-testid="agent-input-box"], .aw-settings-modal, .aw-finder-modal, .monaco-editor, .cm-editor, .ProseMirror')) {
+        return true;
+      }
+      const tag = String(el.tagName || '').toUpperCase();
+      if ((tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable) && !el.closest?.(`#${DOC_OVERLAY_ID}, #${OVERLAY_ID}, #${IMAGE_BOARD_OVERLAY_ID}`)) {
+        return true;
+      }
+      return false;
+    };
+    if (isForeignInput(t) || isForeignInput(active)) return false;
+    const inRightNode = (el) => {
+      if (!el || el === D.body || el === D.documentElement) return false;
+      if (el.closest?.(`#${DOC_OVERLAY_ID}, #${OVERLAY_ID}, #${IMAGE_BOARD_OVERLAY_ID}, #${STRIP_ID}`)) return true;
+      const col = getRightPaneColumn();
+      return Boolean(col && col.contains(el));
+    };
+    if (inRightNode(t) || inRightNode(active)) return true;
+    return Boolean(lastFocusInRightPane);
+  }
+
+  function extractShortSelectionIn(container) {
+    try {
+      const sel = W.getSelection?.();
+      if (!sel || sel.isCollapsed || !container) return '';
+      if (!container.contains(sel.anchorNode)) return '';
+      const txt = String(sel.toString() || '').trim();
+      if (!txt || txt.length > 80 || /[\r\n]/.test(txt)) return '';
+      return txt;
+    } catch {
+      return '';
+    }
+  }
+
+  function ensureOverlayFindController(hostEl) {
+    if (!hostEl || !W.AnchorWheelDocViewer?.createOverlayFindController) return null;
+    if (overlayFindCtrl && overlayFindCtrl._hostEl === hostEl) return overlayFindCtrl;
+    try { overlayFindCtrl?.destroy?.(); } catch {}
+    const ctrl = W.AnchorWheelDocViewer.createOverlayFindController({
+      document: D,
+      getHostEl: () => hostEl,
+      getSearchRoot: () => hostEl,
+    });
+    ctrl._hostEl = hostEl;
+    overlayFindCtrl = ctrl;
+    return ctrl;
+  }
+
+  function onCaptureFocusIn(ev) {
+    if (destroyed) return;
+    updateRightPaneFocusTrack(ev.target);
+  }
+
   function onCaptureKeyDown(ev) {
     if (destroyed) return;
+    if (
+      (ev.ctrlKey || ev.metaKey) &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      String(ev.key || '').toLowerCase() === 'f' &&
+      !settingsModalInstance?.isOpen?.() &&
+      !fileFinderModalInstance?.isOpen?.() &&
+      !editorOverlayVisible &&
+      (docOverlayVisible || encodingOverlayVisible || imageBoardOverlayVisible) &&
+      isFocusInRightPreviewForFind(ev)
+    ) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      if (docOverlayVisible && docViewerInstance?.openFind) {
+        const sel = extractShortSelectionIn(D.getElementById(DOC_OVERLAY_ID));
+        docViewerInstance.openFind(sel);
+        return;
+      }
+      const fallbackHost = encodingOverlayVisible
+        ? D.getElementById(OVERLAY_ID)
+        : imageBoardOverlayVisible
+        ? D.getElementById(IMAGE_BOARD_OVERLAY_ID)
+        : docOverlayVisible
+        ? D.getElementById(DOC_OVERLAY_ID)
+        : null;
+      if (fallbackHost) {
+        const ctrl = ensureOverlayFindController(fallbackHost);
+        ctrl?.open?.(extractShortSelectionIn(fallbackHost));
+        return;
+      }
+    }
     if (ev.key === 'Escape') {
+      if (docViewerInstance?.isFindOpen?.() && isFocusInRightPreviewForFind(ev)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        docViewerInstance.closeFind();
+        return;
+      }
+      if (overlayFindCtrl?.isOpen?.() && isFocusInRightPreviewForFind(ev)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        overlayFindCtrl.close();
+        return;
+      }
       if (W.AnchorWheelEntityActions?.isMenuOpen?.()) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -7430,6 +8009,7 @@
     D.addEventListener('pointermove', onPointerMove, true);
     D.addEventListener('pointerup', onPointerUp, true);
     D.addEventListener('pointercancel', onPointerCancel, true);
+    D.addEventListener('focusin', onCaptureFocusIn, true);
     W.addEventListener('blur', onWindowBlurCancelHold);
     D.addEventListener('visibilitychange', onVisibilityChangeCancelHold);
     W.addEventListener('keydown', onCaptureKeyDown, true);
@@ -7548,6 +8128,8 @@
         updateIgnored: updState.isIgnored,
         ignoredUpdateVersion: settings.ignoredUpdateVersion || '',
         updatePushVisible: Boolean(D.getElementById(UPDATE_PUSH_ID)),
+        conflictNoticeVisible: Boolean(D.getElementById(CONFLICT_NOTICE_ID)),
+        conflictSummary: getMergedConflictReport()?.summary || null,
         activePopoverName,
         outlinkCount: activeFileLinks.outlinks?.length || 0,
         backlinkCount: activeFileLinks.backlinks?.length || 0,
@@ -7669,6 +8251,10 @@
       if (payload.updateApplyState) {
         settingsModalInstance?.updateApplyProgress?.(payload.updateApplyState, payload.updateInfo || null);
       }
+      if (payload.conflictReport) {
+        latestBackendConflictReport = payload.conflictReport;
+        settingsModalInstance?.updateConflictReport?.(getMergedConflictReport());
+      }
       if (payload.session && (!payload.conversationId || payload.conversationId === resolveConversationId())) {
         session = payload.session;
       }
@@ -7684,6 +8270,8 @@
       clearTimeout(holdTimer);
       clearTimeout(obsThrottle);
       clearTimeout(bgUpdateTimer);
+      clearTimeout(bgConflictTimer);
+      clearTimeout(rightClickProbeTimer);
       clearTimeout(docProbeTimer);
       clearTimeout(suppressAuxTimer);
       clearTimeout(suppressCtxTimer);
@@ -7731,10 +8319,14 @@
       mdSnapshotCache.clear();
       closeAllNavigators();
       closeUpdatePushCard();
+      closeConflictNoticeCard();
       settingsModalInstance?.close?.();
       fileFinderModalInstance?.destroy?.();
       fileFinderModalInstance = null;
       closePopover();
+      try { overlayFindCtrl?.destroy?.(); } catch {}
+      overlayFindCtrl = null;
+      D.removeEventListener('focusin', onCaptureFocusIn, true);
       D.removeEventListener('click', onCaptureClick, true);
       D.removeEventListener('mousedown', onCaptureMouseDown, true);
       D.removeEventListener('auxclick', onCaptureAuxClick, true);

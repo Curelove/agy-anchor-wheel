@@ -31,6 +31,28 @@
     categories: '按住分类左侧手柄上下拖动即可调整轮盘扇区顺序，上方图解实时同步',
     preview: '关闭任意预览总开关后，下属细项自动收起不占位；保存后立即全局生效',
     storage: '切换主题配色、轮盘动态与点击动效，进阶诊断与扩展组件按需展开',
+    conflicts: '',
+  });
+
+  const CONFLICT_AREAS = Object.freeze([
+    { id: 'all', label: '全部' },
+    { id: 'interaction', label: '交互与按键' },
+    { id: 'tabs', label: '标签与导览' },
+    { id: 'preview', label: '内容预览' },
+    { id: 'appearance', label: '外观与运行' },
+  ]);
+
+  const CONFLICT_AREA_LABELS = Object.freeze({
+    interaction: '交互与按键',
+    tabs: '标签与导览',
+    preview: '内容预览',
+    appearance: '外观与运行',
+  });
+
+  const CONFLICT_SEVERITY_LABELS = Object.freeze({
+    confirmed: '明确冲突',
+    potential: '可能冲突',
+    notice: '轻度留意',
   });
 
   const MEDIA_HOTKEY_FIELDS = Object.freeze({
@@ -1129,6 +1151,12 @@
     let evictedFoldExpanded = false;
     let recordingMediaKeyTarget = '';
     let savedAnnotSummary = null; // { total, missing, pending }
+    let conflictReport = null;
+    let conflictScanning = false;
+    let conflictError = '';
+    let conflictAreaFilter = 'all';
+    let expandedConflictIds = new Set();
+    let spineHasPlayedIntro = false;
     let previewCtrl = null;
     const lastOnLevelByTheme = {};
 
@@ -1571,6 +1599,7 @@
       if (g('#aw-sm-media-en')) draft.mediaPreviewEnabled = Boolean(g('#aw-sm-media-en').checked);
       if (g('#aw-sm-media-strategy')) draft.mediaPreviewStrategy = g('#aw-sm-media-strategy').value;
       if (g('#aw-sm-media-quality')) draft.mediaPreviewQuality = g('#aw-sm-media-quality').value;
+      if (g('#aw-sm-tab-ctx-menu')) draft.tabContextMenuEnabled = Boolean(g('#aw-sm-tab-ctx-menu').checked);
       if (g('#aw-sm-sel-menu')) draft.rightPaneSelectionMenuEnabled = Boolean(g('#aw-sm-sel-menu').checked);
 
       const ruleRows = modalEl.querySelectorAll('[data-aw-rule-idx]');
@@ -3302,6 +3331,13 @@
                   </div>
                   <div class="aw-form-row">
                     <div class="aw-form-label">
+                      <strong>右侧顶栏标签页右键菜单</strong>
+                      <span>右键标签页提供关闭全部/左侧/右侧标签与定位操作；关闭后让出给系统或其他插件</span>
+                    </div>
+                    <input type="checkbox" id="aw-sm-tab-ctx-menu" class="aw-reactive-ctrl" ${s.tabContextMenuEnabled !== false ? 'checked' : ''} />
+                  </div>
+                  <div class="aw-form-row">
+                    <div class="aw-form-label">
                       <strong>右侧栏选中文字时启用快捷右键菜单</strong>
                       <span>提供复制、引用选中片段到对话框、进入侧栏编辑并定位（不影响左侧聊天右键菜单）</span>
                     </div>
@@ -3540,7 +3576,7 @@
             </div>
           </div>
         `;
-      } else {
+      } else if (activeTab === 'storage') {
         const ffStatus = currentCallbacks?.ffmpegStatus || null;
         const ffBadge = ffStatus?.downloading
           ? `下载中 ${Math.round(ffStatus.percent || 0)}%`
@@ -3716,9 +3752,235 @@
             </div>
           </details>
         `;
+      } else if (activeTab === 'conflicts') {
+        const rep = conflictReport;
+        const summary = rep?.summary || (S.summarizeConflictItemsClient ? S.summarizeConflictItemsClient(rep?.items || [], draft?.ignoredConflictIds || []) : {
+          totalActive: 0, actionableCount: 0, confirmedCount: 0, potentialCount: 0, noticeCount: 0,
+          ignoredCount: 0, shouldExpandTab: false, highestSeverity: 'none', affectedAreas: [], activeItems: [], ignoredItems: [],
+        });
+        const allActive = Array.isArray(summary.activeItems) ? summary.activeItems : [];
+        const ignoredItems = Array.isArray(summary.ignoredItems) ? summary.ignoredItems : [];
+        const areaCounts = { all: allActive.length, interaction: 0, tabs: 0, preview: 0, appearance: 0 };
+        for (const it of allActive) {
+          const itemAreas = Array.isArray(it.areas) && it.areas.length ? it.areas : [it.area || 'interaction'];
+          for (const a of new Set(itemAreas)) {
+            if (Object.prototype.hasOwnProperty.call(areaCounts, a)) areaCounts[a]++;
+          }
+        }
+        if (conflictAreaFilter !== 'all' && !areaCounts[conflictAreaFilter]) {
+          conflictAreaFilter = 'all';
+        }
+        const visibleItems =
+          conflictAreaFilter === 'all'
+            ? allActive
+            : allActive.filter((it) => {
+                const itemAreas = Array.isArray(it.areas) && it.areas.length ? it.areas : [it.area || 'interaction'];
+                return itemAreas.includes(conflictAreaFilter);
+              });
+
+        const heroSev = conflictError
+          ? 'error'
+          : conflictScanning && !rep
+          ? 'scanning'
+          : summary.highestSeverity || 'none';
+        const scanScopeText = rep
+          ? rep.backendAvailable === false
+            ? '当前仅完成页面运行状态检测（重新开关一次本插件后可同步扫描本机其他插件）'
+            : `已扫描 ${rep.scannedCount || 0} 个已启用插件${rep.hasRuntimeProbe ? '与当前页面' : ''}`
+          : '正在检查已启用插件与当前页面…';
+        let heroTitle = '当前没有发现插件冲突';
+        let heroSub = scanScopeText;
+        if (conflictScanning && !rep) {
+          heroTitle = '正在检查已启用插件与当前页面…';
+          heroSub = '请稍候';
+        } else if (conflictError) {
+          heroTitle = '暂时无法完成插件冲突检测';
+          heroSub = conflictError;
+        } else if (summary.confirmedCount > 0) {
+          heroTitle =
+            summary.potentialCount > 0
+              ? `发现 ${summary.confirmedCount} 项明确冲突，另有 ${summary.potentialCount} 项可能重叠`
+              : `发现 ${summary.confirmedCount} 项明确冲突`;
+          heroSub = scanScopeText;
+        } else if (summary.potentialCount > 0) {
+          heroTitle = `发现 ${summary.potentialCount} 项可能冲突`;
+          heroSub = scanScopeText;
+        } else if (summary.noticeCount > 0) {
+          heroTitle = `未发现明确冲突（有 ${summary.noticeCount} 项轻度留意）`;
+          heroSub = scanScopeText;
+        }
+
+        const renderConflictCard = (it) => {
+          const isOpen = expandedConflictIds.has(it.id);
+          const baseSevLabel = CONFLICT_SEVERITY_LABELS[it.severity] || '轻度留意';
+          const sevLabel = it.liveCaught ? `${baseSevLabel} · 刚才触发` : baseSevLabel;
+          const primaryArea = CONFLICT_AREA_LABELS[it.area] || '常规交互';
+          const sourceName = it.sourceName || '其他插件';
+          const evList = Array.isArray(it.evidence) ? it.evidence : [];
+          const sugList = Array.isArray(it.suggestions) ? it.suggestions : [];
+          return `
+            <article class="aw-cf-card" data-aw-cf-card="${S.esc(it.id)}" data-severity="${S.esc(it.severity || 'notice')}" data-open="${isOpen ? '1' : '0'}">
+              <button type="button" class="aw-cf-card-head" data-aw-cf-toggle="${S.esc(it.id)}" aria-expanded="${isOpen ? 'true' : 'false'}">
+                <span class="aw-cf-card-spine" aria-hidden="true"></span>
+                <span class="aw-cf-card-main">
+                  <span class="aw-cf-card-top">
+                    <span class="aw-cf-card-title">${S.esc(it.title || '插件功能重叠')}</span>
+                    <span class="aw-cf-meta-tag" data-kind="${it.liveCaught ? 'live' : 'sev'}" data-severity="${S.esc(it.severity || 'notice')}">${S.esc(sevLabel)}</span>
+                    <span class="aw-cf-card-source">${S.esc(sourceName)} · ${S.esc(primaryArea)}</span>
+                  </span>
+                  <span class="aw-cf-card-summary">${S.esc(it.summary || '')}</span>
+                </span>
+                <span class="aw-cf-card-chevron">
+                  <span class="aw-cf-chevron-txt">${isOpen ? '收起' : '详情'}</span>
+                  ${S.ICONS.chevronDown}
+                </span>
+              </button>
+              <div class="aw-cf-detail-wrap">
+                <div class="aw-cf-detail-inner">
+                  <div class="aw-cf-detail-body">
+                    ${it.why ? `<div class="aw-cf-detail-block"><div class="aw-cf-detail-label">为什么会冲突</div><p class="aw-cf-detail-text">${S.esc(it.why)}</p></div>` : ''}
+                    ${
+                      evList.length || it.switchName
+                        ? `<div class="aw-cf-detail-block"><div class="aw-cf-detail-label">来源与当前状态</div><ul class="aw-cf-detail-list">${evList.map((line) => `<li>${S.esc(line)}</li>`).join('')}</ul></div>`
+                        : ''
+                    }
+                    ${
+                      sugList.length
+                        ? `<div class="aw-cf-detail-block"><div class="aw-cf-detail-label">可以这样处理</div><ul class="aw-cf-detail-list">${sugList.map((line) => `<li>${S.esc(line)}</li>`).join('')}</ul></div>`
+                        : ''
+                    }
+                    <div class="aw-cf-detail-actions">
+                      ${
+                        it.quickAction?.kind === 'disable_own_ctx_menu'
+                          ? `<button type="button" class="aw-ghost-btn aw-cf-act-btn aw-cf-act-primary" data-aw-cf-disable-own-ctx="1">${S.esc(it.quickAction.label || '停用本插件右键菜单')}</button>`
+                          : it.quickAction?.targetTab
+                          ? `<button type="button" class="aw-ghost-btn aw-cf-act-btn aw-cf-act-primary" data-aw-cf-jump-tab="${S.esc(it.quickAction.targetTab)}" data-aw-cf-jump-sel="${S.esc(it.quickAction.focusSelector || '')}">${S.esc(it.quickAction.label || '前往相关设置')}</button>`
+                          : ''
+                      }
+                      <button type="button" class="aw-ghost-btn aw-cf-act-btn" data-aw-cf-ignore="${S.esc(it.id)}">忽略此项</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </article>
+          `;
+        };
+
+        tabBody = `
+          <div class="aw-cf-stage">
+            <div class="aw-cf-hero" data-severity="${S.esc(heroSev)}">
+              <div class="aw-cf-hero-lead">
+                <span class="aw-cf-hero-spine" aria-hidden="true"></span>
+                <div class="aw-cf-hero-copy">
+                  <strong class="aw-cf-hero-title">${S.esc(heroTitle)}</strong>
+                  <span class="aw-cf-hero-sub">${S.esc(heroSub)}</span>
+                </div>
+              </div>
+              <div class="aw-cf-hero-actions">
+                <button type="button" class="aw-ghost-btn aw-cf-rescan-btn" id="aw-sm-cf-rescan" ${conflictScanning ? 'disabled' : ''}>
+                  ${S.ICONS.refresh || ''}
+                  <span>${conflictScanning ? '检测中…' : '重新检测'}</span>
+                </button>
+              </div>
+            </div>
+
+            ${
+              allActive.length > 0
+                ? `<div class="aw-cf-area-bar" role="tablist" aria-label="按受影响功能筛选">
+                    ${CONFLICT_AREAS.map((a) => {
+                      const cnt = areaCounts[a.id] || 0;
+                      const isSel = conflictAreaFilter === a.id;
+                      const areaItems =
+                        a.id === 'all'
+                          ? []
+                          : allActive.filter((it) =>
+                              (Array.isArray(it.areas) ? it.areas : [it.area]).includes(a.id)
+                            );
+                      const areaSev = areaItems.some((it) => it.severity === 'confirmed')
+                        ? 'confirmed'
+                        : areaItems.some((it) => it.severity === 'potential')
+                        ? 'potential'
+                        : '';
+                      return `<button type="button" class="aw-cf-area-btn" data-aw-cf-area="${a.id}" data-active="${isSel ? '1' : '0'}" data-empty="${cnt === 0 ? '1' : '0'}" ${cnt === 0 && a.id !== 'all' ? 'disabled' : ''}>
+                        ${areaSev ? `<span class="aw-cf-area-dot" data-severity="${areaSev}" aria-hidden="true"></span>` : ''}
+                        <span>${S.esc(a.label)}</span>
+                        ${cnt > 0 ? `<span class="aw-cf-area-num">${cnt}</span>` : ''}
+                      </button>`;
+                    }).join('')}
+                  </div>`
+                : ''
+            }
+
+            ${
+              conflictError
+                ? `<div class="aw-cf-empty" data-tone="error">
+                    <div class="aw-cf-empty-title">未能读取冲突检测结果</div>
+                    <div class="aw-cf-empty-desc">${S.esc(conflictError)}</div>
+                    <button type="button" class="aw-ghost-btn" id="aw-sm-cf-retry">重试检测</button>
+                  </div>`
+                : visibleItems.length > 0
+                ? `<div class="aw-cf-list">${visibleItems.map(renderConflictCard).join('')}</div>`
+                : !conflictScanning
+                ? `<div class="aw-cf-empty">
+                    <div class="aw-cf-empty-head">
+                      ${S.ICONS.checkCircle || ''}
+                      <span>各项日常交互均已通过排查</span>
+                    </div>
+                    <div class="aw-cf-check-grid">
+                      <div class="aw-cf-check-item">${S.ICONS.checkCircle || ''}<span>右键菜单与鼠标中键/侧键</span></div>
+                      <div class="aw-cf-check-item">${S.ICONS.checkCircle || ''}<span>快捷键与中文输入法</span></div>
+                      <div class="aw-cf-check-item">${S.ICONS.checkCircle || ''}<span>右侧标签栏与文档预览</span></div>
+                      <div class="aw-cf-check-item">${S.ICONS.checkCircle || ''}<span>全局样式与界面连接</span></div>
+                    </div>
+                  </div>`
+                : ''
+            }
+
+            ${
+              ignoredItems.length > 0
+                ? `<details class="aw-settings-fold aw-cf-ignored-fold" id="aw-sm-cf-ignored-fold">
+                    <summary><span>已忽略的提醒</span><span class="aw-link-row-badge">${ignoredItems.length} 项</span></summary>
+                    <div class="aw-settings-fold-body">
+                      <div class="aw-cf-ignored-list">
+                        ${ignoredItems
+                          .map(
+                            (it) => `<div class="aw-cf-ignored-row">
+                              <div class="aw-cf-ignored-info">
+                                <strong>${S.esc(it.title || it.id)}</strong>
+                                <span>${S.esc(it.sourceName || '其他插件')} · ${S.esc(CONFLICT_SEVERITY_LABELS[it.severity] || '留意')}</span>
+                              </div>
+                              <button type="button" class="aw-ghost-btn aw-cf-act-btn" data-aw-cf-restore="${S.esc(it.id)}">恢复显示</button>
+                            </div>`
+                          )
+                          .join('')}
+                      </div>
+                      <div class="aw-cf-ignored-foot">
+                        <button type="button" class="aw-ghost-btn aw-cf-act-btn" id="aw-sm-cf-restore-all">全部恢复显示</button>
+                      </div>
+                    </div>
+                  </details>`
+                : ''
+            }
+          </div>
+        `;
       }
 
-      const footHintText = FOOTER_HINTS[activeTab] || FOOTER_HINTS.modes;
+      const footHintText = FOOTER_HINTS[activeTab] !== undefined ? FOOTER_HINTS[activeTab] : FOOTER_HINTS.modes;
+      const cfSum =
+        conflictReport?.summary ||
+        (S.summarizeConflictItemsClient
+          ? S.summarizeConflictItemsClient(conflictReport?.items || [], draft?.ignoredConflictIds || [])
+          : { actionableCount: 0, confirmedCount: 0, potentialCount: 0, shouldExpandTab: false, highestSeverity: 'none' });
+      const spineShouldExpand = activeTab === 'conflicts' || Boolean(cfSum.shouldExpandTab);
+      const spineAnimateIntro = spineShouldExpand && !spineHasPlayedIntro && activeTab !== 'conflicts';
+      const spineInitialExpanded = spineAnimateIntro ? false : spineShouldExpand;
+      const spineSeverity =
+        cfSum.confirmedCount > 0 ? 'confirmed' : cfSum.potentialCount > 0 ? 'potential' : cfSum.noticeCount > 0 ? 'notice' : 'calm';
+      const spineLabel = cfSum.actionableCount > 0 ? '插件冲突' : '冲突检测';
+      const spineTooltip =
+        cfSum.actionableCount > 0
+          ? `检测到 ${cfSum.actionableCount} 项插件冲突（点击查看原因与来源）`
+          : '插件冲突检测 · 当前正常（点击展开查看或重新检测）';
 
       modal.innerHTML = `
         <div class="aw-settings-head">
@@ -3726,11 +3988,31 @@
             ${S.ICONS.wheel}
             <span class="aw-popover-title">锚点轮盘设置与交互图解</span>
           </div>
-          <div class="aw-tray aw-settings-head-tabs">
-            <button type="button" class="aw-tray-btn" data-aw-sm-tab="modes" data-active="${activeTab === 'modes' ? '1' : '0'}">交互模式与图解</button>
-            <button type="button" class="aw-tray-btn" data-aw-sm-tab="categories" data-active="${activeTab === 'categories' ? '1' : '0'}">轮盘分类</button>
-            <button type="button" class="aw-tray-btn" data-aw-sm-tab="preview" data-active="${activeTab === 'preview' ? '1' : '0'}">内容预览</button>
-            <button type="button" class="aw-tray-btn" data-aw-sm-tab="storage" data-active="${activeTab === 'storage' ? '1' : '0'}">外观与高级</button>
+          <div class="aw-settings-head-nav">
+            <div class="aw-tray aw-settings-head-tabs">
+              <button type="button" class="aw-tray-btn" data-aw-sm-tab="modes" data-active="${activeTab === 'modes' ? '1' : '0'}">交互模式与图解</button>
+              <button type="button" class="aw-tray-btn" data-aw-sm-tab="categories" data-active="${activeTab === 'categories' ? '1' : '0'}">轮盘分类</button>
+              <button type="button" class="aw-tray-btn" data-aw-sm-tab="preview" data-active="${activeTab === 'preview' ? '1' : '0'}">内容预览</button>
+              <button type="button" class="aw-tray-btn" data-aw-sm-tab="storage" data-active="${activeTab === 'storage' ? '1' : '0'}">外观与高级</button>
+            </div>
+            <button type="button"
+              class="aw-conflict-spine-tab"
+              id="aw-sm-conflict-spine"
+              data-aw-sm-conflict-tab="1"
+              data-active="${activeTab === 'conflicts' ? '1' : '0'}"
+              data-expanded="${spineInitialExpanded ? '1' : '0'}"
+              data-severity="${spineSeverity}"
+              data-peek-label="${S.esc(cfSum.actionableCount > 0 ? `发现 ${cfSum.actionableCount} 项冲突` : '冲突检测 · 正常')}"
+              title="${S.esc(spineTooltip)}"
+              aria-label="${S.esc(spineTooltip)}">
+              <span class="aw-conflict-spine-bar" aria-hidden="true"></span>
+              <span class="aw-conflict-spine-content">
+                <span class="aw-conflict-spine-inner">
+                  <span class="aw-conflict-spine-label">${S.esc(spineLabel)}</span>
+                  ${cfSum.actionableCount > 0 ? `<span class="aw-conflict-spine-count">${cfSum.actionableCount}</span>` : ''}
+                </span>
+              </span>
+            </button>
           </div>
           <button type="button" class="aw-tray-btn aw-settings-close-btn" id="aw-sm-close" title="关闭">${S.ICONS.close}</button>
         </div>
@@ -3743,6 +4025,18 @@
           </div>
         </div>
       `;
+
+      if (spineAnimateIntro) {
+        spineHasPlayedIntro = true;
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            const sp = modal.querySelector('#aw-sm-conflict-spine');
+            if (sp && sp.isConnected) sp.setAttribute('data-expanded', '1');
+          });
+        });
+      } else if (spineShouldExpand) {
+        spineHasPlayedIntro = true;
+      }
 
       // Apply strict single-active / rest-dimmed tri-state right after mount
       updateLiveGuides(modal);
@@ -4109,6 +4403,14 @@
         });
       });
 
+      modal.querySelector('#aw-sm-conflict-spine')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        stopHotkeyRecording(modal);
+        syncDraftFromDom(modal);
+        activeTab = 'conflicts';
+        render();
+      });
+
       modal.querySelector('#aw-sm-add-rule')?.addEventListener('click', (e) => {
         e.stopPropagation();
         syncDraftFromDom(modal);
@@ -4229,6 +4531,162 @@
         bindAppearanceStudio(modal);
         bindFfmpegBoxEvents(modal);
       }
+      if (activeTab === 'conflicts') {
+        const runRescan = async () => {
+          if (conflictScanning || typeof currentCallbacks?.onScanConflicts !== 'function') return;
+          conflictScanning = true;
+          conflictError = '';
+          render();
+          try {
+            const nextRep = await currentCallbacks.onScanConflicts(true);
+            if (nextRep && nextRep.ok !== false) {
+              conflictReport = nextRep;
+              conflictError = '';
+            } else {
+              conflictError = nextRep?.error || '未能完成本地插件冲突检查';
+            }
+          } catch (err) {
+            conflictError = String(err?.message || err || '检查时出现异常');
+          } finally {
+            conflictScanning = false;
+            if (backdropEl) render();
+          }
+        };
+        modal.querySelector('#aw-sm-cf-rescan')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void runRescan();
+        });
+        modal.querySelector('#aw-sm-cf-retry')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void runRescan();
+        });
+        modal.querySelectorAll('[data-aw-cf-area]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (btn.disabled) return;
+            conflictAreaFilter = btn.getAttribute('data-aw-cf-area') || 'all';
+            render();
+          });
+        });
+        modal.querySelectorAll('[data-aw-cf-toggle]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const id = btn.getAttribute('data-aw-cf-toggle') || '';
+            if (!id) return;
+            const card = btn.closest('.aw-cf-card');
+            const nextOpen = !expandedConflictIds.has(id);
+            if (nextOpen) expandedConflictIds.add(id);
+            else expandedConflictIds.delete(id);
+            if (card) {
+              card.setAttribute('data-open', nextOpen ? '1' : '0');
+              btn.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+              const txt = btn.querySelector('.aw-cf-chevron-txt');
+              if (txt) txt.textContent = nextOpen ? '收起' : '详情';
+            }
+          });
+        });
+        modal.querySelectorAll('[data-aw-cf-disable-own-ctx]').forEach((btn) => {
+          btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            btn.disabled = true;
+            btn.textContent = '正在关闭…';
+            try {
+              if (draft) {
+                draft.tabContextMenuEnabled = false;
+                draft.rightPaneSelectionMenuEnabled = false;
+              }
+              if (typeof currentCallbacks?.onDisableOwnRightClick === 'function') {
+                const res = await currentCallbacks.onDisableOwnRightClick();
+                if (res?.settings && draft) {
+                  draft.tabContextMenuEnabled = Boolean(res.settings.tabContextMenuEnabled);
+                  draft.rightPaneSelectionMenuEnabled = Boolean(res.settings.rightPaneSelectionMenuEnabled);
+                }
+                if (res?.conflictReport) {
+                  conflictReport = res.conflictReport;
+                }
+              } else if (typeof currentCallbacks?.onSave === 'function' && draft) {
+                await currentCallbacks.onSave({ ...draft });
+                if (typeof currentCallbacks?.onScanConflicts === 'function') {
+                  const nextRep = await currentCallbacks.onScanConflicts(true);
+                  if (nextRep && nextRep.ok !== false) conflictReport = nextRep;
+                }
+              }
+            } finally {
+              if (backdropEl) render();
+            }
+          });
+        });
+        modal.querySelectorAll('[data-aw-cf-jump-tab]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const targetTab = btn.getAttribute('data-aw-cf-jump-tab') || 'modes';
+            const sel = btn.getAttribute('data-aw-cf-jump-sel') || '';
+            activeTab = targetTab;
+            render();
+            if (sel) {
+              requestAnimationFrame(() => {
+                const targetEl = modal.querySelector(sel);
+                if (targetEl) {
+                  targetEl.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+                  targetEl.setAttribute('data-aw-cf-pulse', '1');
+                  setTimeout(() => {
+                    try { targetEl.removeAttribute('data-aw-cf-pulse'); } catch {}
+                  }, 1400);
+                }
+              });
+            }
+          });
+        });
+        const applyIgnoreOp = async (payload) => {
+          if (typeof currentCallbacks?.onIgnoreConflict === 'function') {
+            const res = await currentCallbacks.onIgnoreConflict(payload);
+            if (res?.settings && draft) {
+              draft.ignoredConflictIds = [...(res.settings.ignoredConflictIds || [])];
+              draft.mutedConflictToastIds = [...(res.settings.mutedConflictToastIds || [])];
+            }
+            if (res?.conflictReport) {
+              conflictReport = res.conflictReport;
+            }
+          } else if (draft) {
+            const curIds = new Set(draft.ignoredConflictIds || []);
+            if (payload.restoreAll) curIds.clear();
+            else if (payload.id) {
+              if (payload.ignored === false) curIds.delete(payload.id);
+              else curIds.add(payload.id);
+            }
+            draft.ignoredConflictIds = Array.from(curIds);
+            if (conflictReport && S.summarizeConflictItemsClient) {
+              conflictReport = {
+                ...conflictReport,
+                ignoredConflictIds: draft.ignoredConflictIds,
+                summary: S.summarizeConflictItemsClient(conflictReport.items || [], draft.ignoredConflictIds),
+              };
+            }
+          }
+          if (backdropEl) render();
+        };
+        modal.querySelectorAll('[data-aw-cf-ignore]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const id = btn.getAttribute('data-aw-cf-ignore') || '';
+            if (!id) return;
+            expandedConflictIds.delete(id);
+            void applyIgnoreOp({ conflictId: id, id, ignored: true });
+          });
+        });
+        modal.querySelectorAll('[data-aw-cf-restore]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const id = btn.getAttribute('data-aw-cf-restore') || '';
+            if (!id) return;
+            void applyIgnoreOp({ conflictId: id, id, ignored: false });
+          });
+        });
+        modal.querySelector('#aw-sm-cf-restore-all')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void applyIgnoreOp({ restoreAll: true });
+        });
+      }
       if (draft?.uiClickMotionEnabled) {
         modal.setAttribute('data-aw-click-motion', '1');
         backdropEl?.setAttribute?.('data-aw-click-motion', '1');
@@ -4248,6 +4706,7 @@
       hostDiag = null,
       updateInfo = null,
       ffmpegStatus = null,
+      conflictReport: initialConflictReport = null,
       initialTab = 'modes',
       initialFocusChannel = 'middle',
       focusUpdateSection = false,
@@ -4268,11 +4727,20 @@
       onOpenFileFinder,
       onListAnnotations,
       onPruneMissingAnnotations,
+      onScanConflicts,
+      onIgnoreConflict,
+      onDisableOwnRightClick,
     }) {
       close();
       activeTab = initialTab || 'modes';
       activeCatPreview = 'bilateral';
       focusChannel = initialFocusChannel === 'tab' ? 'tab' : 'middle';
+      conflictReport = initialConflictReport || null;
+      conflictScanning = false;
+      conflictError = '';
+      conflictAreaFilter = 'all';
+      expandedConflictIds = new Set();
+      spineHasPlayedIntro = false;
       advTriggerExpanded = false;
       moreMediaKeysExpanded = false;
       mediaAdvExpanded = false;
@@ -4361,7 +4829,65 @@
         onOpenFileFinder,
         onListAnnotations,
         onPruneMissingAnnotations,
+        onScanConflicts,
+        onIgnoreConflict,
+        onDisableOwnRightClick,
       };
+
+      if (typeof onScanConflicts === 'function') {
+        conflictScanning = !conflictReport;
+        void Promise.resolve(onScanConflicts(false))
+          .then((res) => {
+            if (!backdropEl) return;
+            conflictScanning = false;
+            if (res && res.ok !== false) {
+              const prevExpand = Boolean(conflictReport?.summary?.shouldExpandTab);
+              conflictReport = res;
+              conflictError = '';
+              const nextExpand = Boolean(res?.summary?.shouldExpandTab);
+              if (activeTab === 'conflicts') {
+                render();
+              } else {
+                const sp = backdropEl.querySelector('#aw-sm-conflict-spine');
+                if (sp) {
+                  const cfS = res.summary || { actionableCount: 0, confirmedCount: 0, potentialCount: 0, noticeCount: 0, shouldExpandTab: false };
+                  const sev = cfS.confirmedCount > 0 ? 'confirmed' : cfS.potentialCount > 0 ? 'potential' : cfS.noticeCount > 0 ? 'notice' : 'calm';
+                  const lbl = cfS.actionableCount > 0 ? '插件冲突' : '冲突检测';
+                  const tip = cfS.actionableCount > 0
+                    ? `检测到 ${cfS.actionableCount} 项插件冲突（点击查看原因与来源）`
+                    : '插件冲突检测 · 当前正常（点击展开查看或重新检测）';
+                  sp.setAttribute('data-severity', sev);
+                  sp.setAttribute('data-peek-label', cfS.actionableCount > 0 ? `发现 ${cfS.actionableCount} 项冲突` : '冲突检测 · 正常');
+                  sp.title = tip;
+                  sp.setAttribute('aria-label', tip);
+                  const inner = sp.querySelector('.aw-conflict-spine-inner');
+                  if (inner) {
+                    inner.innerHTML = `<span class="aw-conflict-spine-label">${S.esc(lbl)}</span>${cfS.actionableCount > 0 ? `<span class="aw-conflict-spine-count">${cfS.actionableCount}</span>` : ''}`;
+                  }
+                  if (nextExpand && !prevExpand) {
+                    requestAnimationFrame(() => {
+                      if (sp.isConnected) sp.setAttribute('data-expanded', '1');
+                    });
+                  } else {
+                    sp.setAttribute('data-expanded', nextExpand ? '1' : '0');
+                  }
+                  if (nextExpand) spineHasPlayedIntro = true;
+                }
+              }
+            } else if (activeTab === 'conflicts') {
+              conflictError = res?.error || '未能完成冲突检测';
+              render();
+            }
+          })
+          .catch((err) => {
+            if (!backdropEl) return;
+            conflictScanning = false;
+            if (activeTab === 'conflicts') {
+              conflictError = String(err?.message || err || '检查时出现异常');
+              render();
+            }
+          });
+      }
 
       if (typeof onListAnnotations === 'function') {
         void Promise.resolve(onListAnnotations())
@@ -4429,6 +4955,26 @@
         if (nextApplyState) currentUpdateApplyState = nextApplyState;
         const modal = backdropEl.querySelector('.aw-settings-modal');
         if (modal) refreshUpdateBoxDom(modal);
+      },
+      updateConflictReport(nextReport) {
+        if (!backdropEl || !nextReport) return;
+        conflictReport = nextReport;
+        if (activeTab === 'conflicts') {
+          render();
+          return;
+        }
+        const sp = backdropEl.querySelector('#aw-sm-conflict-spine');
+        if (!sp) return;
+        const cfS = nextReport.summary || { actionableCount: 0, confirmedCount: 0, potentialCount: 0, noticeCount: 0, shouldExpandTab: false };
+        const sev = cfS.confirmedCount > 0 ? 'confirmed' : cfS.potentialCount > 0 ? 'potential' : cfS.noticeCount > 0 ? 'notice' : 'calm';
+        const lbl = cfS.actionableCount > 0 ? '插件冲突' : '冲突检测';
+        sp.setAttribute('data-severity', sev);
+        sp.setAttribute('data-peek-label', cfS.actionableCount > 0 ? `发现 ${cfS.actionableCount} 项冲突` : '冲突检测 · 正常');
+        const inner = sp.querySelector('.aw-conflict-spine-inner');
+        if (inner) {
+          inner.innerHTML = `<span class="aw-conflict-spine-label">${S.esc(lbl)}</span>${cfS.actionableCount > 0 ? `<span class="aw-conflict-spine-count">${cfS.actionableCount}</span>` : ''}`;
+        }
+        sp.setAttribute('data-expanded', cfS.shouldExpandTab ? '1' : '0');
       },
     };
   }

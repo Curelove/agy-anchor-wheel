@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AnnotationStore } from './annotation_store.mjs';
+import { ConflictScanner, sanitizeConflictIdList, summarizeConflicts } from './conflict_scanner.mjs';
 import { ImageBoardService } from './image_board_service.mjs';
 import { ConversationFileSearchService } from './conversation_file_search.mjs';
 import { CutDetectorService } from './cut_detector_service.mjs';
@@ -82,6 +83,7 @@ export function createRouterHandlers({
   ffmpegManager,
   editService,
   updateService,
+  conflictScanner,
   getCdpStatus,
   pushNativeSync,
   insertIntoComposer,
@@ -123,6 +125,11 @@ export function createRouterHandlers({
       dataDir: stateStore.dataDir,
       pluginRoot: PLUGIN_ROOT,
       getIgnoredVersion: () => stateStore.getSettings().ignoredUpdateVersion,
+    });
+  const effectiveConflictScanner =
+    conflictScanner ||
+    new ConflictScanner({
+      pluginRoot: PLUGIN_ROOT,
     });
   const makeResp = (body, contentType = 'text/plain; charset=utf-8', status = 200, headers = {}) => {
     if (ResponseCtor) {
@@ -200,6 +207,17 @@ export function createRouterHandlers({
       repoUrl: meta.repoUrl,
       releasesUrl: meta.releasesUrl,
       update: effectiveUpdateService.getCachedResult(),
+      conflicts: (() => {
+        const cached = effectiveConflictScanner.getCachedResult();
+        if (!cached) return null;
+        const curSettings = stateStore.getSettings();
+        return {
+          ...cached,
+          summary: summarizeConflicts(cached.items, curSettings.ignoredConflictIds),
+          ignoredConflictIds: curSettings.ignoredConflictIds || [],
+          mutedConflictToastIds: curSettings.mutedConflictToastIds || [],
+        };
+      })(),
       ffmpegStatus: effectiveFfmpegManager.getStatus(),
       mediaToken: effectiveVideoService?.mediaToken || '',
     };
@@ -253,6 +271,54 @@ export function createRouterHandlers({
       try { pushNativeSync({ settings: next, updateInfo: update }); } catch {}
     }
     return { ok: true, settings: next, update };
+  });
+
+  const buildConflictResponse = async (force = false) => {
+    const curSettings = stateStore.getSettings();
+    const report = await effectiveConflictScanner.scan({ force, currentSettings: curSettings });
+    const summary = summarizeConflicts(report.items, curSettings.ignoredConflictIds);
+    return {
+      ...report,
+      summary,
+      ignoredConflictIds: curSettings.ignoredConflictIds || [],
+      mutedConflictToastIds: curSettings.mutedConflictToastIds || [],
+    };
+  };
+
+  routes.set('GET /api/conflicts', (data) => buildConflictResponse(parseBoolFlag(data?.force, false)));
+  routes.set('POST /api/conflicts/scan', () => buildConflictResponse(true));
+  routes.set('POST /api/conflicts/ignore', async (data) => {
+    const cur = stateStore.getSettings();
+    const id = String(data?.conflictId || data?.id || '').trim();
+    const restoreAll = parseBoolFlag(data?.restoreAll, false);
+    const muteToastOnly = parseBoolFlag(data?.muteToastOnly, false);
+    const ignored = parseBoolFlag(data?.ignored, true);
+    let nextIgnored = sanitizeConflictIdList(cur.ignoredConflictIds || []);
+    let nextMuted = sanitizeConflictIdList(cur.mutedConflictToastIds || []);
+    if (restoreAll) {
+      nextIgnored = [];
+      nextMuted = [];
+    } else if (id) {
+      if (muteToastOnly) {
+        nextMuted = ignored
+          ? sanitizeConflictIdList([...nextMuted, id])
+          : nextMuted.filter((x) => x !== id);
+      } else {
+        nextIgnored = ignored
+          ? sanitizeConflictIdList([...nextIgnored, id])
+          : nextIgnored.filter((x) => x !== id);
+        if (!ignored) nextMuted = nextMuted.filter((x) => x !== id);
+      }
+    }
+    const next = stateStore.updateSettings({
+      ignoredConflictIds: nextIgnored,
+      mutedConflictToastIds: nextMuted,
+    });
+    const conflictReport = await buildConflictResponse(false);
+    if (typeof pushNativeSync === 'function') {
+      try { pushNativeSync({ settings: next, conflictReport }); } catch {}
+    }
+    return { ok: true, settings: next, conflictReport };
   });
 
   routes.set('GET /api/settings', () => ({ ok: true, settings: stateStore.getSettings() }));

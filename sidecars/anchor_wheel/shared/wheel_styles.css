@@ -2627,6 +2627,14 @@
   min-width: 0;
 }
 
+.aw-settings-head-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
 .aw-settings-head-tabs {
   flex-wrap: wrap;
 }
@@ -2640,17 +2648,23 @@
     order: 1;
     flex: 1 1 auto;
   }
-  .aw-settings-close-btn {
+  .aw-settings-head-nav {
+    display: contents;
+  }
+  button.aw-conflict-spine-tab {
     order: 2;
     margin-left: auto;
+  }
+  .aw-settings-close-btn {
+    order: 3;
     flex-shrink: 0;
   }
   .aw-settings-head-tabs {
-    order: 3;
+    order: 4;
     flex: 1 0 100%;
     width: 100%;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: 1.45fr 1fr 1fr 1.15fr;
     gap: 2px;
   }
   .aw-settings-head-tabs .aw-tray-btn {
@@ -11982,4 +11996,940 @@ button.aw-md-file-link.aw-md-ref-unopenable {
   width: 100%;
   font-size: 12px;
   padding: 4px 8px;
+}
+
+/* ── Plugin Conflict Detection: Breathing Vertical Spine Tab & Editorial Detail Cards ── */
+.aw-settings-backdrop,
+.aw-conflict-notice-card,
+#aw-companion-strip {
+  --aw-cf-confirmed: #d95340;
+  --aw-cf-potential: #c6811a;
+  --aw-cf-notice: #5b7a9e;
+  --aw-cf-calm: color-mix(in srgb, var(--aw-fg-muted) 56%, transparent);
+}
+
+[data-aw-theme="obsidian"].aw-settings-backdrop,
+[data-aw-theme="obsidian"].aw-conflict-notice-card,
+[data-aw-theme="obsidian"]#aw-companion-strip,
+[data-aw-theme="soundwave"].aw-settings-backdrop,
+[data-aw-theme="soundwave"].aw-conflict-notice-card,
+[data-aw-theme="soundwave"]#aw-companion-strip,
+[data-aw-theme="warm"].aw-settings-backdrop,
+[data-aw-theme="warm"].aw-conflict-notice-card,
+[data-aw-theme="warm"]#aw-companion-strip {
+  --aw-cf-confirmed: #f0725e;
+  --aw-cf-potential: #eab054;
+  --aw-cf-notice: #8eb0d6;
+  --aw-cf-calm: color-mix(in srgb, var(--aw-fg-muted) 56%, transparent);
+}
+
+/* Subtle conflict indicator dot on companion strip / workbench settings gear */
+.aw-tray-btn[data-has-conflict="1"] {
+  position: relative;
+}
+
+.aw-tray-btn[data-has-conflict="1"]::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  background: var(--aw-cf-potential, #c6811a);
+  box-shadow: 0 0 0 1.5px var(--aw-popover, #fff);
+  pointer-events: none;
+}
+
+.aw-tray-btn[data-has-conflict="1"][data-conflict-sev="confirmed"]::before {
+  background: var(--aw-cf-confirmed, #d95340);
+}
+
+.aw-tray-btn[data-has-conflict="1"][data-has-update="1"]::before {
+  top: auto;
+  bottom: 4px;
+}
+
+/* Independent Breathing Spine Tab (collapses to a rounded vertical line when calm, springs open on conflict) */
+button.aw-conflict-spine-tab {
+  position: relative;
+  appearance: none;
+  margin: 0;
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--aw-fg);
+  font-family: var(--aw-font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  cursor: pointer;
+  outline: none;
+  --aw-spine-color: var(--aw-cf-calm);
+  transition:
+    padding 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    gap 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 0.24s ease,
+    border-color 0.24s ease,
+    box-shadow 0.28s ease;
+}
+
+button.aw-conflict-spine-tab[data-severity="confirmed"] {
+  --aw-spine-color: var(--aw-cf-confirmed);
+}
+
+button.aw-conflict-spine-tab[data-severity="potential"] {
+  --aw-spine-color: var(--aw-cf-potential);
+}
+
+button.aw-conflict-spine-tab[data-severity="notice"] {
+  --aw-spine-color: var(--aw-cf-notice);
+}
+
+.aw-conflict-spine-bar {
+  width: 5px;
+  height: 20px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--aw-spine-color);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26);
+  transform-origin: center center;
+  transition:
+    width 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 0.24s ease,
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.22s ease;
+}
+
+/* Collapsed rounded-vertical-line hover peek (non-layout-shifting floating label, zero flicker) */
+button.aw-conflict-spine-tab[data-expanded="0"]:hover,
+button.aw-conflict-spine-tab[data-expanded="0"]:focus-visible {
+  background: color-mix(in srgb, var(--aw-hover) 72%, transparent);
+  border-color: transparent;
+}
+
+button.aw-conflict-spine-tab[data-expanded="0"]:hover .aw-conflict-spine-bar,
+button.aw-conflict-spine-tab[data-expanded="0"]:focus-visible .aw-conflict-spine-bar {
+  background: var(--aw-accent);
+  transform: scaleY(1.14);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--aw-accent) 18%, transparent);
+}
+
+button.aw-conflict-spine-tab[data-expanded="0"]::after {
+  content: attr(data-peek-label);
+  position: absolute;
+  top: calc(100% + 7px);
+  right: 0;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: var(--aw-popover);
+  border: 1px solid var(--aw-card-border);
+  box-shadow: var(--aw-shadow);
+  color: var(--aw-fg);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-3px);
+  z-index: 40;
+  transition: opacity 0.18s ease 0.08s, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1) 0.08s;
+}
+
+button.aw-conflict-spine-tab[data-expanded="0"]:hover::after,
+button.aw-conflict-spine-tab[data-expanded="0"]:focus-visible::after {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.aw-conflict-spine-content {
+  display: grid;
+  grid-template-columns: 0fr;
+  opacity: 0;
+  transform: translateX(-5px);
+  pointer-events: none;
+  transition:
+    grid-template-columns 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.22s ease,
+    transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.aw-conflict-spine-inner {
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.aw-conflict-spine-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--aw-fg);
+}
+
+.aw-conflict-spine-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--aw-spine-color) 18%, transparent);
+  color: var(--aw-spine-color);
+}
+
+/* Expanded state: springs open from rounded vertical bar into pill with vertical left spine */
+button.aw-conflict-spine-tab[data-expanded="1"] {
+  padding: 0 10px 0 8px;
+  gap: 7px;
+  background: color-mix(in srgb, var(--aw-spine-color) 10%, var(--aw-card));
+  border-color: color-mix(in srgb, var(--aw-spine-color) 32%, var(--aw-card-border));
+}
+
+button.aw-conflict-spine-tab[data-expanded="1"] .aw-conflict-spine-bar {
+  width: 3.5px;
+  height: 14px;
+}
+
+button.aw-conflict-spine-tab[data-expanded="1"] .aw-conflict-spine-content {
+  grid-template-columns: 1fr;
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    grid-template-columns 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.24s ease 0.08s,
+    transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+button.aw-conflict-spine-tab[data-expanded="1"]:hover,
+button.aw-conflict-spine-tab[data-expanded="1"]:focus-visible {
+  background: color-mix(in srgb, var(--aw-spine-color) 16%, var(--aw-card));
+  border-color: color-mix(in srgb, var(--aw-spine-color) 48%, var(--aw-card-border));
+}
+
+button.aw-conflict-spine-tab[data-expanded="1"][data-severity="confirmed"],
+button.aw-conflict-spine-tab[data-expanded="1"][data-severity="potential"] {
+  animation: aw-spine-arrive 0.52s cubic-bezier(0.22, 1, 0.36, 1) 1 both;
+}
+
+@keyframes aw-spine-arrive {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--aw-spine-color) 32%, transparent);
+  }
+  55% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--aw-spine-color) 14%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+button.aw-conflict-spine-tab[data-active="1"],
+button.aw-conflict-spine-tab[data-active="1"]:hover {
+  background: var(--aw-card);
+  border-color: color-mix(in srgb, var(--aw-spine-color) 54%, var(--aw-card-border));
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--aw-spine-color) 16%, transparent);
+}
+
+button.aw-conflict-spine-tab[data-active="1"][data-severity="calm"],
+button.aw-conflict-spine-tab[data-active="1"][data-severity="calm"]:hover {
+  border-color: color-mix(in srgb, var(--aw-accent) 46%, var(--aw-card-border));
+  --aw-spine-color: var(--aw-accent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--aw-accent) 14%, transparent);
+}
+
+/* ── Conflicts Page Stage ── */
+.aw-cf-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.aw-cf-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--aw-card);
+  border: 1px solid var(--aw-card-border);
+  --aw-hero-color: var(--aw-accent);
+}
+
+.aw-cf-hero-lead {
+  display: flex;
+  align-items: stretch;
+  gap: 11px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.aw-cf-hero[data-severity="confirmed"],
+.aw-cf-hero[data-severity="error"] {
+  --aw-hero-color: var(--aw-cf-confirmed);
+  border-color: color-mix(in srgb, var(--aw-cf-confirmed) 30%, var(--aw-card-border));
+  background: color-mix(in srgb, var(--aw-cf-confirmed) 6%, var(--aw-card));
+}
+
+.aw-cf-hero[data-severity="potential"] {
+  --aw-hero-color: var(--aw-cf-potential);
+  border-color: color-mix(in srgb, var(--aw-cf-potential) 30%, var(--aw-card-border));
+  background: color-mix(in srgb, var(--aw-cf-potential) 6%, var(--aw-card));
+}
+
+.aw-cf-hero[data-severity="notice"] {
+  --aw-hero-color: var(--aw-cf-notice);
+}
+
+.aw-cf-hero-spine {
+  width: 4px;
+  align-self: stretch;
+  min-height: 32px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--aw-hero-color);
+}
+
+.aw-cf-hero-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.aw-cf-hero-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--aw-fg);
+  line-height: 1.35;
+}
+
+.aw-cf-hero-sub {
+  font-size: 12px;
+  color: var(--aw-fg-muted);
+  line-height: 1.45;
+}
+
+.aw-cf-hero-actions {
+  flex-shrink: 0;
+}
+
+button.aw-cf-rescan-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+button.aw-cf-rescan-btn:disabled .aw-icon {
+  animation: aw-cf-spin 0.9s linear infinite;
+}
+
+@keyframes aw-cf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Shared recessed area filter rail */
+.aw-cf-area-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--aw-bg);
+  border: 1px solid var(--aw-border);
+}
+
+button.aw-cf-area-btn {
+  appearance: none;
+  margin: 0;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--aw-fg-muted);
+  font-family: var(--aw-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+button.aw-cf-area-btn:hover:not(:disabled) {
+  background: var(--aw-hover);
+  color: var(--aw-fg);
+}
+
+button.aw-cf-area-btn[data-active="1"],
+button.aw-cf-area-btn[data-active="1"]:hover {
+  background: var(--aw-card);
+  border-color: var(--aw-card-border);
+  color: var(--aw-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+button.aw-cf-area-btn[data-empty="1"]:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.aw-cf-area-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--aw-cf-confirmed);
+  flex-shrink: 0;
+}
+
+.aw-cf-area-dot[data-severity="potential"] {
+  background: var(--aw-cf-potential);
+}
+
+.aw-cf-area-num {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--aw-fg-muted);
+}
+
+/* Collapsible Conflict Summary Cards */
+.aw-cf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.aw-cf-card {
+  border-radius: 11px;
+  background: var(--aw-card);
+  border: 1px solid var(--aw-card-border);
+  overflow: hidden;
+  --aw-card-sev: var(--aw-cf-notice);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.aw-cf-card[data-severity="confirmed"] {
+  --aw-card-sev: var(--aw-cf-confirmed);
+}
+
+.aw-cf-card[data-severity="potential"] {
+  --aw-card-sev: var(--aw-cf-potential);
+}
+
+.aw-cf-card[data-open="1"] {
+  border-color: color-mix(in srgb, var(--aw-card-sev) 38%, var(--aw-card-border));
+}
+
+button.aw-cf-card-head {
+  appearance: none;
+  margin: 0;
+  width: 100%;
+  padding: 11px 13px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--aw-fg);
+  font-family: var(--aw-font-sans);
+  text-align: left;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  transition: background-color 0.16s ease;
+}
+
+button.aw-cf-card-head:hover {
+  background: color-mix(in srgb, var(--aw-hover) 62%, transparent);
+}
+
+.aw-cf-card-spine {
+  width: 3.5px;
+  min-height: 36px;
+  align-self: stretch;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--aw-card-sev);
+}
+
+.aw-cf-card-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aw-cf-card-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aw-cf-card-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--aw-fg);
+  line-height: 1.35;
+}
+
+.aw-cf-meta-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  background: var(--aw-bg);
+  border: 1px solid var(--aw-border);
+  color: var(--aw-fg-muted);
+}
+
+.aw-cf-meta-tag[data-kind="sev"] {
+  background: color-mix(in srgb, var(--aw-card-sev) 12%, transparent);
+  border-color: color-mix(in srgb, var(--aw-card-sev) 28%, transparent);
+  color: var(--aw-card-sev);
+  font-weight: 600;
+}
+
+.aw-cf-meta-tag[data-kind="live"] {
+  background: color-mix(in srgb, var(--aw-cf-confirmed) 14%, transparent);
+  border-color: color-mix(in srgb, var(--aw-cf-confirmed) 36%, transparent);
+  color: var(--aw-cf-confirmed);
+  font-weight: 600;
+}
+
+.aw-cf-card-source {
+  font-size: 12px;
+  color: var(--aw-fg-muted);
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.aw-cf-card-summary {
+  font-size: 12px;
+  color: var(--aw-fg-muted);
+  line-height: 1.5;
+}
+
+.aw-cf-card-chevron {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-top: 2px;
+  font-size: 12px;
+  color: var(--aw-fg-muted);
+}
+
+.aw-cf-card-chevron .aw-icon {
+  width: 14px;
+  height: 14px;
+  transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.aw-cf-card[data-open="1"] .aw-cf-card-chevron .aw-icon {
+  transform: rotate(180deg);
+}
+
+/* Smooth bidirectional grid-row expand drawer */
+.aw-cf-detail-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.2s ease;
+}
+
+.aw-cf-card[data-open="1"] .aw-cf-detail-wrap {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.aw-cf-detail-inner {
+  overflow: hidden;
+}
+
+.aw-cf-detail-body {
+  padding: 11px 14px 13px 26px;
+  border-top: 1px solid var(--aw-border);
+  background: color-mix(in srgb, var(--aw-bg) 56%, var(--aw-card));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.aw-cf-detail-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aw-cf-detail-label {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--aw-fg);
+}
+
+.aw-cf-detail-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--aw-fg-muted);
+}
+
+.aw-cf-detail-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--aw-fg-muted);
+}
+
+.aw-cf-detail-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+button.aw-cf-act-btn {
+  font-size: 12px;
+  padding: 5px 10px;
+}
+
+button.aw-ghost-btn.aw-cf-act-primary {
+  border-color: color-mix(in srgb, var(--aw-accent) 44%, var(--aw-card-border)) !important;
+  color: var(--aw-accent) !important;
+  background: color-mix(in srgb, var(--aw-accent) 9%, var(--aw-card)) !important;
+}
+
+button.aw-ghost-btn.aw-cf-act-primary:hover {
+  border-color: color-mix(in srgb, var(--aw-accent) 72%, var(--aw-card-border)) !important;
+  background: color-mix(in srgb, var(--aw-accent) 16%, var(--aw-card)) !important;
+  color: var(--aw-accent) !important;
+}
+
+/* Healthy / Error Empty State */
+.aw-cf-empty {
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--aw-card);
+  border: 1px solid var(--aw-card-border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.aw-cf-empty-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--aw-fg);
+}
+
+.aw-cf-empty-head .aw-icon {
+  color: var(--aw-accent);
+}
+
+.aw-cf-empty-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--aw-fg);
+}
+
+.aw-cf-empty-desc {
+  font-size: 12px;
+  color: var(--aw-fg-muted);
+  line-height: 1.5;
+}
+
+.aw-cf-check-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.aw-cf-check-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--aw-bg);
+  border: 1px solid var(--aw-border);
+  font-size: 12px;
+  color: var(--aw-fg-muted);
+}
+
+.aw-cf-check-item .aw-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--aw-accent);
+  flex-shrink: 0;
+}
+
+/* Ignored items fold */
+.aw-cf-ignored-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.aw-cf-ignored-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--aw-bg);
+  border: 1px solid var(--aw-border);
+}
+
+.aw-cf-ignored-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.aw-cf-ignored-info strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--aw-fg);
+}
+
+.aw-cf-ignored-info span {
+  font-size: 12px;
+  color: var(--aw-fg-muted);
+}
+
+.aw-cf-ignored-foot {
+  margin-top: 8px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.aw-cf-privacy-note {
+  font-size: 12px;
+  color: var(--aw-fg-muted);
+  line-height: 1.45;
+  padding: 2px 4px;
+}
+
+/* Jump target highlight pulse on another settings tab */
+[data-aw-cf-pulse="1"] {
+  border-radius: 8px;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--aw-accent) 52%, transparent);
+  background: color-mix(in srgb, var(--aw-accent) 8%, transparent);
+  transition: box-shadow 0.3s ease, background-color 0.3s ease;
+}
+
+/* Gentle Live Interception Corner Notice Card */
+.aw-conflict-notice-card {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483082;
+  width: min(352px, calc(100vw - 24px));
+  display: flex;
+  align-items: stretch;
+  gap: 11px;
+  padding: 12px 13px;
+  border-radius: 13px;
+  background: var(--aw-popover);
+  border: 1px solid color-mix(in srgb, var(--aw-cf-confirmed) 34%, var(--aw-card-border));
+  box-shadow: var(--aw-shadow);
+  color: var(--aw-fg);
+  font-family: var(--aw-font-sans);
+  animation: aw-cf-notice-in 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes aw-cf-notice-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.aw-conflict-notice-spine {
+  width: 4px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--aw-cf-confirmed);
+}
+
+.aw-conflict-notice-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aw-conflict-notice-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aw-conflict-notice-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--aw-fg);
+}
+
+.aw-conflict-notice-close {
+  flex-shrink: 0;
+}
+
+.aw-conflict-notice-body {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--aw-fg-muted);
+}
+
+.aw-conflict-notice-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+@media (max-width: 640px) {
+  .aw-cf-hero {
+    flex-wrap: wrap;
+  }
+  .aw-cf-check-grid {
+    grid-template-columns: 1fr;
+  }
+  button.aw-conflict-spine-tab[data-expanded="1"] {
+    padding: 0 8px 0 7px;
+    gap: 5px;
+  }
+  button.aw-conflict-spine-tab[data-expanded="1"] .aw-conflict-spine-label {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button.aw-conflict-spine-tab,
+  .aw-conflict-spine-bar,
+  .aw-conflict-spine-content,
+  .aw-cf-detail-wrap,
+  .aw-cf-card-chevron .aw-icon,
+  .aw-conflict-notice-card {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* ── Adobe AEP Layer Folds, Effect Chips & Universal Overlay Findbar ── */
+.aw-adobe-folds {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.aw-adobe-fold {
+  border-radius: 10px;
+  border: 1px solid var(--aw-card-border);
+  background: var(--aw-card);
+  overflow: hidden;
+}
+
+.aw-adobe-fold > summary {
+  list-style: none;
+  padding: 9px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--aw-fg);
+}
+
+.aw-adobe-fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+.aw-adobe-fold > summary:hover {
+  background: var(--aw-hover);
+}
+
+.aw-adobe-fold-meta {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--aw-fg-muted);
+  white-space: nowrap;
+}
+
+.aw-adobe-fold[open] > summary {
+  border-bottom: 1px solid var(--aw-border);
+}
+
+.aw-adobe-effect-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.aw-adobe-effect-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: var(--aw-card);
+  border: 1px solid var(--aw-card-border);
+  color: var(--aw-fg);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.aw-overlay-findbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
 }

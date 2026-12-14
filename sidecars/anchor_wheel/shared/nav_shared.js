@@ -36,6 +36,8 @@
     closeLeftTabs: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M19 5v14"/><path d="M15 12H5"/><polyline points="9 8 5 12 9 16"/></svg>',
     closeRightTabs: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5v14"/><path d="M9 12h10"/><polyline points="15 8 19 12 15 16"/></svg>',
     cleanTabs: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M3 12h12"/><path d="M3 18h8"/><line x1="15" y1="14" x2="21" y2="20"/><line x1="21" y1="14" x2="15" y2="20"/></svg>',
+    checkCircle: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="8.5 12.5 11 15 16 9.5"/></svg>',
+    refresh: '<svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
   });
 
   const DEFAULT_CATEGORY_RULES = Object.freeze([
@@ -622,6 +624,7 @@
     el.setAttribute('data-aw-owned', '1');
     el.setAttribute('data-omni-ignore', '1');
     el.setAttribute('data-prism-ignore', '1');
+    el.setAttribute('data-ag-ext-plugin', '1');
     el.setAttribute('translate', 'no');
     el.setAttribute('data-no-translate', 'true');
     el.setAttribute('data-ag-localization-skip', 'true');
@@ -1597,6 +1600,125 @@
     </svg>`;
   }
 
+  function conflictSeverityRankClient(sev) {
+    if (sev === 'confirmed') return 3;
+    if (sev === 'potential') return 2;
+    return 1;
+  }
+
+  function summarizeConflictItemsClient(items = [], ignoredIds = []) {
+    const ignoredSet = new Set(Array.isArray(ignoredIds) ? ignoredIds.map((x) => String(x || '').trim()).filter(Boolean) : []);
+    const active = [];
+    const ignored = [];
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || !item.id) continue;
+      if (ignoredSet.has(item.id)) ignored.push(item);
+      else active.push(item);
+    }
+    active.sort((a, b) => {
+      const dr = conflictSeverityRankClient(b.severity) - conflictSeverityRankClient(a.severity);
+      if (dr !== 0) return dr;
+      return (b.liveCaught ? 1 : 0) - (a.liveCaught ? 1 : 0);
+    });
+    const confirmedCount = active.filter((x) => x.severity === 'confirmed').length;
+    const potentialCount = active.filter((x) => x.severity === 'potential').length;
+    const noticeCount = active.filter((x) => x.severity === 'notice').length;
+    const actionableCount = confirmedCount + potentialCount;
+    const areas = Array.from(
+      new Set(
+        active
+          .filter((x) => x.severity === 'confirmed' || x.severity === 'potential')
+          .flatMap((x) => (Array.isArray(x.areas) && x.areas.length ? x.areas : [x.area || 'interaction']))
+      )
+    );
+    return {
+      totalActive: active.length,
+      actionableCount,
+      confirmedCount,
+      potentialCount,
+      noticeCount,
+      ignoredCount: ignored.length,
+      shouldExpandTab: actionableCount > 0,
+      highestSeverity: confirmedCount > 0 ? 'confirmed' : potentialCount > 0 ? 'potential' : noticeCount > 0 ? 'notice' : 'none',
+      affectedAreas: areas,
+      activeItems: active,
+      ignoredItems: ignored,
+    };
+  }
+
+  function mergeConflictReports(backendReport, runtimeItems = [], ignoredIds = []) {
+    const base = backendReport && typeof backendReport === 'object' ? backendReport : {};
+    const byId = new Map();
+    const list = Array.isArray(base.items) ? base.items : [];
+    for (const it of list) {
+      if (!it || !it.id) continue;
+      byId.set(it.id, {
+        ...it,
+        areas: Array.isArray(it.areas) ? [...it.areas] : [it.area || 'interaction'],
+        evidence: Array.isArray(it.evidence) ? [...it.evidence] : [],
+        suggestions: Array.isArray(it.suggestions) ? [...it.suggestions] : [],
+      });
+    }
+    for (const rt of Array.isArray(runtimeItems) ? runtimeItems : []) {
+      if (!rt || !rt.id) continue;
+      let match = byId.get(rt.id) || null;
+      if (!match && rt.kind && rt.sourceId) {
+        for (const existing of byId.values()) {
+          if (existing.kind === rt.kind && existing.sourceId === rt.sourceId) {
+            match = existing;
+            break;
+          }
+        }
+      }
+      if (match) {
+        if (conflictSeverityRankClient(rt.severity) > conflictSeverityRankClient(match.severity)) {
+          match.severity = rt.severity;
+        }
+        if (rt.liveCaught) {
+          match.liveCaught = true;
+          match.liveCaughtAt = rt.liveCaughtAt || match.liveCaughtAt || Date.now();
+          match.liveCaughtCount = (match.liveCaughtCount || 0) + (rt.liveCaughtCount || 1);
+        }
+        match.detectedBy = 'both';
+        for (const ev of Array.isArray(rt.evidence) ? rt.evidence : []) {
+          if (ev && !match.evidence.includes(ev)) match.evidence.push(ev);
+        }
+        for (const ar of Array.isArray(rt.areas) ? rt.areas : []) {
+          if (ar && !match.areas.includes(ar)) match.areas.push(ar);
+        }
+      } else {
+        byId.set(rt.id, {
+          ...rt,
+          areas: Array.isArray(rt.areas) ? [...rt.areas] : [rt.area || 'interaction'],
+          evidence: Array.isArray(rt.evidence) ? [...rt.evidence] : [],
+          suggestions: Array.isArray(rt.suggestions) ? [...rt.suggestions] : [],
+        });
+      }
+    }
+    const mergedItems = Array.from(byId.values());
+    const effectiveIgnored = Array.isArray(ignoredIds) && ignoredIds.length
+      ? ignoredIds
+      : Array.isArray(base.ignoredConflictIds)
+      ? base.ignoredConflictIds
+      : [];
+    const summary = summarizeConflictItemsClient(mergedItems, effectiveIgnored);
+    const backendAvailable = Boolean(backendReport && typeof backendReport === 'object' && backendReport.ok !== false && backendReport.scannedAt);
+    return {
+      ok: base.ok !== false,
+      error: base.error || '',
+      backendAvailable,
+      scannedAt: base.scannedAt || new Date().toISOString(),
+      scannedCount: Number(base.scannedCount || 0),
+      disabledCount: Number(base.disabledCount || 0),
+      uiInjectingCount: Number(base.uiInjectingCount || 0),
+      hasRuntimeProbe: Array.isArray(runtimeItems),
+      items: mergedItems,
+      ignoredConflictIds: effectiveIgnored,
+      mutedConflictToastIds: Array.isArray(base.mutedConflictToastIds) ? base.mutedConflictToastIds : [],
+      summary,
+    };
+  }
+
   return {
     ICONS,
     DEFAULT_CATEGORY_RULES,
@@ -1638,5 +1760,7 @@
     buildFallbackNavContext,
     createPreviewController,
     renderModeGuideSvg,
+    summarizeConflictItemsClient,
+    mergeConflictReports,
   };
 });

@@ -628,8 +628,81 @@ export function parsePsdDocument(filePath, stat, { snippetOnly = false } = {}) {
 
 // ── 2. After Effects .aep / .aepx (RIFX Binary Chunk + Tail XMP / XML) ──────
 
-const AEP_WALK_CONTAINERS = new Set(['Egg!', 'Fold', 'Item', 'Layr', 'Pin ', 'Als2', 'expr', 'tdbs', 'tdgp', 'otda']);
-const MAX_AEP_VISITED_CHUNKS = 30000;
+const AEP_WALK_CONTAINERS = new Set([
+  'Egg!',
+  'Fold',
+  'Sfdr',
+  'Item',
+  'Layr',
+  'Pin ',
+  'Als2',
+  'EfdG',
+  'EfDf',
+  'expr',
+  'tdbs',
+  'tdgp',
+  'otda',
+  'gpuG',
+  'ExEn',
+]);
+const MAX_AEP_VISITED_CHUNKS = 250000;
+
+const AEP_EFFECT_LABELS = Object.freeze({
+  'ADBE Pro Levels2': '色阶 (Levels)',
+  'ADBE CurvesCustom': '曲线 (Curves)',
+  'ADBE HUE SATURATION': '色相/饱和度',
+  'ADBE Tint': '色调 (Tint)',
+  'ADBE Fill': '填充 (Fill)',
+  'ADBE Gaussian Blur 2': '高斯模糊',
+  'ADBE Fast Blur': '快速模糊',
+  'ADBE Glo2': '发光 (Glow)',
+  'ADBE Drop Shadow': '投影 (Drop Shadow)',
+  'ADBE Corner Pin': '边角定位 (Corner Pin)',
+  'ADBE Geometry2': '变换 (Transform)',
+  'ADBE Ramp': '梯度渐变',
+  'ADBE Turbulent Displace': '湍流置换',
+  'ADBE Fractal Noise': '分形杂色',
+  'ADBE Keylight 906': 'Keylight 抠像',
+  'ADBE Simple Choker': '简单阻塞工具',
+  'ADBE Set Matte3': '设置遮罩 (Set Matte)',
+  'ADBE Lumetri': 'Lumetri 颜色',
+  'ADBE Slider Control': '滑块控制',
+  'ADBE Checkbox Control': '复选框控制',
+  'ADBE Color Control': '颜色控制',
+  'ADBE Point Control': '点控制',
+  'ADBE AudStereoMixer': '立体声混合器',
+  'ADBE AudBT': '低音与高音',
+});
+
+function parseAlasFullPath(rawTxt) {
+  const txt = String(rawTxt || '').trim();
+  if (!txt) return '';
+  if (txt.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(txt);
+      if (parsed && typeof parsed.fullpath === 'string' && parsed.fullpath.trim()) {
+        return parsed.fullpath.trim();
+      }
+    } catch {}
+  }
+  const m = /"fullpath"\s*:\s*"((?:[^"\\]|\\.)+)"/.exec(txt);
+  if (m?.[1]) {
+    try {
+      return JSON.parse(`"${m[1]}"`);
+    } catch {
+      return m[1].replace(/\\\\/g, '\\');
+    }
+  }
+  return '';
+}
+
+function classifyAepLayerMatchName(mn) {
+  if (mn === 'ADBE Text Properties') return '文字';
+  if (mn === 'ADBE Root Vectors Group') return '形状';
+  if (mn === 'ADBE Camera Options Group') return '摄像机';
+  if (mn === 'ADBE Light Options Group') return '灯光';
+  return '';
+}
 
 class BufferedFdReader {
   constructor(fd, fileSize, pageBytes = 256 * 1024) {
@@ -670,8 +743,9 @@ class BufferedFdReader {
   }
 }
 
-function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0) {
-  if (depth > 16 || state.visited >= MAX_AEP_VISITED_CHUNKS) return;
+function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0, scope = null) {
+  if (depth > 20 || state.visited >= MAX_AEP_VISITED_CHUNKS) return;
+  const curScope = scope || { currentItem: null, currentLayer: null, folderPath: [] };
   const hdr = Buffer.alloc(8);
   const subBuf = Buffer.alloc(4);
   let pos = start;
@@ -691,22 +765,48 @@ function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0) {
       const sub = subBuf.toString('latin1');
       if (AEP_WALK_CONTAINERS.has(sub)) {
         let nextCtx = ctx;
+        let nextScope = curScope;
         if (sub === 'Item') {
           nextCtx = 'Item';
-          if (state.items.length < 400) {
-            state.items.push({ name: '', type: 0, width: 0, height: 0, fps: 0, duration: 0, layerCount: 0 });
-          }
+          const item = {
+            name: '',
+            type: 0,
+            folderPath: [...curScope.folderPath],
+            width: 0,
+            height: 0,
+            fps: 0,
+            duration: 0,
+            shutterAngle: 0,
+            pixelAspect: '',
+            layerCount: 0,
+            layers: [],
+            footagePath: '',
+          };
+          if (state.items.length < 1500) state.items.push(item);
+          nextScope = { currentItem: item, currentLayer: null, folderPath: curScope.folderPath };
+        } else if (sub === 'Sfdr') {
+          nextCtx = 'Sfdr';
+          const parentName = curScope.currentItem?.name ? String(curScope.currentItem.name).trim() : '';
+          const nextPath = parentName ? [...curScope.folderPath, parentName] : curScope.folderPath;
+          nextScope = { currentItem: null, currentLayer: null, folderPath: nextPath };
         } else if (sub === 'Layr') {
           nextCtx = 'Layr';
-          const curItem = state.items[state.items.length - 1];
-          if (curItem && curItem.type === 4) curItem.layerCount++;
-          if (state.layers.length < 300) {
-            state.layers.push({ name: '', compName: curItem?.type === 4 ? curItem.name : '' });
-          }
-        } else if (sub === 'expr' || sub === 'Als2' || sub === 'Pin ' || sub === 'Fold') {
+          const ownerComp = curScope.currentItem;
+          if (ownerComp) ownerComp.layerCount++;
+          const layer = {
+            name: '',
+            compName: ownerComp?.name || '',
+            layerType: '',
+          };
+          if (ownerComp && ownerComp.layers.length < 400) ownerComp.layers.push(layer);
+          if (state.layers.length < 1200) state.layers.push(layer);
+          nextScope = { ...curScope, currentLayer: layer };
+        } else if (sub === 'EfDf') {
+          nextCtx = 'EfDf';
+        } else if (sub === 'expr' || sub === 'Als2' || sub === 'Pin ' || sub === 'Fold' || sub === 'EfdG' || sub === 'gpuG' || sub === 'ExEn') {
           nextCtx = sub;
         }
-        walkAepRifxFromFd(reader, p0 + 4, p1, state, nextCtx, depth + 1);
+        walkAepRifxFromFd(reader, p0 + 4, p1, state, nextCtx, depth + 1, nextScope);
       }
     } else if (size > 0 && size <= 65536 && p1 <= end) {
       if (tag === 'Utf8') {
@@ -714,63 +814,104 @@ function walkAepRifxFromFd(reader, start, end, state, ctx = '', depth = 0) {
         const rn = reader.readInto(b, 0, size, p0);
         const text = b.subarray(0, rn).toString('utf8').replace(/\u0000+$/g, '').trim();
         if (text) {
-          if (ctx === 'Item' && state.items.length && !state.items[state.items.length - 1].name) {
-            state.items[state.items.length - 1].name = text;
-          } else if (ctx === 'Layr' && state.layers.length && !state.layers[state.layers.length - 1].name) {
-            state.layers[state.layers.length - 1].name = text;
+          if (ctx === 'Item' && curScope.currentItem && !curScope.currentItem.name) {
+            curScope.currentItem.name = text;
+          } else if (ctx === 'Layr' && curScope.currentLayer && !curScope.currentLayer.name) {
+            curScope.currentLayer.name = text;
+          } else if (ctx === 'gpuG' && !state.rendererEngine) {
+            state.rendererEngine = text;
+          } else if (ctx === 'ExEn' && !state.exprEngine) {
+            state.exprEngine = text;
           } else if (
             text.length >= 12 &&
             text.length <= 2000 &&
             /(?:thisComp|thisLayer|valueAtTime|linear\(|ease\(|wiggle\(|createPath\(|effect\(|time\s*[*+\-/])/i.test(text)
           ) {
-            if (state.expressions.length < 40) {
-              const curLyr = state.layers[state.layers.length - 1];
+            if (state.expressions.length < 60) {
+              const curLyr = curScope.currentLayer || state.layers[state.layers.length - 1];
               state.expressions.push({
                 layer: curLyr?.name || '图层表达式',
-                comp: curLyr?.compName || '',
+                comp: curLyr?.compName || curScope.currentItem?.name || '',
                 code: text.slice(0, 320),
               });
             }
-          } else if (text.startsWith('{') && text.includes('colorProfile')) {
+          } else if (text.startsWith('{') && (text.includes('workingColorSpace') || text.includes('ocioConfigurationFile') || text.includes('colorProfile'))) {
             try {
               const parsed = JSON.parse(text);
               if (parsed.workingColorSpace) state.colorSpace = String(parsed.workingColorSpace);
+              else if (parsed.ocioConfigurationFile && !state.colorSpace) {
+                state.colorSpace = `OCIO (${String(parsed.ocioConfigurationFile)})`;
+              }
             } catch {}
           }
         }
-      } else if (tag === 'idta' && ctx === 'Item' && state.items.length && size >= 2) {
+      } else if (tag === 'idta' && ctx === 'Item' && curScope.currentItem && size >= 2) {
         const b = Buffer.alloc(2);
         if (reader.readInto(b, 0, 2, p0) === 2) {
-          state.items[state.items.length - 1].type = b.readUInt16BE(0);
+          curScope.currentItem.type = b.readUInt16BE(0);
         }
-      } else if (tag === 'cdta' && ctx === 'Item' && state.items.length && size >= 160) {
-        const b = Buffer.alloc(164);
-        if (reader.readInto(b, 0, 164, p0) >= 160) {
-          const it = state.items[state.items.length - 1];
+      } else if (tag === 'tdmn' && size <= 128) {
+        const b = Buffer.alloc(size);
+        const rn = reader.readInto(b, 0, size, p0);
+        const mn = b.subarray(0, rn).toString('utf8').replace(/\u0000+$/g, '').trim();
+        if (mn) {
+          if (ctx === 'EfDf' && !/-\d{4}$/.test(mn) && !state.effectSet.has(mn) && state.effects.length < 120) {
+            state.effectSet.add(mn);
+            state.effects.push(mn);
+          } else if (curScope.currentLayer && !curScope.currentLayer.layerType) {
+            const lt = classifyAepLayerMatchName(mn);
+            if (lt) curScope.currentLayer.layerType = lt;
+          }
+        }
+      } else if (tag === 'cdta' && ctx === 'Item' && curScope.currentItem && size >= 160) {
+        const readLen = Math.min(size, 204);
+        const b = Buffer.alloc(readLen);
+        if (reader.readInto(b, 0, readLen, p0) >= 160) {
+          const it = curScope.currentItem;
           const w = b.readUInt16BE(140);
           const h = b.readUInt16BE(142);
           const fpsFixed = b.readUInt32BE(156);
-          const fps = fpsFixed > 0 ? Math.round((fpsFixed / 65536) * 100) / 100 : 0;
+          let fps = fpsFixed > 0 ? Math.round((fpsFixed / 65536) * 100) / 100 : 0;
+          if (!fps || fps > 240) {
+            const step = b.readUInt32BE(4);
+            const scale = b.readUInt32BE(8);
+            if (step > 0 && scale > 0) {
+              const calcFps = Math.round((scale / step) * 100) / 100;
+              if (calcFps > 0 && calcFps <= 240) fps = calcFps;
+            }
+          }
           const durNum = b.readUInt32BE(44);
           const durDen = b.readUInt32BE(48);
           const dur = durDen > 0 && durNum > 0 ? Math.round((durNum / durDen) * 100) / 100 : 0;
+          const parNum = b.readUInt32BE(144);
+          const parDen = b.readUInt32BE(148);
+          const shutter = readLen >= 176 ? b.readUInt16BE(174) : 0;
           if (w > 0 && w <= 32768 && h > 0 && h <= 32768) {
             it.width = w;
             it.height = h;
           }
           if (fps > 0 && fps <= 240) it.fps = fps;
           if (dur > 0 && dur <= 86400) it.duration = dur;
+          if (parNum > 0 && parDen > 0 && parNum <= 100 && parDen <= 100) {
+            it.pixelAspect = `${parNum}:${parDen}`;
+          }
+          if (shutter > 0 && shutter <= 720) it.shutterAngle = shutter;
         }
       } else if ((tag === 'alas' || tag === 'Alas') && size <= 8192) {
         const b = Buffer.alloc(size);
         const rn = reader.readInto(b, 0, size, p0);
-        const txt = b.subarray(0, rn).toString('utf8');
-        const m = /"fullpath"\s*:\s*"([^"]+)"/.exec(txt);
-        if (m?.[1]) {
-          const cleanPath = m[1].replace(/\\\\/g, '\\');
-          if (!state.footageSet.has(cleanPath) && state.footage.length < 200) {
+        const cleanPath = parseAlasFullPath(b.subarray(0, rn).toString('utf8'));
+        if (cleanPath) {
+          if (curScope.currentItem && !curScope.currentItem.footagePath) {
+            curScope.currentItem.footagePath = cleanPath;
+          }
+          if (!state.footageSet.has(cleanPath) && state.footage.length < 400) {
             state.footageSet.add(cleanPath);
-            state.footage.push(cleanPath);
+            state.footage.push({
+              path: cleanPath,
+              folder: curScope.folderPath.join(' / '),
+              name: curScope.currentItem?.name || cleanPath.split(/[\\/]/).pop() || cleanPath,
+            });
           }
         }
       } else if (tag === 'head' && size >= 16 && !state.bitDepth) {
@@ -802,9 +943,13 @@ export function parseAepDocument(filePath, stat, { snippetOnly = false } = {}) {
     layers: [],
     footage: [],
     footageSet: new Set(),
+    effects: [],
+    effectSet: new Set(),
     expressions: [],
     colorSpace: '',
     bitDepth: '',
+    rendererEngine: '',
+    exprEngine: '',
     visited: 0,
   };
   let partialRead = false;
@@ -825,9 +970,9 @@ export function parseAepDocument(filePath, stat, { snippetOnly = false } = {}) {
     }
     for (const m of xml.matchAll(/fullpath="([^"]+)"/gi)) {
       const fp = decodeXmlEntities(m[1]);
-      if (fp && !state.footageSet.has(fp) && state.footage.length < 200) {
+      if (fp && !state.footageSet.has(fp) && state.footage.length < 400) {
         state.footageSet.add(fp);
-        state.footage.push(fp);
+        state.footage.push({ path: fp, folder: '', name: fp.split(/[\\/]/).pop() || fp });
       }
     }
   } else {
@@ -858,45 +1003,53 @@ export function parseAepDocument(filePath, stat, { snippetOnly = false } = {}) {
     }
   }
 
-  const comps = state.items.filter((i) => i.type === 4 && i.name);
-  const footageItems = state.items.filter((i) => i.type === 7 && i.name);
+  const comps = state.items.filter((i) => (i.type === 4 || (i.width > 0 && i.height > 0)) && i.name);
+  const footageItems = state.items.filter((i) => i.type === 7 && (i.name || i.footagePath));
   const folders = state.items.filter((i) => i.type === 1 && i.name);
+  const totalLayers = comps.reduce((acc, c) => acc + (c.layerCount || c.layers?.length || 0), 0) || state.layers.length;
+  const footageCount = Math.max(state.footage.length, footageItems.length);
 
   const statsLabel = [
     `${comps.length} 个合成`,
-    state.footage.length || footageItems.length ? `${Math.max(state.footage.length, footageItems.length)} 个素材` : '',
+    totalLayers ? `${totalLayers} 图层` : '',
+    footageCount ? `${footageCount} 个素材` : '',
+    state.effects.length ? `${state.effects.length} 项效果` : '',
     state.expressions.length ? `${state.expressions.length} 条表达式` : '',
     formatBytes(stat.size),
   ]
     .filter(Boolean)
     .join(' · ');
 
-  const kvHtml = renderKvGrid([
+  const kvEntries = [
     { label: '软件版本', value: xmp.creatorTool || 'Adobe After Effects' },
     { label: '合成数量', value: `${comps.length} 个` },
-    { label: '导入素材', value: `${Math.max(state.footage.length, footageItems.length)} 项` },
-    { label: '文件夹 / 图层', value: `${folders.length} 目录 · ${state.layers.filter((l) => l.name).length} 图层` },
-    { label: '表达式数量', value: `${state.expressions.length} 条` },
-    { label: '工程体积', value: `${formatBytes(stat.size)}${partialRead ? ' (头部摘要)' : ''}` },
+    { label: '文件夹 / 图层', value: `${folders.length} 目录 · ${totalLayers} 图层` },
+    { label: '导入素材', value: `${footageCount} 项` },
+    { label: '已用效果 / 表达式', value: `${state.effects.length} 效果 · ${state.expressions.length} 表达式` },
+    ...(state.colorSpace ? [{ label: '色彩空间', value: state.colorSpace }] : []),
+    ...(state.exprEngine ? [{ label: '表达式引擎', value: state.exprEngine }] : []),
+    { label: '工程体积', value: `${formatBytes(stat.size)}${partialRead ? ' (部分区块)' : ''}` },
     { label: '修改时间', value: xmp.modifyDate || xmp.createDate || '—' },
-  ]);
+  ];
+  const kvHtml = renderKvGrid(kvEntries);
 
   const compsHtml = comps.length
     ? `<section class="aw-adobe-section" id="aw-adobe-comps">
         <h3 class="aw-adobe-sec-title">合成列表 (${comps.length})</h3>
         <div class="aw-doc-table-wrap">
           <table class="aw-doc-table">
-            <thead><tr><th>合成名称</th><th style="width:108px">分辨率</th><th style="width:74px">帧率</th><th style="width:78px">时长</th><th style="width:66px">图层</th></tr></thead>
+            <thead><tr><th>合成名称</th><th style="width:140px">所属文件夹</th><th style="width:108px">分辨率</th><th style="width:74px">帧率</th><th style="width:78px">时长</th><th style="width:66px">图层</th></tr></thead>
             <tbody>
               ${comps
-                .slice(0, snippetOnly ? 8 : 120)
+                .slice(0, snippetOnly ? 8 : 150)
                 .map(
                   (c) => `<tr>
                     <td><strong>${escapeHtml(c.name)}</strong></td>
+                    <td>${escapeHtml((c.folderPath || []).join(' / ') || '根目录')}</td>
                     <td class="aw-sheet-num">${c.width && c.height ? `${c.width}×${c.height}` : '—'}</td>
                     <td class="aw-sheet-num">${c.fps ? `${c.fps} fps` : '—'}</td>
                     <td class="aw-sheet-num">${c.duration ? formatDuration(c.duration) : '—'}</td>
-                    <td class="aw-sheet-num">${c.layerCount || '—'}</td>
+                    <td class="aw-sheet-num">${c.layerCount || c.layers?.length || '—'}</td>
                   </tr>`
                 )
                 .join('')}
@@ -906,19 +1059,78 @@ export function parseAepDocument(filePath, stat, { snippetOnly = false } = {}) {
       </section>`
     : '<p class="aw-doc-empty-msg">未在扫描范围内检测到合成记录（可能是空工程模板）。</p>';
 
-  const footageList = state.footage.length ? state.footage : footageItems.map((f) => f.name);
+  const compsWithLayers = comps.filter((c) => Array.isArray(c.layers) && c.layers.length > 0);
+  const layersHtml =
+    !snippetOnly && compsWithLayers.length
+      ? `<section class="aw-adobe-section" id="aw-adobe-layers">
+          <h3 class="aw-adobe-sec-title">合成图层清单 (${totalLayers})</h3>
+          <div class="aw-adobe-folds">
+            ${compsWithLayers
+              .slice(0, 40)
+              .map(
+                (c, ci) => `<details class="aw-adobe-fold"${ci === 0 && compsWithLayers.length <= 4 ? ' open' : ''}>
+                  <summary><span>${escapeHtml(c.name)}</span><span class="aw-adobe-fold-meta">${c.layers.length} 个图层${c.duration ? ` · ${formatDuration(c.duration)}` : ''}</span></summary>
+                  <div class="aw-doc-table-wrap">
+                    <table class="aw-doc-table">
+                      <thead><tr><th style="width:52px">#</th><th>图层名称</th><th style="width:96px">类型</th></tr></thead>
+                      <tbody>
+                        ${c.layers
+                          .slice(0, 200)
+                          .map(
+                            (l, li) => `<tr>
+                              <td class="aw-sheet-num">${li + 1}</td>
+                              <td>${escapeHtml(l.name || `未命名图层 #${li + 1}`)}</td>
+                              <td>${escapeHtml(l.layerType || '素材/合成')}</td>
+                            </tr>`
+                          )
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </details>`
+              )
+              .join('')}
+          </div>
+        </section>`
+      : '';
+
+  const effectsHtml =
+    !snippetOnly && state.effects.length
+      ? `<section class="aw-adobe-section" id="aw-adobe-effects">
+          <h3 class="aw-adobe-sec-title">工程效果 (${state.effects.length})</h3>
+          <div class="aw-adobe-effect-list">
+            ${state.effects
+              .slice(0, 80)
+              .map((mn) => {
+                const cn = AEP_EFFECT_LABELS[mn] || '';
+                return `<span class="aw-adobe-effect-chip" title="${escapeHtml(mn)}">${escapeHtml(cn ? `${cn} · ${mn}` : mn)}</span>`;
+              })
+              .join('')}
+          </div>
+        </section>`
+      : '';
+
+  const footageList = state.footage.length
+    ? state.footage
+    : footageItems.map((f) => ({
+        path: f.footagePath || f.name,
+        folder: (f.folderPath || []).join(' / '),
+        name: f.name || (f.footagePath || '').split(/[\\/]/).pop() || '',
+      }));
   const footageHtml = footageList.length
     ? `<section class="aw-adobe-section" id="aw-adobe-footage">
         <h3 class="aw-adobe-sec-title">导入素材 (${footageList.length})</h3>
         <div class="aw-doc-table-wrap">
           <table class="aw-doc-table">
-            <thead><tr><th>素材名称</th><th>原始引用路径</th></tr></thead>
+            <thead><tr><th>素材名称</th><th style="width:140px">所属文件夹</th><th>原始引用路径</th></tr></thead>
             <tbody>
               ${footageList
-                .slice(0, snippetOnly ? 6 : 120)
-                .map((fp) => {
-                  const base = fp.split(/[\\/]/).pop() || fp;
-                  return `<tr><td>${escapeHtml(base)}</td><td class="aw-adobe-path-cell" title="${escapeHtml(fp)}">${escapeHtml(fp)}</td></tr>`;
+                .slice(0, snippetOnly ? 6 : 240)
+                .map((item) => {
+                  const fp = typeof item === 'string' ? item : item.path || '';
+                  const base = (typeof item === 'object' && item.name) || fp.split(/[\\/]/).pop() || fp;
+                  const fld = typeof item === 'object' ? item.folder || '' : '';
+                  return `<tr><td>${escapeHtml(base)}</td><td>${escapeHtml(fld || '根目录')}</td><td class="aw-adobe-path-cell" title="${escapeHtml(fp)}">${escapeHtml(fp)}</td></tr>`;
                 })
                 .join('')}
             </tbody>
@@ -932,7 +1144,7 @@ export function parseAepDocument(filePath, stat, { snippetOnly = false } = {}) {
         <h3 class="aw-adobe-sec-title">脚本表达式摘录 (${state.expressions.length})</h3>
         <div class="aw-adobe-expr-list">
           ${state.expressions
-            .slice(0, snippetOnly ? 3 : 20)
+            .slice(0, snippetOnly ? 3 : 30)
             .map(
               (ex) => `<div class="aw-adobe-expr-card">
                 <div class="aw-adobe-expr-head">${escapeHtml(ex.comp ? `${ex.comp} / ${ex.layer}` : ex.layer)}</div>
@@ -946,18 +1158,20 @@ export function parseAepDocument(filePath, stat, { snippetOnly = false } = {}) {
 
   const outline = [];
   if (comps.length) outline.push({ id: 'aw-adobe-comps', title: `合成列表 (${comps.length})`, level: 1 });
+  if (compsWithLayers.length) outline.push({ id: 'aw-adobe-layers', title: `图层清单 (${totalLayers})`, level: 1 });
+  if (state.effects.length) outline.push({ id: 'aw-adobe-effects', title: `工程效果 (${state.effects.length})`, level: 1 });
   if (footageList.length) outline.push({ id: 'aw-adobe-footage', title: `导入素材 (${footageList.length})`, level: 1 });
   if (state.expressions.length) outline.push({ id: 'aw-adobe-exprs', title: `表达式 (${state.expressions.length})`, level: 1 });
 
   const snippetLines = [
-    `After Effects 工程 · ${comps.length} 个合成 · ${footageList.length} 个素材`,
-    ...comps.slice(0, 5).map((c) => `合成：${c.name}${c.width ? ` (${c.width}×${c.height} @ ${c.fps || '?'}fps)` : ''}`),
+    `After Effects 工程 · ${comps.length} 个合成 · ${totalLayers} 图层 · ${footageList.length} 个素材`,
+    ...comps.slice(0, 5).map((c) => `合成：${c.name}${c.width ? ` (${c.width}×${c.height} @ ${c.fps || '?'}fps${c.duration ? ` · ${formatDuration(c.duration)}` : ''})` : ''}`),
     xmp.creatorTool ? `版本：${xmp.creatorTool}` : '',
   ].filter(Boolean);
 
   const warnings = [];
   if (partialRead) {
-    warnings.push(`工程体积较大（${formatBytes(stat.size)}），为防止侧边栏卡顿已仅快速扫描前 ${formatBytes(MAX_AEP_HEAD_BYTES)} 区块与尾部 XMP 信息。`);
+    warnings.push(`工程区块极多（${formatBytes(stat.size)}），为防止侧边栏卡顿已仅扫描核心项目结构与尾部 XMP 信息。`);
   }
 
   return {
@@ -971,12 +1185,22 @@ export function parseAepDocument(filePath, stat, { snippetOnly = false } = {}) {
     sizeBytes: stat.size,
     autoRender: true,
     supportsPaperMode: false,
-    meta: { statsLabel, compCount: comps.length, footageCount: footageList.length },
+    meta: {
+      statsLabel,
+      compCount: comps.length,
+      layerCount: totalLayers,
+      footageCount: footageList.length,
+      effectCount: state.effects.length,
+    },
     outline,
-    bodyHtml: `<div class="aw-adobe-view">${kvHtml}${compsHtml}${footageHtml}${exprHtml}</div>`,
+    bodyHtml: `<div class="aw-adobe-view">${kvHtml}${compsHtml}${layersHtml}${effectsHtml}${footageHtml}${exprHtml}</div>`,
     plainText: [
       ...snippetLines,
-      ...footageList.slice(0, 60).map((f) => `素材：${f}`),
+      ...state.effects.slice(0, 40).map((e) => `效果：${e}`),
+      ...compsWithLayers
+        .slice(0, 12)
+        .flatMap((c) => c.layers.slice(0, 60).map((l) => `图层[${c.name}]：${l.name}`)),
+      ...footageList.slice(0, 120).map((f) => `素材：${typeof f === 'string' ? f : f.path}`),
     ]
       .join('\n')
       .slice(0, MAX_PLAIN_CHARS),

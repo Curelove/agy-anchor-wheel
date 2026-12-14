@@ -427,6 +427,95 @@ test('Adobe decoders parse PSD, AEP, PRPROJ, AI (PDF & EPS), MOGRT, PRTEXTSTYLE,
     assert.equal(psd16Res.ok, true);
     assert.ok(psd16Res.bodyHtml.includes('十六位渲染层'));
     assert.ok(psd16Res.bodyHtml.includes('16-bit'));
+
+    // 15. AEP nested Sfdr folders + tdmn layer types + EfdG/EfDf effects + Windows JSON alas path decoding
+    const nestedAepPath = path.join(tmpRoot, 'nested_project.aep');
+    const mkIdta = (t) => {
+      const b = Buffer.alloc(4);
+      b.writeUInt16BE(t, 0);
+      return b;
+    };
+    const mkCdta = (w, h, fps, durSec) => {
+      const b = Buffer.alloc(164);
+      b.writeUInt32BE(durSec * 30720, 44);
+      b.writeUInt32BE(30720, 48);
+      b.writeUInt16BE(w, 140);
+      b.writeUInt16BE(h, 142);
+      b.writeUInt32BE(fps * 65536, 156);
+      return b;
+    };
+    const textLayer = makeRifxList('Layr', [
+      makeRifxChunk('Utf8', 'SUB_25_主标题'),
+      makeRifxChunk('tdmn', 'ADBE Text Properties\0'),
+    ]);
+    const shapeLayer = makeRifxList('Layr', [
+      makeRifxChunk('Utf8', '边框装饰形状'),
+      makeRifxChunk('tdmn', 'ADBE Root Vectors Group\0'),
+    ]);
+    const camLayer = makeRifxList('Layr', [
+      makeRifxChunk('Utf8', '主镜摄像机'),
+      makeRifxChunk('tdmn', 'ADBE Camera Options Group\0'),
+    ]);
+    const nestedComp = makeRifxList('Item', [
+      makeRifxChunk('idta', mkIdta(4)),
+      makeRifxChunk('Utf8', '主时间线_1080p24'),
+      makeRifxChunk('cdta', mkCdta(1920, 1080, 24, 15)),
+      textLayer,
+      shapeLayer,
+      camLayer,
+    ]);
+    const subFolder = makeRifxList('Item', [
+      makeRifxChunk('idta', mkIdta(1)),
+      makeRifxChunk('Utf8', '终版'),
+      makeRifxList('Sfdr', [nestedComp]),
+    ]);
+    const topCompFolder = makeRifxList('Item', [
+      makeRifxChunk('idta', mkIdta(1)),
+      makeRifxChunk('Utf8', '01_主线合成'),
+      makeRifxList('Sfdr', [subFolder]),
+    ]);
+    const nestedFoot = makeRifxList('Item', [
+      makeRifxChunk('idta', mkIdta(7)),
+      makeRifxChunk('Utf8', '主镜头.mov'),
+      makeRifxList('Pin ', [
+        makeRifxList('Als2', [
+          makeRifxChunk('alas', JSON.stringify({ fullpath: 'C:\\素材库\\主镜头.mov' })),
+        ]),
+      ]),
+    ]);
+    const footFolder = makeRifxList('Item', [
+      makeRifxChunk('idta', mkIdta(1)),
+      makeRifxChunk('Utf8', '02_外部素材'),
+      makeRifxList('Sfdr', [nestedFoot]),
+    ]);
+    const effectsGroup = makeRifxList('EfdG', [
+      makeRifxList('EfDf', [makeRifxChunk('tdmn', 'ADBE Pro Levels2\0')]),
+      makeRifxList('EfDf', [makeRifxChunk('tdmn', 'ADBE Glo2\0')]),
+    ]);
+    const nestedFold = makeRifxList('Fold', [topCompFolder, footFolder]);
+    const nestedRifx = makeRifxChunk('RIFX', Buffer.concat([Buffer.from('Egg!', 'latin1'), nestedFold, effectsGroup]));
+    fs.writeFileSync(nestedAepPath, nestedRifx);
+
+    const nestedRes = renderDocument(nestedAepPath);
+    assert.equal(nestedRes.ok, true);
+    assert.equal(nestedRes.badge, 'AEP');
+    assert.ok(nestedRes.meta.statsLabel.includes('1 个合成'), `Expected 1 comp, got: ${nestedRes.meta.statsLabel}`);
+    assert.ok(nestedRes.meta.statsLabel.includes('3 图层'), `Expected 3 layers, got: ${nestedRes.meta.statsLabel}`);
+    assert.ok(nestedRes.meta.statsLabel.includes('1 个素材'), `Expected 1 footage, got: ${nestedRes.meta.statsLabel}`);
+    assert.ok(nestedRes.meta.statsLabel.includes('2 项效果'), `Expected 2 effects, got: ${nestedRes.meta.statsLabel}`);
+    assert.ok(nestedRes.bodyHtml.includes('主时间线_1080p24'));
+    assert.ok(nestedRes.bodyHtml.includes('01_主线合成 / 终版'));
+    assert.ok(nestedRes.bodyHtml.includes('SUB_25_主标题'));
+    assert.ok(nestedRes.bodyHtml.includes('>文字<'));
+    assert.ok(nestedRes.bodyHtml.includes('边框装饰形状'));
+    assert.ok(nestedRes.bodyHtml.includes('>形状<'));
+    assert.ok(nestedRes.bodyHtml.includes('主镜摄像机'));
+    assert.ok(nestedRes.bodyHtml.includes('>摄像机<'));
+    assert.ok(nestedRes.bodyHtml.includes('C:\\素材库\\主镜头.mov'));
+    assert.equal(nestedRes.bodyHtml.includes('C:\\\\素材库'), false, 'alas Windows path should be JSON-decoded cleanly');
+    assert.ok(nestedRes.bodyHtml.includes('ADBE Pro Levels2'));
+    assert.ok(nestedRes.bodyHtml.includes('ADBE Glo2'));
+    assert.ok(nestedRes.bodyHtml.includes('aw-adobe-fold'));
   } finally {
     prevSvc.dispose();
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AnnotationStore } from './backend/annotation_store.mjs';
 import { BacklinkIndex } from './backend/backlink_index.mjs';
+import { ConflictScanner, summarizeConflicts } from './backend/conflict_scanner.mjs';
 import { ImageBoardService } from './backend/image_board_service.mjs';
 import { ConversationFileSearchService } from './backend/conversation_file_search.mjs';
 import { CutDetectorService } from './backend/cut_detector_service.mjs';
@@ -382,9 +383,28 @@ export async function startServer(options = {}) {
     backlinkIndex,
   });
 
+  const conflictScanner = new ConflictScanner({
+    pluginRoot: PLUGIN_ROOT,
+    ...(options.conflictScannerOptions || {}),
+  });
+
   // Initial cooperative async scan in background tick so boot & media RPCs never block the event loop
   setImmediate(() => {
     void backlinkIndex.rescanAsync({ force: false }).catch(() => {});
+    void conflictScanner
+      .scan({ force: false, currentSettings: stateStore.getSettings() })
+      .then((report) => {
+        const curSettings = stateStore.getSettings();
+        pushNativeSync({
+          conflictReport: {
+            ...report,
+            summary: summarizeConflicts(report.items, curSettings.ignoredConflictIds),
+            ignoredConflictIds: curSettings.ignoredConflictIds || [],
+            mutedConflictToastIds: curSettings.mutedConflictToastIds || [],
+          },
+        });
+      })
+      .catch(() => {});
   });
 
   let activePort = 0;
@@ -405,6 +425,7 @@ export async function startServer(options = {}) {
         ffmpegManager,
         editService,
         updateService,
+        conflictScanner,
         getMediaBaseUrl,
         ...(options.cdpPortFilePath ? { portFilePath: options.cdpPortFilePath } : {}),
       });
@@ -471,6 +492,7 @@ export async function startServer(options = {}) {
       ffmpegManager,
       editService,
       updateService,
+      conflictScanner,
       getCdpStatus,
       pushNativeSync,
       insertIntoComposer,
@@ -510,6 +532,7 @@ export async function startServer(options = {}) {
       imageBoardService,
       ffmpegManager,
       updateService,
+      conflictScanner,
       cdpBridge,
       async stop() {
         clearTimeout(bgUpdateTimer);
@@ -541,6 +564,7 @@ export async function startServer(options = {}) {
     ffmpegManager,
     editService,
     updateService,
+    conflictScanner,
     getCdpStatus,
     pushNativeSync,
     insertIntoComposer,

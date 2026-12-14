@@ -161,6 +161,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   encodingAutoDetect: true,
   foldChildTabsInNativeBar: true,
   preventPreviewTabOverwrite: true,
+  tabContextMenuEnabled: true,
   rightPaneSelectionMenuEnabled: true,
   wheelSoundwaveEnabled: false,
   wheelSoundwaveByTheme: DEFAULT_WHEEL_SOUNDWAVE_BY_THEME,
@@ -172,6 +173,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   docCodeExtsSeeded: true,
   autoCheckUpdates: true,
   ignoredUpdateVersion: '',
+  ignoredConflictIds: [],
+  mutedConflictToastIds: [],
   theme: 'auto', // 'auto' | 'obsidian' | 'warm' | 'crystal' | 'alabaster' | 'soundwave'
 });
 
@@ -616,12 +619,41 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   if (typeof src.encodingAutoDetect === 'boolean') next.encodingAutoDetect = src.encodingAutoDetect;
   if (typeof src.foldChildTabsInNativeBar === 'boolean') next.foldChildTabsInNativeBar = src.foldChildTabsInNativeBar;
   if (typeof src.preventPreviewTabOverwrite === 'boolean') next.preventPreviewTabOverwrite = src.preventPreviewTabOverwrite;
+  if (typeof src.tabContextMenuEnabled === 'boolean') next.tabContextMenuEnabled = src.tabContextMenuEnabled;
   if (typeof src.rightPaneSelectionMenuEnabled === 'boolean') next.rightPaneSelectionMenuEnabled = src.rightPaneSelectionMenuEnabled;
   if (typeof src.docCodeExtsSeeded === 'boolean') next.docCodeExtsSeeded = src.docCodeExtsSeeded;
   if (typeof src.autoCheckUpdates === 'boolean') next.autoCheckUpdates = src.autoCheckUpdates;
   if (typeof src.ignoredUpdateVersion === 'string') {
     const cleanVer = src.ignoredUpdateVersion.trim().replace(/^v/i, '').slice(0, 32);
     next.ignoredUpdateVersion = /^[0-9A-Za-z._-]{1,32}$/.test(cleanVer) ? cleanVer : '';
+  }
+  if (Array.isArray(src.ignoredConflictIds)) {
+    const seen = new Set();
+    const cleanIds = [];
+    for (const rawId of src.ignoredConflictIds) {
+      const id = String(rawId || '').trim().slice(0, 96);
+      if (!id || !/^[a-zA-Z0-9._:/-]{1,96}$/.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      cleanIds.push(id);
+      if (cleanIds.length >= 64) break;
+    }
+    next.ignoredConflictIds = cleanIds;
+  } else if (!Array.isArray(next.ignoredConflictIds)) {
+    next.ignoredConflictIds = [];
+  }
+  if (Array.isArray(src.mutedConflictToastIds)) {
+    const seen = new Set();
+    const cleanIds = [];
+    for (const rawId of src.mutedConflictToastIds) {
+      const id = String(rawId || '').trim().slice(0, 96);
+      if (!id || !/^[a-zA-Z0-9._:/-]{1,96}$/.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      cleanIds.push(id);
+      if (cleanIds.length >= 64) break;
+    }
+    next.mutedConflictToastIds = cleanIds;
+  } else if (!Array.isArray(next.mutedConflictToastIds)) {
+    next.mutedConflictToastIds = [];
   }
   if (VALID_THEMES.has(src.theme)) next.theme = src.theme;
   if (VALID_PANEL_SCOPES.has(src.explicitThemePanelScope)) {

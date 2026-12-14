@@ -187,8 +187,18 @@
     let cur;
     while ((cur = walker.nextNode())) {
       if (!cur.nodeValue || !cur.nodeValue.trim()) continue;
-      const pTag = cur.parentElement?.tagName?.toUpperCase();
-      if (pTag === 'SCRIPT' || pTag === 'STYLE' || pTag === 'MARK' || pTag === 'SVG' || cur.parentElement?.closest?.('svg')) {
+      const pEl = cur.parentElement;
+      const pTag = pEl?.tagName?.toUpperCase();
+      if (
+        pTag === 'SCRIPT' ||
+        pTag === 'STYLE' ||
+        pTag === 'MARK' ||
+        pTag === 'SVG' ||
+        pTag === 'INPUT' ||
+        pTag === 'TEXTAREA' ||
+        pTag === 'SELECT' ||
+        pEl?.closest?.('svg, .aw-doc-findbar')
+      ) {
         continue;
       }
       if (cur.nodeValue.toLowerCase().includes(qLower)) {
@@ -1015,7 +1025,7 @@
     const titleStr = esc(docData.title || '');
     const canOutline = outline.length > 0 && !isSpreadsheet && !isEpub && !isMedia;
     const canCopy = Boolean(docData.plainText || docData.text) && !isModel3d && !isFont && !isPdf && !isMedia;
-    const canFind = !isPdf && !isModel3d && !isFont && !isMedia;
+    const canFind = true;
     const canToggleMediaAlways = isMedia && typeof opts.onToggleMediaAlwaysPlugin === 'function';
     const mdBoardImgCount = (() => {
       if (!isMarkdownDoc || !docData.refMap || typeof docData.refMap !== 'object') return 0;
@@ -1064,7 +1074,7 @@
           }
           ${canOutline ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="outline" title="展开或收起目录">${VIEWER_ICONS.outline}<span class="aw-doc-btn-txt">${isPresentation ? '页面' : '目录'}</span></button>` : ''}
           ${canMdImageBoard ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="image-board" title="在图片画板中自由排布和对比本文引用的 ${mdBoardImgCount} 张本地图片"><svg class="aw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="5" rx="1.5"/><rect x="13" y="10" width="8" height="11" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/></svg><span class="aw-doc-btn-txt">图片画板 (${mdBoardImgCount})</span></button>` : ''}
-          ${canFind ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="find" title="页内查找">${VIEWER_ICONS.search}<span class="aw-doc-btn-txt">查找</span></button>` : ''}
+          ${canFind ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="find" title="页内查找 (Ctrl+F)">${VIEWER_ICONS.search}<span class="aw-doc-btn-txt">查找</span></button>` : ''}
           ${supportsPaper ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="paper" data-active="${paperMode ? '1' : '0'}" title="切换平铺底色或 A4 白纸外观">${VIEWER_ICONS.paper}<span class="aw-doc-btn-txt">纸面</span></button>` : ''}
           ${supportsHiRes ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="hires" data-active="0" title="调用本机演示引擎在后台无窗生成 1:1 幻灯片画面">${VIEWER_ICONS.hires}<span class="aw-doc-btn-txt">本机精绘</span></button>` : ''}
           ${isModel3d ? `<button type="button" class="aw-doc-act-btn" data-aw-doc-act="wire" data-active="0" title="切换实体光影或网格线框">${VIEWER_ICONS.wire}<span class="aw-doc-btn-txt">线框</span></button><button type="button" class="aw-doc-act-btn" data-aw-doc-act="reset3d" title="重置相机视角">${VIEWER_ICONS.reset}<span class="aw-doc-btn-txt">归位</span></button>` : ''}
@@ -1628,6 +1638,9 @@
       }
       findIdx = ((nextIndex % findHits.length) + findHits.length) % findHits.length;
       const curHit = findHits[findIdx];
+      for (let anc = curHit.parentElement; anc && anc !== scrollEl; anc = anc.parentElement) {
+        if (anc.tagName === 'DETAILS' && !anc.open) anc.open = true;
+      }
       curHit.setAttribute('data-current', '1');
       triggerShortFx(curHit, 'data-aw-hit-pulse', '1', 360);
       curHit.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1635,12 +1648,27 @@
     }
 
     function runFind(query, jumpFirst = true) {
-      findHits = highlightMatchesInContainer(canvasEl, query);
+      findHits = highlightMatchesInContainer(scrollEl || canvasEl, query);
       findIdx = -1;
       if (findHits.length && jumpFirst) {
         focusFindHit(0);
       } else {
         updateFindStatus();
+      }
+    }
+
+    function openFind(initialQuery = '') {
+      toggleFindBar(true);
+      const q = String(initialQuery || '').trim();
+      if (q && findInputEl) {
+        findInputEl.value = q;
+        runFind(q, true);
+        findInputEl.focus();
+        findInputEl.select();
+      } else if (findInputEl && findInputEl.value.trim()) {
+        runFind(findInputEl.value, false);
+        findInputEl.focus();
+        findInputEl.select();
       }
     }
 
@@ -1660,7 +1688,7 @@
         findInputEl?.focus();
         findInputEl?.select();
       } else {
-        clearFindHighlights(canvasEl);
+        clearFindHighlights(scrollEl || canvasEl);
         findHits = [];
         findIdx = -1;
         updateFindStatus();
@@ -2001,6 +2029,9 @@
       getScrollEl: () => scrollEl,
       getMediaController: () => mediaController,
       getMeshController: () => meshController,
+      openFind,
+      closeFind: () => toggleFindBar(false),
+      isFindOpen: () => Boolean(findOpen),
       setPaperMode: (next) => {
         if (!supportsPaper) return;
         paperMode = Boolean(next);
@@ -2026,9 +2057,138 @@
     };
   }
 
+  function createOverlayFindController({ document: doc = globalThis.document, getHostEl, getSearchRoot } = {}) {
+    let barEl = null;
+    let inputEl = null;
+    let countEl = null;
+    let hits = [];
+    let idx = -1;
+    let timer = null;
+    let openState = false;
+
+    const updateCount = () => {
+      if (!countEl) return;
+      if (!hits.length) countEl.textContent = inputEl?.value?.trim() ? '无匹配' : '0 / 0';
+      else countEl.textContent = `${idx + 1} / ${hits.length}`;
+    };
+
+    const focusHit = (nextIdx) => {
+      if (!hits.length) {
+        idx = -1;
+        updateCount();
+        return;
+      }
+      if (idx >= 0 && hits[idx]) hits[idx].removeAttribute('data-current');
+      idx = ((nextIdx % hits.length) + hits.length) % hits.length;
+      const cur = hits[idx];
+      const root = getSearchRoot?.();
+      for (let anc = cur.parentElement; anc && anc !== root; anc = anc.parentElement) {
+        if (anc.tagName === 'DETAILS' && !anc.open) anc.open = true;
+      }
+      cur.setAttribute('data-current', '1');
+      cur.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      updateCount();
+    };
+
+    const run = (q, jumpFirst = true) => {
+      const root = getSearchRoot?.();
+      hits = root ? highlightMatchesInContainer(root, q) : [];
+      idx = -1;
+      if (hits.length && jumpFirst) focusHit(0);
+      else updateCount();
+    };
+
+    const close = () => {
+      clearTimeout(timer);
+      timer = null;
+      openState = false;
+      const root = getSearchRoot?.();
+      if (root) clearFindHighlights(root);
+      hits = [];
+      idx = -1;
+      if (barEl) {
+        barEl.hidden = true;
+      }
+      updateCount();
+    };
+
+    const ensureBar = () => {
+      const host = getHostEl?.();
+      if (!host) return null;
+      if (barEl && barEl.isConnected && barEl.parentElement === host) return barEl;
+      if (barEl) {
+        try { barEl.remove(); } catch {}
+      }
+      barEl = mark(doc.createElement('div'));
+      barEl.className = 'aw-doc-findbar aw-overlay-findbar';
+      barEl.hidden = true;
+      barEl.innerHTML = `
+        <input type="text" class="aw-input aw-doc-find-input" placeholder="在当前页中查找..." />
+        <span class="aw-doc-find-count">0 / 0</span>
+        <div class="aw-doc-find-btns">
+          <button type="button" class="aw-doc-act-btn" data-aw-find-nav="prev" title="上一处 (Shift+Enter)">${VIEWER_ICONS.up}</button>
+          <button type="button" class="aw-doc-act-btn" data-aw-find-nav="next" title="下一处 (Enter)">${VIEWER_ICONS.down}</button>
+          <button type="button" class="aw-doc-act-btn" data-aw-find-nav="close" title="关闭查找 (Esc)">${VIEWER_ICONS.close}</button>
+        </div>
+      `;
+      inputEl = barEl.querySelector('.aw-doc-find-input');
+      countEl = barEl.querySelector('.aw-doc-find-count');
+      inputEl?.addEventListener('input', (e) => {
+        const val = e.currentTarget.value || '';
+        clearTimeout(timer);
+        timer = setTimeout(() => run(val, true), 110);
+      });
+      inputEl?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          focusHit(idx + (e.shiftKey ? -1 : 1));
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          close();
+        }
+      });
+      barEl.querySelector('[data-aw-find-nav="prev"]')?.addEventListener('click', () => focusHit(idx - 1));
+      barEl.querySelector('[data-aw-find-nav="next"]')?.addEventListener('click', () => focusHit(idx + 1));
+      barEl.querySelector('[data-aw-find-nav="close"]')?.addEventListener('click', close);
+      host.prepend(barEl);
+      return barEl;
+    };
+
+    const open = (initialQuery = '') => {
+      const b = ensureBar();
+      if (!b) return false;
+      openState = true;
+      b.hidden = false;
+      const q = String(initialQuery || '').trim();
+      if (q && inputEl) {
+        inputEl.value = q;
+        run(q, true);
+      } else if (inputEl && inputEl.value.trim()) {
+        run(inputEl.value, false);
+      }
+      inputEl?.focus();
+      inputEl?.select();
+      return true;
+    };
+
+    return {
+      open,
+      close,
+      isOpen: () => Boolean(openState && barEl && !barEl.hidden),
+      destroy() {
+        close();
+        try { barEl?.remove(); } catch {}
+        barEl = null;
+        inputEl = null;
+        countEl = null;
+      },
+    };
+  }
+
   return {
     classifyDocPathClient,
     mountDocumentViewer,
+    createOverlayFindController,
     openRefDiagnosticPopover,
     closeActiveRefDiagnosticPopover,
     VIEWER_ICONS,

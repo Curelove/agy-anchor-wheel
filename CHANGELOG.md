@@ -4,6 +4,16 @@
 
 ---
 
+## [v0.20.0](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.20.0) · 插件冲突检测与一键自退让、全格式通用 Ctrl+F 页内查找、After Effects (.aep) 嵌套文件夹与图层/效果解析修复
+
+> 详细说明：[docs/releases/v0.20.0.md](./docs/releases/v0.20.0.md)
+
+- **两层插件冲突检测与一键自退让**：只读扫描本机已启用 UI 注入插件并实时捕捉右侧右键拦截，设置顶栏新增可折叠竖条冲突页签；卡片默认一句话结论，展开提供「停用本插件右键菜单」一键退让与精确对方开关路径，并补充 `data-ag-ext-plugin="1"` 第三方避让标记与「右侧顶栏标签页右键菜单」独立开关。
+- **侧边栏预览全格式通用 `Ctrl+F` 页内查找**：锚点轮盘接管右侧预览且焦点在侧边栏时，`Ctrl+F` 覆盖所有文件格式零例外（含 `.aep`、PDF、3D、字体、音视频、编码层、图片画板与独立工作台），命中折叠面板内容自动展开高亮，左侧聊天输入框与弹窗内严格放行。
+- **After Effects（`.aep`）嵌套文件夹与图层/效果解析修复**：支持 `LIST/Sfdr` 任意层级项目文件夹递归，修复整理在目录内的合成漏读（`0 个合成`）问题，新增 `EfdG/EfDf` 工程效果、`tdmn` 图层类型分类、按合成折叠的图层清单及 Windows 中文路径 `alas` JSON 解码修复。
+
+---
+
 ## [v0.19.1](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.19.1) · 自定义标签右键菜单、批量关闭全部标签页、按母报告清理直属子标签与未保存编辑保护
 
 > 详细说明：[docs/releases/v0.19.1.md](./docs/releases/v0.19.1.md)

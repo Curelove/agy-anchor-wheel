@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AnnotationStore } from './annotation_store.mjs';
+import { ConflictScanner, sanitizeConflictIdList, summarizeConflicts } from './conflict_scanner.mjs';
 import { ImageBoardService } from './image_board_service.mjs';
 import { ConversationFileSearchService } from './conversation_file_search.mjs';
 import { CutDetectorService } from './cut_detector_service.mjs';
@@ -282,7 +283,7 @@ function safeJson(val) {
 }
 
 export class CdpBridge {
-  constructor({ stateStore, annotationStore, backlinkIndex, conversationFileSearch, previewService, videoService, cutDetectorService, imageBoardService, ffmpegManager, editService, updateService, getMediaBaseUrl, portFilePath } = {}) {
+  constructor({ stateStore, annotationStore, backlinkIndex, conversationFileSearch, previewService, videoService, cutDetectorService, imageBoardService, ffmpegManager, editService, updateService, conflictScanner, getMediaBaseUrl, portFilePath } = {}) {
     this.stateStore = stateStore;
     this.annotationStore = annotationStore || (stateStore ? new AnnotationStore(stateStore.dataDir) : null);
     this.backlinkIndex = backlinkIndex;
@@ -323,6 +324,11 @@ export class CdpBridge {
             getIgnoredVersion: () => stateStore.getSettings().ignoredUpdateVersion,
           })
         : null);
+    this.conflictScanner =
+      conflictScanner ||
+      new ConflictScanner({
+        pluginRoot: path.resolve(SIDECAR_ROOT, '..', '..'),
+      });
     this.getMediaBaseUrl = typeof getMediaBaseUrl === 'function' ? getMediaBaseUrl : () => '';
     this.portFilePath = portFilePath || getDefaultPortFilePath();
     this.sessions = new Map(); // target.id -> entry
@@ -682,6 +688,8 @@ export class CdpBridge {
         const meta = this.updateService
           ? this.updateService.getPluginMeta()
           : { version: '0.0.0', repoUrl: 'https://github.com/Curelove/agy-anchor-wheel', releasesUrl: 'https://github.com/Curelove/agy-anchor-wheel/releases', compatibility: {}, localAntigravity: null };
+        const curSettings = this.stateStore.getSettings();
+        const cachedConflict = this.conflictScanner?.getCachedResult?.() || null;
         return {
           ok: true,
           version: meta.version,
@@ -689,10 +697,18 @@ export class CdpBridge {
           releasesUrl: meta.releasesUrl,
           compatibility: { ...meta.compatibility, localAntigravity: meta.localAntigravity },
           updateInfo: this.updateService?.getCachedResult?.() || null,
+          conflictReport: cachedConflict
+            ? {
+                ...cachedConflict,
+                summary: summarizeConflicts(cachedConflict.items, curSettings.ignoredConflictIds),
+                ignoredConflictIds: curSettings.ignoredConflictIds || [],
+                mutedConflictToastIds: curSettings.mutedConflictToastIds || [],
+              }
+            : null,
           ffmpegStatus: this.ffmpegManager?.getStatus?.() || null,
           mediaBaseUrl: this.getMediaBaseUrl?.() || '',
           mediaToken: this.videoService?.mediaToken || '',
-          settings: this.stateStore.getSettings(),
+          settings: curSettings,
           session: this.stateStore.getSession(cid),
           indexStats: this.backlinkIndex.getStats(),
         };
@@ -743,6 +759,59 @@ export class CdpBridge {
       case 'getCompatStatus':
         if (!this.updateService) return { ok: false, error: 'Update service unavailable' };
         return { ok: true, ...this.updateService.getPluginMeta(), cdp: this.getStatus() };
+      case 'getConflicts': {
+        if (!this.conflictScanner) return { ok: false, error: 'Conflict scanner unavailable' };
+        const curSettings = this.stateStore.getSettings();
+        const report = await this.conflictScanner.scan({
+          force: req.force === true || req.force === 'true' || req.force === '1',
+          currentSettings: curSettings,
+        });
+        return {
+          ...report,
+          summary: summarizeConflicts(report.items, curSettings.ignoredConflictIds),
+          ignoredConflictIds: curSettings.ignoredConflictIds || [],
+          mutedConflictToastIds: curSettings.mutedConflictToastIds || [],
+        };
+      }
+      case 'ignoreConflict': {
+        const cur = this.stateStore.getSettings();
+        const id = String(req.conflictId || '').trim();
+        const restoreAll = req.restoreAll === true || req.restoreAll === 'true' || req.restoreAll === '1';
+        const muteToastOnly = req.muteToastOnly === true || req.muteToastOnly === 'true' || req.muteToastOnly === '1';
+        const ignored = req.ignored !== false && req.ignored !== 'false' && req.ignored !== '0';
+        let nextIgnored = sanitizeConflictIdList(cur.ignoredConflictIds || []);
+        let nextMuted = sanitizeConflictIdList(cur.mutedConflictToastIds || []);
+        if (restoreAll) {
+          nextIgnored = [];
+          nextMuted = [];
+        } else if (id) {
+          if (muteToastOnly) {
+            nextMuted = ignored
+              ? sanitizeConflictIdList([...nextMuted, id])
+              : nextMuted.filter((x) => x !== id);
+          } else {
+            nextIgnored = ignored
+              ? sanitizeConflictIdList([...nextIgnored, id])
+              : nextIgnored.filter((x) => x !== id);
+            if (!ignored) nextMuted = nextMuted.filter((x) => x !== id);
+          }
+        }
+        const next = this.stateStore.updateSettings({
+          ignoredConflictIds: nextIgnored,
+          mutedConflictToastIds: nextMuted,
+        });
+        const report = this.conflictScanner
+          ? await this.conflictScanner.scan({ force: false, currentSettings: next })
+          : { ok: true, items: [], scannedCount: 0, disabledCount: 0, uiInjectingCount: 0 };
+        const conflictReport = {
+          ...report,
+          summary: summarizeConflicts(report.items, next.ignoredConflictIds),
+          ignoredConflictIds: next.ignoredConflictIds || [],
+          mutedConflictToastIds: next.mutedConflictToastIds || [],
+        };
+        this.pushSync({ settings: next, conflictReport });
+        return { ok: true, settings: next, conflictReport };
+      }
       case 'getSession':
         return { ok: true, session: this.stateStore.getSession(cid) };
       case 'sessionOp': {

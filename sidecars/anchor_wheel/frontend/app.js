@@ -2816,6 +2816,7 @@
       compatInfo: state.status?.compatibility || null,
       updateInfo: state.updateInfo,
       ffmpegStatus: state.status?.ffmpegStatus || null,
+      conflictReport: state.status?.conflicts || null,
       initialTab,
       focusUpdateSection: Boolean(opts.focusUpdateSection),
       onGetFfmpegStatus: async (force = false) => {
@@ -2868,6 +2869,54 @@
       },
       onListAnnotations: () => apiGet('/api/media/annotations/list?checkExists=1'),
       onPruneMissingAnnotations: () => apiPost('/api/media/annotations/prune-missing', {}),
+      onScanConflicts: async (force = false) => {
+        const res = await apiGet(`/api/conflicts${force ? '?force=1' : ''}`);
+        if (res?.ok && state.status) {
+          state.status.conflicts = res;
+          const cnt = Number(res?.summary?.actionableCount || 0);
+          if (els.btnSettings) {
+            if (cnt > 0) {
+              els.btnSettings.setAttribute('data-has-conflict', '1');
+              els.btnSettings.setAttribute('data-conflict-sev', res.summary.confirmedCount > 0 ? 'confirmed' : 'potential');
+            } else {
+              els.btnSettings.removeAttribute('data-has-conflict');
+              els.btnSettings.removeAttribute('data-conflict-sev');
+            }
+          }
+        }
+        return res;
+      },
+      onIgnoreConflict: async (payload = {}) => {
+        const res = await apiPost('/api/conflicts/ignore', payload);
+        if (res?.ok && res.settings) state.settings = res.settings;
+        if (res?.conflictReport && state.status) {
+          state.status.conflicts = res.conflictReport;
+          const cnt = Number(res.conflictReport?.summary?.actionableCount || 0);
+          if (els.btnSettings) {
+            if (cnt > 0) {
+              els.btnSettings.setAttribute('data-has-conflict', '1');
+              els.btnSettings.setAttribute('data-conflict-sev', res.conflictReport.summary.confirmedCount > 0 ? 'confirmed' : 'potential');
+            } else {
+              els.btnSettings.removeAttribute('data-has-conflict');
+              els.btnSettings.removeAttribute('data-conflict-sev');
+            }
+          }
+        }
+        return res;
+      },
+      onDisableOwnRightClick: async () => {
+        const nextSettings = {
+          ...(state.settings || {}),
+          tabContextMenuEnabled: false,
+          rightPaneSelectionMenuEnabled: false,
+        };
+        const res = await apiPost('/api/settings', { settings: nextSettings });
+        if (res?.ok && res.settings) state.settings = res.settings;
+        const cr = await apiGet('/api/conflicts?force=1');
+        if (cr?.ok && state.status) state.status.conflicts = cr;
+        showToast('已停用本插件的右键菜单接管（可随时在设置中重新开启）');
+        return { ok: true, settings: state.settings, conflictReport: cr };
+      },
       onGenerateLauncher: async () => {
         const res = await apiPost('/api/launcher/generate', {});
         if (res.ok) showToast(`已生成调试启动器：${res.launcherPath}`);
@@ -3062,7 +3111,8 @@
       }
     });
 
-    // Keyboard shortcuts: configurable custom hotkey (toggle or hold-release) & Alt+Left/Right history
+    // Keyboard shortcuts: Ctrl+F universal in-page find, configurable custom hotkey (toggle or hold-release) & Alt+Left/Right history
+    let workbenchFindCtrl = null;
     window.addEventListener(
       'keydown',
       (ev) => {
@@ -3070,6 +3120,40 @@
           ev.preventDefault();
           ev.stopPropagation();
           window.AnchorWheelEntityActions.closeMenu();
+          return;
+        }
+        if (
+          (ev.ctrlKey || ev.metaKey) &&
+          !ev.altKey &&
+          !ev.shiftKey &&
+          String(ev.key || '').toLowerCase() === 'f' &&
+          !state.editorOpen &&
+          !settingsModal.isOpen() &&
+          !fileFinderModal?.isOpen?.() &&
+          !ev.target?.closest?.('.aw-settings-modal, .aw-finder-modal')
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          let selTxt = '';
+          try {
+            const sel = window.getSelection?.();
+            if (sel && !sel.isCollapsed) {
+              const s = String(sel.toString() || '').trim();
+              if (s && s.length <= 80 && !/[\r\n]/.test(s)) selTxt = s;
+            }
+          } catch {}
+          if (state.docViewerInstance?.openFind) {
+            state.docViewerInstance.openFind(selTxt);
+          } else if (els.reader && window.AnchorWheelDocViewer?.createOverlayFindController) {
+            if (!workbenchFindCtrl) {
+              workbenchFindCtrl = window.AnchorWheelDocViewer.createOverlayFindController({
+                document,
+                getHostEl: () => els.reader,
+                getSearchRoot: () => els.reader,
+              });
+            }
+            workbenchFindCtrl.open(selTxt);
+          }
           return;
         }
         const tag = String(ev.target?.tagName || '').toUpperCase();
