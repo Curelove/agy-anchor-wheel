@@ -42,9 +42,9 @@
 
 **运行前提**：电脑已安装 **Node.js 22 及以上版本**（纯原生实现，无需 `npm install` 装任何第三方依赖）。如果需要播放 ProRes / HEVC / MKV 等非常规编码视频、生成视频悬停预览或执行视频切点扫描，可选安装系统 `ffmpeg` 或在插件设置内一键下载托管版 `ffmpeg`，不装也不影响其他全部功能。
 
-### 方式一：通过 AGY Market 一键安装与更新（推荐）
+### 方式一：通过 AGY Market 安装，或使用插件内「一键更新」（推荐）
 
-如果已在 Antigravity 中安装社区插件市场 [AGY Market](https://github.com/azwosile/agy-market)，直接在市场侧边栏搜索 `AnchorWheel` 或 `锚点轮盘` 即可一键安装和升级，个人设置与历史分组数据（`data/**`）自动保留。
+如果已在 Antigravity 中安装社区插件市场 [AGY Market](https://github.com/azwosile/agy-market)，可在市场侧边栏搜索 `AnchorWheel` 或 `锚点轮盘` 直接安装；安装完成后（`v0.16.0` 及以上版本），后续升级推荐优先在插件「**设置 → 外观与高级 → 版本更新与 Antigravity 适配**」点击「**检查更新 / 一键更新**」，直连 GitHub Release 校验 `.sha256` 原地升级（无社区市场索引定时同步延迟），个人设置与历史分组数据（`data/**`）自动保留。
 
 ### 方式二：下载 Release 压缩包（免敲命令）
 

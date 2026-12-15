@@ -68,7 +68,7 @@ export function parseReleaseNotesMarkdown(rawMarkdown, { tag, version, compatibi
     body = [
       `### 更新说明（${tag || `v${version}`}）`,
       '',
-      `- 预构建 \`agy-anchor-wheel-v${version}.tar.gz\`（含 \`.sha256\` 校验，供 AGY Market 安装升级）与 \`agy-anchor-wheel-v${version}.zip\`（解压后双击 \`install-plugin.cmd\` 手动安装）。`,
+      `- 预构建 \`agy-anchor-wheel-v${version}.tar.gz\`（含 \`.sha256\` 校验，供插件内一键更新，亦在 AGY Market 目录同步后可供安装）与 \`agy-anchor-wheel-v${version}.zip\`（解压后双击 \`install-plugin.cmd\` 手动安装）。`,
       `- 适配 Antigravity：\`${compatTarget}\`（本地需 Node.js >= 22）`,
     ].join('\n');
   }
