@@ -4,6 +4,14 @@
 
 ---
 
+## [v0.21.0-beta.2](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.21.0-beta.2) [Beta 测试版] · 修复全屏视频侧边控制条与悬浮进度条闪烁遮挡及无法点击拖动问题
+
+> 详细说明：[docs/releases/v0.21.0-beta.2.md](./docs/releases/v0.21.0-beta.2.md)
+
+- **修复全屏视频侧边控制条与悬浮进度条消失、无法点击/拖动**：在保持零毛玻璃抗撕裂渲染的前提下，隔离全屏视频外框堆叠与硬件合成屏障（`.aw-video-frame` 固定 `z-index: 0` + `isolation` + `contain` + `translate3d(0,0,0)`，`<video>` 改为透明底由外框承接纯黑底色），并为所有全屏控制层建立独立稳定的 DirectComposition 合成层，解决顶部栏淡出后侧边条与进度条被视频层覆盖闪烁的回归问题；同时补充窗口失焦重置 `fsDrawingAvoid` 兜底监听与回归测试。
+
+---
+
 ## [v0.21.0-beta.1](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.21.0-beta.1) [Beta 测试版] · HTML 实时渲染与可视化指错交付 AI、全格式通用文件画板与侧边栏直开/对话拖入
 
 > 详细说明：[docs/releases/v0.21.0-beta.1.md](./docs/releases/v0.21.0-beta.1.md)

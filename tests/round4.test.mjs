@@ -3036,3 +3036,42 @@ test('Round 4 E2E 11 (Headless Chromium): Cross-video & cross-viewport fullscree
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
 });
+
+test('v0.21.0-beta.2: fullscreen video stage isolates DirectComposition layers & resets fsDrawingAvoid on blur', () => {
+  const wheelCss = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/wheel_styles.css'), 'utf8');
+  const mediaJs = fs.readFileSync(path.join(ROOT, 'sidecars/anchor_wheel/shared/media_studio.js'), 'utf8');
+
+  const stageBlock = wheelCss.match(/\.aw-video-stage\[data-aw-fullscreen\],\s*\.aw-video-stage:fullscreen\s*\{([^}]+)\}/);
+  assert.ok(stageBlock && /isolation:\s*isolate/.test(stageBlock[1]), 'Fullscreen stage must isolate stacking context');
+
+  const frameBlock = wheelCss.match(/\.aw-video-stage\[data-aw-fullscreen\]\s+\.aw-video-frame,\s*\.aw-video-stage:fullscreen\s+\.aw-video-frame\s*\{([^}]+)\}/);
+  assert.ok(frameBlock, 'Fullscreen .aw-video-frame rule must exist');
+  assert.match(frameBlock[1], /position:\s*relative/, '.aw-video-frame must establish positioned stacking context');
+  assert.match(frameBlock[1], /z-index:\s*0\b/, '.aw-video-frame must stay confined at z-index: 0');
+  assert.match(frameBlock[1], /isolation:\s*isolate/, '.aw-video-frame must isolate video layer');
+  assert.match(frameBlock[1], /transform:\s*translate3d\(0,\s*0,\s*0\)/, '.aw-video-frame must create compositing layer barrier');
+  assert.match(frameBlock[1], /contain:\s*paint\s+layout\s+style/, '.aw-video-frame must contain paint/layout/style');
+
+  const videoBlock = wheelCss.match(/\.aw-video-stage\[data-aw-fullscreen\]\s+\.aw-video-el,\s*\.aw-video-stage:fullscreen\s+\.aw-video-el\s*\{([^}]+)\}/);
+  assert.ok(videoBlock, 'Fullscreen .aw-video-el rule must exist');
+  assert.match(videoBlock[1], /z-index:\s*0\b/, '.aw-video-el must stay at z-index: 0');
+  assert.match(videoBlock[1], /background:\s*transparent/, '.aw-video-el must not paint opaque letterbox quad over fullscreen side controls');
+
+  for (const [label, re] of [
+    ['topbar', /\.aw-video-stage\[data-aw-fullscreen\]\s+\.aw-video-fs-topbar,\s*\.aw-video-stage:fullscreen\s+\.aw-video-fs-topbar\s*\{([^}]+)\}/],
+    ['toolbar', /\.aw-video-stage\[data-aw-fullscreen\]\s+\.aw-fs-toolbar,\s*\.aw-video-stage:fullscreen\s+\.aw-fs-toolbar\s*\{([^}]+)\}/],
+    ['draw-palette', /\.aw-video-stage\[data-aw-fullscreen\]\s+\.aw-fs-draw-palette,\s*\.aw-video-stage:fullscreen\s+\.aw-fs-draw-palette\s*\{([^}]+)\}/],
+    ['annot-panel', /\.aw-video-stage\[data-aw-fullscreen\]\s+\.aw-fs-annot-panel,\s*\.aw-video-stage:fullscreen\s+\.aw-fs-annot-panel\s*\{([^}]+)\}/],
+    ['inline-note', /\.aw-video-stage\[data-aw-fullscreen\]\s+\.aw-fs-inline-note,\s*\.aw-video-stage:fullscreen\s+\.aw-fs-inline-note\s*\{([^}]+)\}/],
+    ['vert-scrub-pop', /\.aw-fs-vert-scrub-pop\s*\{([^}]+)\}/],
+  ]) {
+    const m = wheelCss.match(re);
+    assert.ok(m, `Missing fullscreen overlay rule for ${label}`);
+    assert.match(m[1], /isolation:\s*isolate/, `${label} must isolate its stacking layer`);
+    assert.match(m[1], /backface-visibility:\s*hidden/, `${label} must keep a stable DComp visual layer`);
+  }
+
+  assert.match(mediaJs, /const\s+onWindowBlurResetFs\s*=\s*\(\)\s*=>\s*\{[\s\S]*?if\s*\(fsDrawingAvoid\)\s*setFsDrawingAvoid\(false\);/, 'media_studio must clear stuck fsDrawingAvoid on window blur');
+  assert.match(mediaJs, /win\?\.addEventListener\?\.\('blur',\s*onWindowBlurResetFs\)/, 'blur listener must be registered');
+  assert.match(mediaJs, /win\?\.removeEventListener\?\.\('blur',\s*onWindowBlurResetFs\)/, 'blur listener must be removed on destroy');
+});

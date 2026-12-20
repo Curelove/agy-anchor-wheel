@@ -5594,6 +5594,7 @@ mark.aw-doc-hit[data-current="1"] {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  isolation: isolate;
   box-sizing: border-box;
 }
 
@@ -5604,6 +5605,8 @@ mark.aw-doc-hit[data-current="1"] {
 
 .aw-video-stage[data-aw-fullscreen] .aw-video-frame,
 .aw-video-stage:fullscreen .aw-video-frame {
+  position: relative;
+  z-index: 0;
   flex: 1 1 auto;
   min-height: 0;
   width: 100%;
@@ -5611,13 +5614,19 @@ mark.aw-doc-hit[data-current="1"] {
   border-radius: 0;
   border: none;
   background: #000000;
+  isolation: isolate;
+  contain: paint layout style;
+  transform: translate3d(0, 0, 0);
 }
 
 .aw-video-stage[data-aw-fullscreen] .aw-video-el,
 .aw-video-stage:fullscreen .aw-video-el {
+  position: relative;
+  z-index: 0;
   max-height: 100% !important;
   width: 100%;
   height: 100%;
+  background: transparent;
 }
 
 /* Always hide normal bottom dock while in fullscreen; fullscreen uses the 4-edge dual-layer system */
@@ -5648,6 +5657,10 @@ mark.aw-doc-hit[data-current="1"] {
   color: #f3f6fb;
   opacity: 0;
   pointer-events: none;
+  isolation: isolate;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  will-change: opacity;
   transition: opacity 0.22s var(--aw-ease-out);
 }
 
@@ -5720,6 +5733,9 @@ mark.aw-doc-hit[data-current="1"] {
 .aw-video-stage:fullscreen > .aw-media-vol-pop,
 .aw-video-stage:fullscreen > .aw-shape-ctx-menu {
   z-index: 36;
+  isolation: isolate;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
 }
 
 /* 4-Edge Magnetic Snap Preview Guide */
@@ -5732,6 +5748,8 @@ mark.aw-doc-hit[data-current="1"] {
   background: var(--aw-accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--aw-accent) 30%, transparent), 0 0 18px color-mix(in srgb, var(--aw-accent) 65%, transparent);
   pointer-events: none;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
 }
 
 /* Fullscreen Floating Waveform Host */
@@ -5740,7 +5758,7 @@ mark.aw-doc-hit[data-current="1"] {
   position: absolute;
   left: 50%;
   bottom: 66px;
-  transform: translateX(-50%);
+  transform: translateX(-50%) translateZ(0);
   z-index: 23;
   display: block;
   width: min(680px, calc(100% - 32px));
@@ -5749,6 +5767,8 @@ mark.aw-doc-hit[data-current="1"] {
   background: var(--aw-popover);
   border: 1px solid var(--aw-card-border);
   box-shadow: 0 14px 36px -8px rgba(0, 0, 0, 0.56);
+  isolation: isolate;
+  backface-visibility: hidden;
   box-sizing: border-box;
 }
 
@@ -5775,6 +5795,10 @@ mark.aw-doc-hit[data-current="1"] {
   font-family: var(--aw-font-sans);
   font-size: 12px;
   user-select: none;
+  isolation: isolate;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  will-change: opacity, transform;
   transition: opacity 0.2s ease, background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
@@ -6287,6 +6311,10 @@ mark.aw-doc-hit[data-current="1"] {
   box-sizing: border-box;
   max-width: calc(100% - 24px);
   max-height: calc(100% - 24px);
+  isolation: isolate;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  will-change: opacity, transform;
   transition: opacity 0.18s ease;
 }
 
@@ -6365,6 +6393,9 @@ mark.aw-doc-hit[data-current="1"] {
   width: min(368px, calc(100% - 24px));
   max-height: min(58vh, calc(100% - 96px));
   box-sizing: border-box;
+  isolation: isolate;
+  backface-visibility: hidden;
+  will-change: opacity, transform;
   transition: opacity 0.18s ease;
 }
 
@@ -6688,6 +6719,9 @@ mark.aw-doc-hit[data-current="1"] {
   display: block;
   width: min(304px, calc(100% - 24px));
   box-sizing: border-box;
+  isolation: isolate;
+  backface-visibility: hidden;
+  will-change: opacity, transform;
 }
 
 .aw-fs-inline-card {
@@ -6834,6 +6868,10 @@ mark.aw-doc-hit[data-current="1"] {
   gap: 7px;
   box-sizing: border-box;
   font-family: var(--aw-font-sans);
+  isolation: isolate;
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  will-change: opacity, transform;
   transition: opacity 0.18s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 

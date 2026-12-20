@@ -10678,7 +10678,11 @@
         persistAnnotationsNow({ useBeacon: true });
       }
     };
+    const onWindowBlurResetFs = () => {
+      if (fsDrawingAvoid) setFsDrawingAvoid(false);
+    };
     win?.addEventListener?.('pagehide', onPageHideFlush);
+    win?.addEventListener?.('blur', onWindowBlurResetFs);
 
     // Boot initial view state
     if (curData?.failedError) {
@@ -10963,6 +10967,7 @@
         doc.removeEventListener('click', onDocClick, true);
         doc.removeEventListener('keydown', onKeyDown, true);
         win?.removeEventListener?.('pagehide', onPageHideFlush);
+        win?.removeEventListener?.('blur', onWindowBlurResetFs);
         waveDeck?.destroy?.();
         waveDeck = null;
         cutInspector?.destroy?.();
