@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AnnotationStore } from './annotation_store.mjs';
 import { ConflictScanner, sanitizeConflictIdList, summarizeConflicts } from './conflict_scanner.mjs';
+import { HtmlPreviewService } from './html_preview_service.mjs';
 import { ImageBoardService } from './image_board_service.mjs';
 import { ConversationFileSearchService } from './conversation_file_search.mjs';
 import { CutDetectorService } from './cut_detector_service.mjs';
@@ -271,6 +272,7 @@ const BUNDLE_SOURCE_FILES = Object.freeze([
   ['shared', 'image_board.js'],
   ['shared', 'cut_inspector.js'],
   ['shared', 'media_studio.js'],
+  ['shared', 'html_inspector.js'],
   ['shared', 'doc_viewer.js'],
   ['shared', 'text_editor.js'],
   ['native', 'native_enhancer.js'],
@@ -283,7 +285,7 @@ function safeJson(val) {
 }
 
 export class CdpBridge {
-  constructor({ stateStore, annotationStore, backlinkIndex, conversationFileSearch, previewService, videoService, cutDetectorService, imageBoardService, ffmpegManager, editService, updateService, conflictScanner, getMediaBaseUrl, portFilePath } = {}) {
+  constructor({ stateStore, annotationStore, backlinkIndex, conversationFileSearch, previewService, videoService, cutDetectorService, imageBoardService, htmlPreviewService, ffmpegManager, editService, updateService, conflictScanner, getMediaBaseUrl, portFilePath } = {}) {
     this.stateStore = stateStore;
     this.annotationStore = annotationStore || (stateStore ? new AnnotationStore(stateStore.dataDir) : null);
     this.backlinkIndex = backlinkIndex;
@@ -292,6 +294,7 @@ export class CdpBridge {
     this.videoService = videoService || (stateStore ? new VideoService(stateStore.dataDir) : null);
     this.cutDetectorService =
       cutDetectorService || (stateStore ? new CutDetectorService(stateStore.dataDir, { videoService: this.videoService }) : null);
+    this.htmlPreviewService = htmlPreviewService || new HtmlPreviewService();
     this.imageBoardService =
       imageBoardService ||
       (stateStore
@@ -680,7 +683,72 @@ export class CdpBridge {
     return true;
   }
 
-  async _handleRpc(req) {
+  async _captureHtmlViewport(req, caller) {
+    const fallback = { ok: false, fallback: true };
+    const { entry, callCtxId, callAuthGen, callDocGen } = caller || {};
+    const live = () => entry?.authorized && !entry.session?.closed && entry.docGeneration === callDocGen &&
+      entry.authGeneration === callAuthGen && entry.authorizedContextIds?.has(callCtxId);
+    const mount = this.htmlPreviewService.lookupMount(req.mountId);
+    const c = req.clip;
+    if (!live() || !mount || !this.imageBoardService || !c ||
+        ![c.x,c.y,c.width,c.height].every(Number.isFinite) || c.width <= 0 || c.height <= 0 ||
+        c.width * c.height > 16000000 || c.width > 8192 || c.height > 8192) return fallback;
+    try {
+      // Identify a single preview by its approved mount AND visible clip.
+      // Coarse hit testing rejects covered previews; this is not an occlusion proof.
+      const url = this.getMediaBaseUrl?.() || '';
+      const geometry = await entry.session.send('Runtime.evaluate', {
+        contextId: callCtxId, returnByValue: true,
+        expression: `(() => {
+          const origin = ${safeJson(url)}, prefix = ${safeJson('/api/html/mount/' + mount.mountId + '/')};
+          const req = ${safeJson({ x: c.x, y: c.y, width: c.width, height: c.height })};
+          const x = Math.ceil(Math.max(0, req.x)), y = Math.ceil(Math.max(0, req.y));
+          const right = Math.floor(Math.min(innerWidth, req.x + req.width));
+          const bottom = Math.floor(Math.min(innerHeight, req.y + req.height));
+          const width = right - x, height = bottom - y;
+          if (width < 1 || height < 1) return null;
+
+          let frame = null;
+          for (const candidate of document.querySelectorAll('iframe[data-aw-html-frame]')) {
+            const r = candidate.getBoundingClientRect();
+            let left = r.left, top = r.top, endX = r.right, endY = r.bottom, hidden = false;
+            for (let el = candidate; el; el = el.parentElement) {
+              const css = getComputedStyle(el);
+              if (el.hidden || css.display === 'none' || css.visibility !== 'visible' || Number(css.opacity) <= 0) {
+                hidden = true;
+                break;
+              }
+              if (el !== candidate) {
+                const bounds = el.getBoundingClientRect();
+                if (css.overflowX !== 'visible') { left = Math.max(left, bounds.left); endX = Math.min(endX, bounds.right); }
+                if (css.overflowY !== 'visible') { top = Math.max(top, bounds.top); endY = Math.min(endY, bounds.bottom); }
+              }
+            }
+            if (hidden || endX <= left || endY <= top || endX <= x || endY <= y || left >= right || top >= bottom) continue;
+            if (frame || left > x || top > y || endX < right || endY < bottom) return null;
+            frame = candidate;
+          }
+          if (!frame || !frame.hasAttribute('sandbox') || frame.sandbox.contains('allow-same-origin')) return null;
+          const src = new URL(frame.src, location.href);
+          if (src.origin !== origin || !src.pathname.startsWith(prefix)) return null;
+          for (const dx of [.02, .5, .98]) for (const dy of [.02, .5, .98]) {
+            if (document.elementFromPoint(x + width * dx, y + height * dy) !== frame) return null;
+          }
+          return { x, y, width, height, sx: scrollX, sy: scrollY };
+        })()`,
+      });
+      const r = geometry?.result?.value;
+      if (!r || !live() || ![r.x, r.y, r.width, r.height, r.sx, r.sy].every(Number.isFinite) ||
+          r.width < 1 || r.height < 1 || r.width > c.width || r.height > c.height) return fallback;
+      const clip = { x: r.x + r.sx, y: r.y + r.sy, width: r.width, height: r.height, scale: 1 };
+      const shot=await entry.session.send('Page.captureScreenshot',{format:'png',clip,captureBeyondViewport:false});
+      if (!shot?.data || !live()) return fallback;
+      const saved=await this.imageBoardService.saveCompositeCapture(mount.filePath,{tag:'html',imageBase64:'data:image/png;base64,'+shot.data});
+      return saved?.ok ? saved : fallback;
+    } catch { return fallback; }
+  }
+
+  async _handleRpc(req, caller = null) {
     const { action } = req;
     const cid = String(req.conversationId || 'default').trim() || 'default';
     switch (action) {
@@ -1077,6 +1145,16 @@ export class CdpBridge {
           saveComposite: req.saveComposite === true || req.saveComposite === 'true' || req.saveComposite === '1',
         });
       }
+      case 'prepareHtmlPreview':
+        return this.htmlPreviewService.prepareHtmlPreview(req.path || '', {
+          workspaceRoots: this.backlinkIndex?.workspaceRoots || [], mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+        });
+      case 'captureHtmlViewport':
+        return this._captureHtmlViewport(req, caller);
+      case 'getBoardCardPreview':
+        return this.imageBoardService?.getCardPreview(req.path || '', {
+          isDirectory: req.isDirectory === true, mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+        }) || { ok: false };
       case 'getImageBoard': {
         if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
         const wsRoots = Array.isArray(req.workspaceRoots) ? req.workspaceRoots : [];
@@ -1085,6 +1163,7 @@ export class CdpBridge {
           workspaceRoots: wsRoots,
           maxImages: req.maxImages !== undefined ? Number(req.maxImages) : 200,
           mediaBaseUrl: this.getMediaBaseUrl?.() || '',
+          includeAllFiles: req.includeAllFiles === true,
           includeSiblings:
             req.includeSiblings === true ||
             req.includeSiblings === 'true' ||
@@ -1112,13 +1191,14 @@ export class CdpBridge {
       case 'resolveImageBoardItem': {
         if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
         return this.imageBoardService.resolveItemOrFolder(req.input || req.path || '', {
+          asFolderCard: req.asFolderCard === true,
           maxImages: req.maxImages !== undefined ? Number(req.maxImages) : 60,
           mediaBaseUrl: this.getMediaBaseUrl?.() || '',
         });
       }
       case 'importImageBoardDrop': {
         if (!this.imageBoardService) return { ok: false, error: 'Image board service unavailable' };
-        return this.imageBoardService.importDroppedImage({
+        return this.imageBoardService.importDroppedFile({
           dataBase64:
             typeof req.dataBase64 === 'string'
               ? req.dataBase64
@@ -1468,7 +1548,7 @@ export class CdpBridge {
       const { id } = parsed;
       let res;
       try {
-        res = await this._handleRpc(parsed);
+        res = await this._handleRpc(parsed, { entry, callCtxId, callAuthGen, callDocGen });
       } catch (err) {
         res = { ok: false, error: String(err?.message || err) };
       }

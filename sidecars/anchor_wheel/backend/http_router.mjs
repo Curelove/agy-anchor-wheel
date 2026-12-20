@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AnnotationStore } from './annotation_store.mjs';
 import { ConflictScanner, sanitizeConflictIdList, summarizeConflicts } from './conflict_scanner.mjs';
+import { HtmlPreviewService } from './html_preview_service.mjs';
 import { ImageBoardService } from './image_board_service.mjs';
 import { ConversationFileSearchService } from './conversation_file_search.mjs';
 import { CutDetectorService } from './cut_detector_service.mjs';
@@ -80,6 +81,7 @@ export function createRouterHandlers({
   videoService,
   cutDetectorService,
   imageBoardService,
+  htmlPreviewService = new HtmlPreviewService(),
   ffmpegManager,
   editService,
   updateService,
@@ -158,6 +160,7 @@ export function createRouterHandlers({
     ['/image_board.js', 'shared/image_board.js', 'application/javascript; charset=utf-8'],
     ['/cut_inspector.js', 'shared/cut_inspector.js', 'application/javascript; charset=utf-8'],
     ['/media_studio.js', 'shared/media_studio.js', 'application/javascript; charset=utf-8'],
+    ['/html_inspector.js', 'shared/html_inspector.js', 'application/javascript; charset=utf-8'],
     ['/doc_viewer.js', 'shared/doc_viewer.js', 'application/javascript; charset=utf-8'],
     ['/text_editor.js', 'shared/text_editor.js', 'application/javascript; charset=utf-8'],
   ];
@@ -676,6 +679,15 @@ export function createRouterHandlers({
     });
   });
 
+  routes.set('POST /api/html/prepare', (data) =>
+    htmlPreviewService.prepareHtmlPreview(data?.path || '', { workspaceRoots: backlinkIndex?.workspaceRoots || [] })
+  );
+  // A detached HTTP client cannot establish which native viewport it owns.
+  routes.set('POST /api/html/capture', () => ({ ok: false, fallback: true }));
+  routes.set('POST /api/board/card-preview', (data) =>
+    effectiveImageBoardService.getCardPreview(data?.path || '', { isDirectory: data?.isDirectory === true, mediaBaseUrl: '' })
+  );
+
   routes.set('POST /api/board/resolve', (data) => {
     const wsRoots = Array.isArray(data?.workspaceRoots) ? data.workspaceRoots : [];
     return effectiveImageBoardService.resolveBoard(data?.path || '', {
@@ -683,6 +695,7 @@ export function createRouterHandlers({
       workspaceRoots: wsRoots,
       maxImages: data?.maxImages !== undefined ? Number(data.maxImages) : 200,
       mediaBaseUrl: '',
+      includeAllFiles: parseBoolFlag(data?.includeAllFiles, false),
       includeSiblings: parseBoolFlag(data?.includeSiblings, false),
     });
   });
@@ -706,13 +719,14 @@ export function createRouterHandlers({
 
   routes.set('POST /api/board/resolve-item', (data) => {
     return effectiveImageBoardService.resolveItemOrFolder(data?.input || data?.path || '', {
+      asFolderCard: data?.asFolderCard === true,
       maxImages: data?.maxImages !== undefined ? Number(data.maxImages) : 60,
       mediaBaseUrl: '',
     });
   });
 
   routes.set('POST /api/board/import-drop', async (data) => {
-    return effectiveImageBoardService.importDroppedImage({
+    return effectiveImageBoardService.importDroppedFile({
       dataBase64:
         typeof data?.dataBase64 === 'string'
           ? data.dataBase64

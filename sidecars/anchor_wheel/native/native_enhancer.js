@@ -85,6 +85,7 @@
   let docProbeCount = 0;
   let activePopoverName = '';
   let dragPayload = null;
+  let activeChatDragMeta = null;
   let domObserver = null;
   let obsThrottle = null;
   let stripResizeObserver = null;
@@ -528,6 +529,7 @@
     const aux = D.querySelector('[data-testid="aux-pane-split"], [data-testid="side-panel-split"]');
     if (aux && aux.lastElementChild) {
       const hit =
+        (aux.lastElementChild.matches?.('.flex.flex-col.browser-hole-ancestor, [data-testid="side-panel-column"]') ? aux.lastElementChild : null) ||
         aux.lastElementChild.querySelector('.flex.flex-col.browser-hole-ancestor') ||
         aux.lastElementChild.querySelector('[data-testid="side-panel-column"]') ||
         (aux.lastElementChild.querySelector('.agy-aux-tab')?.closest?.('.flex.flex-col') || null);
@@ -545,7 +547,7 @@
   function getContentContainer(col) {
     if (!col) return null;
     const nativeKids = Array.from(col.children).filter((el) => el.getAttribute('data-aw-owned') !== '1');
-    return nativeKids[1] || null;
+    return nativeKids[1] || col.querySelector(':scope > [data-aw-empty-host]') || null;
   }
 
   function findScrollContainer(col) {
@@ -1176,28 +1178,40 @@
     if (!el || el.closest?.('[data-aw-owned="1"], [data-testid="agent-input-box"], .ag-omni-menu, .ag-prism-thought-overlay')) {
       return null;
     }
-    const pill = el.closest?.('button.inline-pill, [data-testid="entity-pill"], button[data-file-uri]');
-    if (pill) {
-      const rawUri = pill.getAttribute('data-uri') || pill.getAttribute('data-file-uri') || pill.getAttribute('title') || '';
-      const p = uriToPath(rawUri).replace(/[\\/]+$/, '');
-      if (p) {
-        const isDirectory = /[\\/]$/.test(rawUri) || /[\\/]$/.test(pill.getAttribute('title') || '') || isKnownOutlinkDirectory(p);
-        return { path: p, uri: rawUri, title: baseName(p), lineStart: Number(pill.getAttribute('data-line-start')) || null, isDirectory };
+    const outsideSidebar = !getRightPaneColumn()?.contains(el);
+    const carrier = el.closest?.('button.inline-pill, [data-testid="entity-pill"], [data-file-uri]') ||
+      (outsideSidebar && el.closest?.('[data-uri],img[src],code'));
+    if (carrier || outsideSidebar) {
+      const makeMeta = (value,node) => {
+        if (typeof value !== 'string' || !value || value.length > 4096 || /[\r\n]/.test(value)) return null;
+        const raw = value.trim().replace(/^"(.*)"$/, '$1'), p = uriToPath(raw);
+        if (!isLocalAbsolutePath(p)) return null;
+        const cleanP = p.replace(/[\\/]+$/, '');
+        return {path:cleanP,uri:raw,title:baseName(cleanP),lineStart:Number(node?.getAttribute?.('data-line-start')) || null,
+          isDirectory:/[\\/]$/.test(raw) || isKnownOutlinkDirectory(cleanP)};
+      };
+      if (carrier) {
+        for (const raw of [carrier.dataset.fileUri,carrier.dataset.uri,carrier.getAttribute('src'),carrier.title,
+          carrier.tagName === 'CODE' ? carrier.textContent : null]) {
+          const result = makeMeta(raw,carrier);
+          if (result) return result;
+        }
       }
+      // Host chips may render only a filename. Read known path fields, not arbitrary fiber state.
       try {
-        const fk = Object.keys(pill).find((k) => k.startsWith('__reactFiber'));
-        let cur = fk ? pill[fk] : null;
-        for (let i = 0; i < 6 && cur; i++, cur = cur.return) {
-          const u = cur.memoizedProps?.fileUri || cur.memoizedProps?.href;
-          if (typeof u === 'string' && u) {
-            const fp = uriToPath(u).replace(/[\\/]+$/, '');
-            const isDir = /[\\/]$/.test(u) || isKnownOutlinkDirectory(fp);
-            return { path: fp, uri: u, title: baseName(fp), lineStart: Number(cur.memoizedProps?.['data-line-start']) || null, isDirectory: isDir };
+        let node=carrier || el;
+        for(let depth=0;node && depth<3;depth++,node=node.parentElement) {
+          const fk=Object.keys(node).find(k=>k.startsWith('__reactFiber'));
+          let cur=fk && node[fk];
+          for(let i=0;cur && i<6;i++,cur=cur.return) {
+            const props=cur.memoizedProps || {};
+            for(const raw of [props.fileUri,props.artifactUri,props.uri,props.filePath,props.path,props.href]) {
+              const result=makeMeta(raw,node); if(result) return result;
+            }
           }
         }
       } catch {}
     }
-
     const anchor = el.closest?.('a[href]');
     if (anchor) {
       const href = String(anchor.getAttribute('href') || '').trim();
@@ -2436,10 +2450,10 @@
       ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
       D.body.appendChild(ta);
       ta.select();
-      D.execCommand('copy');
+      const ok = Boolean(D.execCommand('copy'));
       ta.remove();
-      if (successMsg) showToast(successMsg);
-      return true;
+      if (ok && successMsg) showToast(successMsg);
+      return ok;
     } catch {
       showToast('复制失败');
       return false;
@@ -4548,7 +4562,7 @@
     };
 
     const onDown = (ev) => {
-      if (destroyed || !imageBoardOverlayVisible || !imageBoardInstance) return;
+      if (destroyed) return;
       if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
       if (ev.target?.closest?.(`#${IMAGE_BOARD_OVERLAY_ID}`)) return;
       const meta = extractLinkMetaFromTarget(ev.target);
@@ -4565,7 +4579,7 @@
 
     const onMove = (ev) => {
       if (!dragState) return;
-      if (destroyed || !imageBoardOverlayVisible || !imageBoardInstance) {
+      if (destroyed) {
         endDrag(true);
         return;
       }
@@ -4584,7 +4598,7 @@
         dragState.ghostEl.style.top = `${Math.round(ev.clientY + 12)}px`;
       }
       try {
-        imageBoardInstance.externalDragHover?.(ev.clientX, ev.clientY, {
+        imageBoardInstance?.externalDragHover?.(ev.clientX, ev.clientY, {
           count: 1,
           label: dragState.meta.title || baseName(dragState.meta.path),
         });
@@ -4600,7 +4614,13 @@
         return;
       }
       const overStage = Boolean(imageBoardInstance?.isClientPointOverStage?.(ev.clientX, ev.clientY));
+      const overButton=D.elementFromPoint?.(ev.clientX, ev.clientY)?.closest?.('[data-aw-role="image-board-btn"]');
       endDrag(!overStage);
+      if(overButton){
+        suppressNextClickUntil=Date.now()+350;ev.preventDefault();ev.stopPropagation();
+        dropIntoBoardCentre(st.meta.path);
+        return;
+      }
       if (overStage && imageBoardInstance?.dropPathsAt) {
         suppressNextClickUntil = Date.now() + 350;
         ev.preventDefault();
@@ -4647,8 +4667,15 @@
     };
   }
 
+  function dropIntoBoardCentre(p) {
+    if (!imageBoardOverlayVisible) openImageBoardOverlay({sourceType:'board'});
+    const board=imageBoardInstance;
+    if (board) void Promise.resolve(board.ready).then(()=>{
+      if (board === imageBoardInstance) return board.dropPathsAt([p]);
+    }).catch(()=>showToast('文件未放入画板'));
+  }
+
   function closeImageBoardOverlay({ restoreSiblings = true } = {}) {
-    teardownImageBoardChatDragBridge();
     imageBoardRenderSeq += 1;
     try { imageBoardInstance?.destroy?.(); } catch {}
     imageBoardInstance = null;
@@ -4670,9 +4697,45 @@
     return `${mediaBaseUrlCache}/api/file/raw?token=${encodeURIComponent(mediaTokenCache)}&path=${encodeURIComponent(absPath)}`;
   }
 
+  function nativeBoardDocOptions() {
+    const media = (path,q) => callRpc('prepareMedia',{path,quality:q || settings.mediaPreviewQuality || 'balanced'},18000);
+    return {
+      getCurrentFilePath:()=>activeFilePath || '',
+      onPrepareHtml:path=>callRpc('prepareHtmlPreview',{path}),
+      onCaptureHtml:payload=>callRpc('captureHtmlViewport',payload,12000),
+      onCardPreview:(path,opts)=>callRpc('getBoardCardPreview',{path,isDirectory:opts?.isDirectory === true},16000),
+      onReadFile:path=>callRpc('readFile',{path}),
+      onRenderDoc:path=>{
+        const meta = W.AnchorWheelDocViewer?.classifyDocPathClient?.(path);
+        return meta?.isVideo || meta?.isAudio ? media(path) : callRpc('renderDocument',{path,workspaceRoots:getCurrentWorkspaceRoots()},15000);
+      },
+      onSearchConversationFiles:query=>callRpc('searchConversationFiles',{query,onlyExisting:true,limit:40},12000),
+      onLoadAnnotations:(path,mediaKind)=>callRpc('loadMediaAnnotations',{path,mediaKind}),
+      onSaveAnnotations:payload=>callRpc('saveMediaAnnotations',payload),
+      getWorkspaceRoots:getCurrentWorkspaceRoots,
+      onRequestHiRes:path=>callRpc('renderSlidesHiRes',{path},18000),
+      onResolveMdRef:p=>callRpc('resolveMdRef',{...p,workspaceRoots:getCurrentWorkspaceRoots()}),
+      onSwitchMediaQuality:media,onPollVideoReady:(p,o)=>media(p,o?.quality),
+      onReadMediaBlob:(path,mode)=>callRpc('readMediaBlob',{path,mode},18000),
+      onFetchWaveform:(path,opts)=>callRpc('getMediaWaveform',{path,...opts},18000),
+      onFetchVideoSprite:(path,opts)=>callRpc('getVideoSprite',{path,...opts},18000),
+      onCaptureVideoFrame:p=>callRpc('captureVideoFrame',p,15000),
+      onDetectCuts:p=>callRpc('detectVideoCuts',p,50000),
+      onCancelCuts:path=>callRpc('cancelVideoCuts',{path}),
+      onFetchCutStrip:p=>callRpc('getCutFrameStrip',p,25000),
+      onToast:showToast,
+    };
+  }
+
+  async function deliverHtmlNotes(text) {
+    if (insertTextIntoHostChatComposer(text)) return {ok:true,mode:'composer'};
+    const ok=await copyTextToClipboardUi(text,'已复制网页批注');
+    return {ok,mode:ok ? 'clipboard' : 'failed'};
+  }
+
   function openImageBoardOverlay({ sourcePath = '', sourceType = 'auto', initialData = null } = {}) {
-    const targetPath = sourcePath || activeFilePath;
-    if (!targetPath || !W.AnchorWheelImageBoard?.mountImageBoard) return false;
+    const targetPath = sourceType === 'board' ? sourcePath : sourcePath || activeFilePath;
+    if ((!targetPath && sourceType !== 'board') || !W.AnchorWheelImageBoard?.mountImageBoard) return false;
     const col = getRightPaneColumn();
     const contentWrap = getContentContainer(col);
     if (!contentWrap) return false;
@@ -4708,6 +4771,7 @@
       initialData ||
       (activeImageBoardInfo && activeImageBoardInfo.key === normKey(targetPath) ? activeImageBoardInfo.data : null);
     imageBoardInstance = W.AnchorWheelImageBoard.mountImageBoard(host, {
+      ...nativeBoardDocOptions(),
       doc: D,
       sourcePath: targetPath,
       sourceType,
@@ -4722,10 +4786,10 @@
         return callRpc(
           'getImageBoard',
           {
-            path: params.path || targetPath,
+            path: params.path ?? targetPath,
             sourceType: params.sourceType || sourceType,
             workspaceRoots: getCurrentWorkspaceRoots(),
-            includeSiblings: Boolean(params.includeSiblings),
+            includeSiblings: Boolean(params.includeSiblings), includeAllFiles:params.includeAllFiles === true,
           },
           10000
         );
@@ -4738,17 +4802,19 @@
         if (activeImageBoardInfo) activeImageBoardInfo.data = null;
         return callRpc('resetImageBoardLayout', payload, 8000);
       },
-      onResolveItem: (input) => callRpc('resolveImageBoardItem', { input }, 10000),
+      onResolveItem: (input,opts) => callRpc('resolveImageBoardItem', { input,asFolderCard:opts?.asFolderCard === true }, 10000),
       onImportDrop: (payload) => callRpc('importImageBoardDrop', payload, 15000),
       onFetchThumb: (p, width = 320) => callRpc('getImageBoardThumb', { path: p, width }, 12000),
       onSaveCapture: (payload) => callRpc('saveImageBoardCapture', payload, 15000),
       onSendToAi: async (promptText, info = {}) => {
+        if (info.kind === 'html_annot') return deliverHtmlNotes(promptText);
         const cnt = Number(info.itemCount || info.count || 1);
         if (insertTextIntoHostChatComposer(promptText)) {
           showToast(`已将 ${cnt} 条画板批注与截图路径追加填入左侧对话输入框`);
-        } else {
-          await copyTextToClipboardUi(promptText, `已复制 ${cnt} 条画板批注说明，可直接粘贴给 AI`);
+          return { ok: true, mode: 'composer' };
         }
+        const ok = await copyTextToClipboardUi(promptText, `已复制 ${cnt} 条画板批注说明，可直接粘贴给 AI`);
+        return { ok, mode: ok ? 'clipboard' : 'failed' };
       },
       onOpenFile: (p) => {
         closeImageBoardOverlay({ restoreSiblings: true });
@@ -4762,7 +4828,6 @@
       },
       onNotify: (msg) => showToast(msg),
     });
-    installImageBoardChatDragBridge();
     renderStrip();
     return true;
   }
@@ -4816,6 +4881,10 @@
   }
 
   async function openDocOverlay({ force = false } = {}) {
+    if (imageBoardOverlayVisible) {
+      if (!force) return false;
+      closeImageBoardOverlay({ restoreSiblings: true });
+    }
     const meta = getActiveRichDocMeta();
     const col = getRightPaneColumn();
     const contentWrap = getContentContainer(col);
@@ -4973,6 +5042,7 @@
         docScrollListenerCleanup = null;
         try { docViewerInstance?.destroy?.(); } catch {}
         docViewerInstance = W.AnchorWheelDocViewer.mountDocumentViewer(host, docData, {
+          ...nativeBoardDocOptions(),
           paperMode: Boolean(settings.richDocPaperMode),
           compactChrome: Boolean(hasNativeHeader),
           rawLabel: meta.optionalTable ? '源码视图' : '官方预览',
@@ -5092,10 +5162,10 @@
           onLogMediaDiag: mediaTarget
             ? (payload) => callRpc('logMediaDiag', payload, 4000)
             : null,
-          onLoadAnnotations: mediaTarget
+          onLoadAnnotations: mediaTarget || docData.format === 'html'
             ? (p, kind) => callRpc('loadMediaAnnotations', { path: p || targetPath, mediaKind: kind || (meta.isAudio ? 'audio' : 'video') }, 8000)
             : null,
-          onSaveAnnotations: mediaTarget
+          onSaveAnnotations: mediaTarget || docData.format === 'html'
             ? (payload) => callRpc('saveMediaAnnotations', payload, 8000)
             : null,
           onListAnnotations: mediaTarget
@@ -5143,6 +5213,7 @@
           onDownloadFfmpeg: () => callRpc('downloadFfmpeg', {}, 15000),
           onCancelFfmpegDownload: () => callRpc('cancelFfmpegDownload', {}, 8000),
           onSendToAi: async (promptText, info = {}) => {
+            if (info.kind === 'html_annot') return deliverHtmlNotes(promptText);
             const fc = Number(info.frameCount || info.frames?.length || 0);
             const stripLabel = fc > 0 ? `${fc} 帧` : '当前';
             if (insertTextIntoHostChatComposer(promptText)) {
@@ -6038,8 +6109,17 @@
 
   function renderStrip() {
     const col = getRightPaneColumn();
-    const contentEl = getContentContainer(col);
-    if (!col || !contentEl) return;
+    if (!col) return;
+    let contentEl = getContentContainer(col);
+    const emptyHost = col.querySelector(':scope > [data-aw-empty-host]');
+    if (!contentEl) {
+      // A visible sidebar can have a tab bar but no document yet. Do not invent a native tab.
+      contentEl=markOwned(D.createElement('div'));contentEl.setAttribute('data-aw-empty-host','');
+      contentEl.style.cssText='flex:1 1 auto;min-height:0;position:relative';
+      col.appendChild(contentEl);
+    } else if (emptyHost && emptyHost !== contentEl && !emptyHost.querySelector('#'+IMAGE_BOARD_OVERLAY_ID)) {
+      emptyHost.remove();
+    }
 
     let strip = D.getElementById(STRIP_ID);
     if (!strip || !strip.isConnected) {
@@ -6091,12 +6171,16 @@
         : activeIsSingleImage
         ? 1
         : 0;
-    const showImageBoardBtn = Boolean(
-      (activeIsSingleImage ? activeBoardCount >= 1 : activeBoardCount >= 2) &&
-        !imageBoardOverlayVisible &&
-        W.AnchorWheelImageBoard
-    );
-    const boardFullLabel = activeIsSingleImage ? '图片画板' : `图片画板 (${activeBoardCount})`;
+    const showImageBoardBtn = Boolean(W.AnchorWheelImageBoard);
+    const contextualBoard = activeIsSingleImage || ((activeIsDirectory || /\.(?:md|mdx|markdown)$/i.test(activeFilePath || '')) && activeBoardCount >= 2);
+    const boardFullLabel = activeIsSingleImage ? '图片画板' : '画板';
+    const openFromStrip = () => {
+      if (imageBoardOverlayVisible) return true;
+      return openImageBoardOverlay(contextualBoard ? {
+        sourcePath:activeFilePath, sourceType:activeIsSingleImage ? 'image' : activeIsDirectory ? 'directory' : 'markdown',
+        initialData:activeImageBoardInfo?.key === normKey(activeFilePath) ? activeImageBoardInfo.data : null,
+      } : {sourceType:'board',sourcePath:''});
+    };
     const updState = getEffectiveUpdateState();
     const hasUpdateNotice = Boolean(updState.shouldNotify && latestUpdateInfo?.latestVersion);
     const expLabels = getSystemExplorerLabels({ preferEnglish: false });
@@ -6240,20 +6324,8 @@
       boardBtn.innerHTML = isNarrow
         ? `${boardIco}<span>画板</span>`
         : `${boardIco}<span>${boardFullLabel}</span>`;
-      boardBtn.title = activeIsSingleImage
-        ? '在图片画板中自由缩放、排布或加载同目录图片'
-        : `在图片画板中自由排布和对比 ${activeBoardCount} 张本地图片`;
-      boardBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        openImageBoardOverlay({
-          sourcePath: activeFilePath,
-          sourceType:
-            activeImageBoardInfo?.sourceType ||
-            (activeIsDirectory ? 'directory' : activeIsSingleImage ? 'image' : 'auto'),
-          initialData:
-            activeImageBoardInfo?.key === normKey(activeFilePath) ? activeImageBoardInfo.data || null : null,
-        });
-      });
+      boardBtn.title = '打开文件画板，也可把对话里的文件拖到这里';
+      boardBtn.addEventListener('click', e => {e.stopPropagation();openFromStrip();});
       return boardBtn;
     };
 
@@ -6370,7 +6442,7 @@
       } else if (showDocPreviewBtn) {
         primarySlot = 'doc';
         strip.appendChild(buildDocPreviewButton());
-      } else if (showImageBoardBtn) {
+      } else if (showImageBoardBtn && measuredW >= 330) {
         primarySlot = 'image-board';
         strip.appendChild(buildImageBoardButton());
       }
@@ -6426,15 +6498,7 @@
             id: 'image-board',
             label: boardFullLabel,
             icon: boardIco,
-            onSelect: () =>
-              openImageBoardOverlay({
-                sourcePath: activeFilePath,
-                sourceType:
-                  activeImageBoardInfo?.sourceType ||
-                  (activeIsDirectory ? 'directory' : activeIsSingleImage ? 'image' : 'auto'),
-                initialData:
-                  activeImageBoardInfo?.key === normKey(activeFilePath) ? activeImageBoardInfo.data || null : null,
-              }),
+            onSelect: openFromStrip,
           });
         }
         if (showEncodingBtn && primarySlot !== 'encoding') {
@@ -6981,7 +7045,7 @@
       }
     } else if (
       activeDocMeta &&
-      activeDocMeta.optionalMarkdown &&
+      activeDocMeta.optionalMarkdown && !imageBoardOverlayVisible &&
       curFileKey &&
       stickyMdPreviewKeys.has(curFileKey) &&
       docOverlayDismissedKey !== curFileKey
@@ -7473,8 +7537,9 @@
   function onCaptureDragStart(ev) {
     if (destroyed) return;
     cancelPendingHold();
-    if (!isInsideRightContent(ev.target) && !imageBoardOverlayVisible) return;
     let meta = extractLinkMetaFromTarget(ev.target);
+    if (!isInsideRightContent(ev.target) && !meta) return;
+    activeChatDragMeta = meta || null;
     if (!meta && activeIsDirectory) {
       const rowMeta = extractDirectoryRowMetaFromTarget(ev.target);
       if (rowMeta && !rowMeta.isDirectory) meta = rowMeta;
@@ -7482,6 +7547,7 @@
     if (!meta) return;
     dragPayload = meta;
     try {
+      ev.dataTransfer?.setData('application/x-anchorwheel-local-path', meta.path);
       ev.dataTransfer?.setData('text/aw-link', meta.path);
       ev.dataTransfer?.setData('text/plain', meta.path);
     } catch {}
@@ -7489,6 +7555,12 @@
 
   function onCaptureDragOver(ev) {
     if (destroyed || !dragPayload) return;
+    if (activeChatDragMeta && imageBoardInstance?.isClientPointOverStage?.(ev.clientX,ev.clientY)) {
+      ev.preventDefault();
+      imageBoardInstance.externalDragHover(ev.clientX,ev.clientY,{count:1,label:activeChatDragMeta.title});
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect='copy';
+      return;
+    }
     if (isInsideNativeTabBar(ev.target) || ev.target?.closest?.(`#${STRIP_ID}`)) {
       ev.preventDefault();
       if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
@@ -7504,6 +7576,16 @@
   function onCaptureDrop(ev) {
     const tabBar = getNativeTabBar(getRightPaneColumn());
     tabBar?.removeAttribute('data-aw-tabbar-dropzone');
+    const overButton = ev.target?.closest?.('[data-aw-role="image-board-btn"]');
+    const overBoard = imageBoardInstance?.isClientPointOverStage?.(ev.clientX,ev.clientY);
+    if (!destroyed && activeChatDragMeta && (overButton || overBoard)) {
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      const p=activeChatDragMeta.path, x=ev.clientX, y=ev.clientY;
+      activeChatDragMeta=null;dragPayload=null;
+      if (overButton) dropIntoBoardCentre(p);
+      else void imageBoardInstance?.dropPathsAt([p],x,y);
+      return;
+    }
     if (destroyed || !dragPayload || !isInsideNativeTabBar(ev.target)) return;
     ev.preventDefault();
     ev.stopPropagation();
@@ -7519,6 +7601,8 @@
   }
 
   function onCaptureDragEnd() {
+    activeChatDragMeta=null;
+    imageBoardInstance?.externalDragHover?.(null);
     getNativeTabBar(getRightPaneColumn())?.removeAttribute('data-aw-tabbar-dropzone');
     dragPayload = null;
   }
@@ -8000,7 +8084,8 @@
     D.addEventListener('mousedown', onCaptureMouseDown, true);
     D.addEventListener('auxclick', onCaptureAuxClick, true);
     D.addEventListener('contextmenu', onCaptureContextMenu, true);
-    D.addEventListener('dragstart', onCaptureDragStart, true);
+    installImageBoardChatDragBridge();
+  D.addEventListener('dragstart', onCaptureDragStart, true);
     D.addEventListener('dragover', onCaptureDragOver, true);
     D.addEventListener('dragleave', onCaptureDragLeave, true);
     D.addEventListener('drop', onCaptureDrop, true);
@@ -8312,7 +8397,9 @@
       storeUnsubscribe = null;
       domObserver?.disconnect?.();
       closeEditorOverlay({ restoreSiblings: false });
+      teardownImageBoardChatDragBridge();
       closeImageBoardOverlay({ restoreSiblings: false });
+      for (const emptyHost of D.querySelectorAll('[data-aw-owned="1"][data-aw-empty-host]')) emptyHost.remove();
       closeDocOverlay({ dismiss: false });
       stickyMdPreviewKeys.clear();
       docScrollMemory.clear();

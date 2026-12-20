@@ -297,6 +297,7 @@
       const pill = document.createElement('button');
       pill.type = 'button';
       pill.className = 'aw-anchor-pill';
+      markBoardDraggable(pill,grp.anchorPath);
       pill.title = `本组母页：${grp.anchorPath}\n点击名称切回母页，点击数字呼出轮盘；可拖入链接归入本组`;
       if (aKey === activeKey) pill.style.borderColor = 'var(--aw-accent)';
 
@@ -364,6 +365,7 @@
       btn.className = 'aw-tab-btn';
       btn.setAttribute('data-active', k === activeKey ? '1' : '0');
       btn.title = tab.path;
+      markBoardDraggable(btn,tab.path);
 
       const label = document.createElement('span');
       label.className = 'aw-tab-name';
@@ -1419,14 +1421,55 @@
     return baseName(clean) || clean;
   }
 
+  function boardDocumentOptions() {
+    const quality = () => state.settings?.mediaPreviewQuality || 'balanced';
+    const media = (path, q) => apiPost('/api/media/prepare', {path, quality:q || quality()});
+    return {
+      getCurrentFilePath: () => state.currentDoc?.path || state.activeTabPath || '',
+      onPrepareHtml: path => apiPost('/api/html/prepare', {path}),
+      onCaptureHtml: payload => apiPost('/api/html/capture',payload),
+      onCardPreview: (path,opts) => apiPost('/api/board/card-preview',{path,isDirectory:opts?.isDirectory === true}),
+      onReadFile: path => apiPost('/api/file/read',{path}),
+      onRenderDoc: path => {
+        const meta = window.AnchorWheelDocViewer?.classifyDocPathClient?.(path);
+        return meta?.isVideo || meta?.isAudio ? media(path) : apiPost('/api/doc/render',{path,workspaceRoots:state.workspaceRoots || []});
+      },
+      onSearchConversationFiles: query => apiGet('/api/search-conversation-files?' + new URLSearchParams({query,onlyExisting:'1',limit:'40'})),
+      onLoadAnnotations: (path,mediaKind) => apiPost('/api/media/annotations/load',{path,mediaKind}),
+      onSaveAnnotations: payload => apiPost('/api/media/annotations/save',payload),
+      getWorkspaceRoots: () => state.workspaceRoots || [],
+      onRequestHiRes: path => apiPost('/api/doc/render-hires',{path}),
+      onResolveMdRef: payload => apiPost('/api/md/resolve-ref',{...payload,workspaceRoots:state.workspaceRoots || []}),
+      onSwitchMediaQuality:media, onPollVideoReady:(p,o)=>media(p,o?.quality),
+      onReadMediaBlob:(path,mode)=>apiPost('/api/media/blob',{path,mode,quality:quality()}),
+      onFetchWaveform:(path,opts)=>apiPost('/api/media/waveform',{path,...opts}),
+      onFetchVideoSprite:(path,opts)=>apiPost('/api/media/sprite',{path,...opts}),
+      onCaptureVideoFrame: p=>apiPost('/api/media/capture-frame',p),
+      onDetectCuts:p=>apiPost('/api/media/cuts/detect',p),
+      onCancelCuts:path=>apiPost('/api/media/cuts/cancel',{path}),
+      onFetchCutStrip:p=>apiPost('/api/media/cuts/strip',p),
+      onToast:showToast,
+    };
+  }
+
+  function markBoardDraggable(el,path) {
+    if (!path) return;
+    el.draggable = true;
+    el.addEventListener('dragstart', event => {
+      event.dataTransfer?.setData('text/aw-link',path);
+      event.dataTransfer?.setData('text/plain',path);
+    });
+  }
+
   function openImageBoardView(sourcePath, sourceType = 'auto', initialData = null) {
-    if (!window.AnchorWheelImageBoard?.mountImageBoard || !sourcePath) return false;
+    if (!window.AnchorWheelImageBoard?.mountImageBoard || (!sourcePath && sourceType !== 'board')) return false;
     try { state.docViewerInstance?.destroy?.(); } catch {}
     state.docViewerInstance = null;
     try { state.imageBoardInstance?.destroy?.(); } catch {}
     state.imageBoardInstance = null;
     els.reader.setAttribute('data-aw-doc-mode', '1');
     state.imageBoardInstance = window.AnchorWheelImageBoard.mountImageBoard(els.reader, {
+      ...boardDocumentOptions(),
       doc: document,
       sourcePath,
       sourceType,
@@ -1438,19 +1481,20 @@
       getDisplayPath: getWorkspaceRelativeDisplayPath,
       onResolveBoard: (params = {}) =>
         apiPost('/api/board/resolve', {
-          path: params.path || sourcePath,
+          path: params.path ?? sourcePath,
           sourceType: params.sourceType || sourceType,
           workspaceRoots: state.workspaceRoots || [],
-          includeSiblings: Boolean(params.includeSiblings),
+          includeSiblings: Boolean(params.includeSiblings), includeAllFiles: params.includeAllFiles === true,
         }),
       onSaveLayout: (payload) => apiPost('/api/board/layout/save', payload),
       onResetLayout: (payload) => apiPost('/api/board/layout/reset', payload),
-      onResolveItem: (input) => apiPost('/api/board/resolve-item', { input }),
+      onResolveItem: (input,opts) => apiPost('/api/board/resolve-item', { input, asFolderCard:opts?.asFolderCard === true }),
       onImportDrop: (payload) => apiPost('/api/board/import-drop', payload),
       onFetchThumb: (p, width = 320) => apiPost('/api/board/thumb', { path: p, width }),
       onSaveCapture: (payload) => apiPost('/api/board/save-capture', payload),
       onSendToAi: async (promptText, info = {}) => {
         const sent = await sendToComposerOrClipboard(promptText, { silent: true });
+        if (info.kind === 'html_annot') return sent;
         const toComposer = sent.mode === 'composer';
         const copied = sent.ok && !toComposer;
         const cnt = Number(info.itemCount || info.count || 1);
@@ -1461,6 +1505,7 @@
             ? `未连接宿主增强，已复制 ${cnt} 条画板批注说明，可直接粘贴给 AI`
             : '已整理画板批注说明'
         );
+        return sent;
       },
       onOpenFile: (p) => void openFile(p, { inNewTab: true }),
       onRevealPath: (p) => void revealInSystemExplorerUi(p),
@@ -1484,6 +1529,7 @@
     if (doc.isRichDoc && window.AnchorWheelDocViewer) {
       els.reader.setAttribute('data-aw-doc-mode', '1');
       const isRawSwitchable =
+        doc.format === 'html' ||
         doc.format === 'csv' ||
         doc.format === 'tsv' ||
         doc.format === 'jsonl' ||
@@ -1493,6 +1539,7 @@
         Boolean(doc.preferWhenRawCode);
       const isMediaFormat = doc.format === 'video' || doc.format === 'audio';
       state.docViewerInstance = window.AnchorWheelDocViewer.mountDocumentViewer(els.reader, doc, {
+        ...boardDocumentOptions(),
         paperMode: Boolean(state.settings?.richDocPaperMode),
         pdfRawUrl: doc.format === 'pdf' ? buildRawFileUrl(doc.path) : '',
         rawLabel: isRawSwitchable ? '源码视图' : '',
@@ -1559,10 +1606,10 @@
         onCancelCuts: doc.format === 'video' ? (p) => apiPost('/api/media/cuts/cancel', { path: p || doc.path }) : null,
         onFetchCutStrip: doc.format === 'video' ? (payload) => apiPost('/api/media/cuts/strip', payload) : null,
         onOpenImageBoard: (p, st) => openImageBoardView(p || doc.path, st || 'markdown'),
-        onLoadAnnotations: isMediaFormat
+        onLoadAnnotations: isMediaFormat || doc.format === 'html'
           ? (p, kind) => apiPost('/api/media/annotations/load', { path: p || doc.path, mediaKind: kind || doc.format })
           : null,
-        onSaveAnnotations: isMediaFormat
+        onSaveAnnotations: isMediaFormat || doc.format === 'html'
           ? (payload) => apiPost('/api/media/annotations/save', payload)
           : null,
         saveAnnotationsBeaconUrl: isMediaFormat
@@ -1631,6 +1678,7 @@
         },
         onSendToAi: async (promptText, info = {}) => {
           const sent = await sendToComposerOrClipboard(promptText, { silent: true });
+        if (info.kind === 'html_annot') return sent;
           const toComposer = sent.mode === 'composer';
           const copied = sent.ok && !toComposer;
           if (info.kind === 'cut_strip') {
@@ -1754,6 +1802,7 @@
             }</p></div>`;
 
         for (const rowBtn of listEl.querySelectorAll('[data-aw-dir-file]')) {
+          markBoardDraggable(rowBtn,rowBtn.getAttribute('data-aw-dir-file'));
           rowBtn.addEventListener('click', (ev) => {
             ev.preventDefault();
             const targetPath = rowBtn.getAttribute('data-aw-dir-file');
@@ -2643,6 +2692,7 @@
             .join('')
         : '<div class="aw-link-row-snippet">未匹配到文件。</div>';
       for (const b of listEl.querySelectorAll('[data-fpath]')) {
+        markBoardDraggable(b,b.getAttribute('data-fpath'));
         b.addEventListener('click', () => {
           const p = b.getAttribute('data-fpath');
           closePopover();
@@ -3030,7 +3080,8 @@
       void openSettingsModalView('storage', { focusUpdateSection: true });
     });
     els.btnFiles.addEventListener('click', (e) => void openFilesPopover(e.currentTarget));
-    els.btnFileFinder?.addEventListener('click', () => {
+    document.getElementById('aw-btn-board')?.addEventListener('click', () => openImageBoardView('', 'board'));
+  els.btnFileFinder?.addEventListener('click', () => {
       closeOverlays();
       fileFinderModal?.open?.();
     });

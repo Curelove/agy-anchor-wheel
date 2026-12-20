@@ -106,118 +106,7 @@ function generateTestCutVideo(ffmpegBin, outPath) {
   );
 }
 
-function findBrowserExe() {
-  const candidates =
-    process.platform === 'win32'
-      ? [
-          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-        ]
-      : process.env.AW_CI_BROWSER === '1'
-      ? ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium-browser', '/usr/bin/chromium']
-      : [];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return null;
-}
-
-function buildIsolatedBrowserArgs(exe, profileDir) {
-  const defaultDir = path.join(profileDir, 'Default');
-  fs.mkdirSync(defaultDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(defaultDir, 'Preferences'),
-    JSON.stringify({ signin: { allowed: false }, sync: { suppress_start: true } }),
-    'utf8'
-  );
-  const args = [
-    '--headless=new',
-    '--disable-gpu',
-    '--disable-extensions',
-    '--disable-component-extensions-with-background-pages',
-    '--disable-sync',
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-default-apps',
-    '--no-sandbox',
-    '--disable-dev-shm-usage',
-    '--window-size=1440,900',
-    '--remote-debugging-port=0',
-    `--user-data-dir=${profileDir}`,
-  ];
-  if (/msedge/i.test(path.basename(exe))) {
-    args.push(
-      '--disable-features=msImplicitSignIn,msEdgeSignInFromWeb,msEdgeAccountConsistency,msEdgeSync,msEdgeOnRamp'
-    );
-  }
-  args.push('about:blank');
-  return args;
-}
-
-async function waitForPortFile(userDataDir, timeoutMs = 10000) {
-  const portFile = path.join(userDataDir, 'DevToolsActivePort');
-  const start = Date.now();
-  while (Date.now() < start + timeoutMs) {
-    if (fs.existsSync(portFile)) {
-      const lines = fs.readFileSync(portFile, 'utf8').trim().split(/\r?\n/).filter(Boolean);
-      const port = Number(lines[0]);
-      if (lines.length >= 2 && Number.isInteger(port) && port > 0 && port <= 65535) {
-        try {
-          const probe = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(800) });
-          if (probe.ok) return port;
-        } catch {}
-      }
-    }
-    await new Promise((r) => setTimeout(r, 80));
-  }
-  throw new Error('Timed out waiting for headless Chromium DevToolsActivePort');
-}
-
-class MiniCdp {
-  constructor(ws) {
-    this.ws = ws;
-    this.id = 1;
-    this.pending = new Map();
-    this.errors = [];
-    ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.method === 'Runtime.exceptionThrown') {
-        const d = msg.params?.exceptionDetails;
-        this.errors.push(d?.exception?.description || d?.text || 'Uncaught exception');
-      } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
-        this.errors.push(msg.params.args?.map((a) => a.value || a.description).join(' ') || 'console.error');
-      }
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(msg.error.message));
-        else resolve(msg.result);
-      }
-    });
-  }
-  send(method, params = {}) {
-    const id = this.id++;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  async evalJson(expression) {
-    const res = await this.send('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (res?.exceptionDetails) {
-      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Eval exception');
-    }
-    return res?.result?.value;
-  }
-  close() {
-    try { this.ws.close(); } catch {}
-  }
-}
+import {findBrowserExe, buildIsolatedBrowserArgs, waitForPortFile, MiniCdp} from './headless_browser_fixture.mjs';
 
 test('Pure module tests: PureRef layout masonry/merge, board annotation prompt & video timestamp contact-sheet prompt', () => {
   const sampleItems = [
@@ -578,6 +467,7 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
   const extDir = path.join(tmpDir, 'external_drop');
   fs.mkdirSync(extDir, { recursive: true });
   const extDropPath = path.join(extDir, 'dropped_ref.png');
+  const nativeTextPath=path.join(extDir,'chat-native.txt');fs.writeFileSync(nativeTextPath,'Native file drag');
   fs.writeFileSync(img1Path, makeSolidPng(320, 180, 44, 110, 210));
   fs.writeFileSync(img2Path, makeSolidPng(260, 340, 210, 95, 65));
   fs.writeFileSync(img3Path, makeSolidPng(320, 180, 60, 175, 115));
@@ -663,7 +553,7 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
         onImportDrop: async (p) => (await window.sidecar.fetch('/api/board/import-drop', { method: 'POST', body: JSON.stringify(p) })).json(),
         onFetchThumb: thumbApi,
         onSaveCapture: captureApi,
-        onSendToAi: async (promptText, info) => { sentPayloads.push({ promptText, info }); },
+        onSendToAi: async (promptText, info) => { sentPayloads.push({ promptText, info }); return {ok:true}; },
       });
       await new Promise((r) => setTimeout(r, 250));
       const singleState = ctrl.getState();
@@ -1039,6 +929,12 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
         body: JSON.stringify({ input: extDropPath }),
       })
     ).json();
+    const rpcFixture = async(route,payload)=>(await fetch(baseUrl+route,{
+      method:'POST',headers:{'Content-Type':'application/json','X-Sidecar-Token':inst.authToken},body:JSON.stringify(payload)
+    })).json();
+    const freeBoardReply=await rpcFixture('/api/board/resolve',{sourceType:'board'});
+    const textDropReply = await rpcFixture('/api/board/resolve-item',{input:nativeTextPath});
+    const textPreviewReply = await rpcFixture('/api/board/card-preview',{path:nativeTextPath});
     const realThumbJson = await (
       await fetch(`${baseUrl}/api/board/thumb`, {
         method: 'POST',
@@ -1125,9 +1021,11 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
             session: { groups: [], history: { entries: [], index: -1 }, recentlyEvicted: [] },
           });
         } else if (req.action === 'getImageBoard') {
-          send(singleBoardReply);
+          send(req.sourceType === 'board' ? ${JSON.stringify(freeBoardReply)} : singleBoardReply);
         } else if (req.action === 'resolveImageBoardItem') {
-          send(dropItemReply);
+          send(req.input === ${JSON.stringify(nativeTextPath)} ? ${JSON.stringify(textDropReply)} : dropItemReply);
+        } else if (req.action === 'getBoardCardPreview') {
+          send(${JSON.stringify(textPreviewReply)});
         } else if (req.action === 'getImageBoardThumb') {
           send(thumbReply);
         } else if (req.action === 'saveImageBoardLayout') {
@@ -1161,6 +1059,13 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
       evalScript(${JSON.stringify(mdJs)});
       evalScript(${JSON.stringify(annotCoreJs)});
       evalScript(${JSON.stringify(imageBoardJs)});
+      const mountFixtureBoard = window.AnchorWheelImageBoard.mountImageBoard;
+      let regressionBoard, deliverNotes;
+      window.AnchorWheelImageBoard.mountImageBoard=(host,opts)=>{
+        deliverNotes=opts.onSendToAi;
+        regressionBoard=mountFixtureBoard(host,opts);
+        return regressionBoard;
+      };
       evalScript(${JSON.stringify(docViewerJs)});
       evalScript(${JSON.stringify(nativeJs)});
 
@@ -1211,6 +1116,16 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
       window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: dropX, clientY: dropY }));
       await waitUntil(() => Number(bdRoot?.getAttribute('data-bd-items') || 0) >= 2, 2500);
       const boardCountAfterChatDrag = Number(bdRoot?.getAttribute('data-bd-items') || 0);
+      chatPill.setAttribute('data-file-uri',${JSON.stringify(pathToFileURL(nativeTextPath).href)});
+      const dt=new DataTransfer();
+      const drag=(type,target)=>target.dispatchEvent(new DragEvent(type,{dataTransfer:dt,bubbles:true,cancelable:true,clientX:dropX,clientY:dropY}));
+      chatPill.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,button:0,pointerId:2}));
+      drag('dragstart',chatPill);
+      window.dispatchEvent(new PointerEvent('pointercancel',{bubbles:true,pointerId:2}));
+      drag('dragover',stageEl); const nativeMark=dt.getData('application/x-anchorwheel-local-path');
+      drag('drop',stageEl);drag('dragend',chatPill);
+      await waitUntil(()=>Number(bdRoot?.getAttribute('data-bd-items') || 0)===3);
+      const nativeDropCount=Number(bdRoot.getAttribute('data-bd-items'));
       chatPill.remove();
 
       // Close back to untouched native image preview
@@ -1223,6 +1138,35 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
         nativeDisplay: nativeImg.style.display,
       };
       const restoredNative = !closeDebug.overlayStillThere && closeDebug.nativeDisplay !== 'none';
+      // This time begin with the board closed: a native chip drag dropped on the strip opens the free board.
+      document.body.appendChild(chatPill);
+      const stripBtn=document.querySelector('[data-aw-role="image-board-btn"]');
+      drag('dragstart',chatPill);drag('dragover',stripBtn);drag('drop',stripBtn);drag('dragend',chatPill);
+      const centreDrop=await waitUntil(()=>Number(document.querySelector('#aw-native-board-overlay .aw-bd-root')?.dataset.bdItems)===1);
+      chatPill.remove();
+
+      // Both clipboard mechanisms reject/fail and no fixture composer is present.
+      const clipboardDesc=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw Error('Clipboard unavailable')}}});
+      const oldExecCommand=document.execCommand;
+      document.execCommand=()=>false;
+      const deliveryFailed=await deliverNotes('测试：无输入框与剪贴板');
+      regressionBoard.addDraftShape({type:'rect',x1:0,y1:0,x2:130,y2:98});
+      const draftNote=document.querySelector('#aw-native-board-overlay [data-bd-role="note-input"]');
+      draftNote.value='保留这条批注';
+      const boardSendFailed=await regressionBoard.sendPendingToAi();
+      const preserved=regressionBoard.getState();
+      document.execCommand=oldExecCommand;
+      if(clipboardDesc) Object.defineProperty(navigator,'clipboard',clipboardDesc);
+      else delete navigator.clipboard;
+
+      const inputBox=document.createElement('div');
+      inputBox.dataset.testid='agent-input-box';
+      const textBox=document.createElement('textarea');
+      inputBox.append(textBox);document.body.append(inputBox);
+      const retry=await regressionBoard.sendPendingToAi();
+      const populated=textBox.value.includes('保留这条批注');
+      inputBox.remove();
 
       window.__agAnchorWheel?.destroy?.();
       return {
@@ -1235,8 +1179,8 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
         boardRenderer,
         dragGhostVisible,
         stageDropActive,
-        boardCountAfterChatDrag,
-        restoredNative,
+        boardCountAfterChatDrag,nativeDropCount,nativeMark,
+        restoredNative,centreDrop,deliveryFailed,boardSendFailed,preservedPending:preserved.pendingCount,preservedSent:preserved.sentCount,retry,populated,
         closeDebug,
         rpcActions,
       };
@@ -1255,7 +1199,16 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
     assert.ok(mode1Res.boardRenderer === 'webgl2' || mode1Res.boardRenderer === 'canvas2d');
     assert.equal(mode1Res.dragGhostVisible, true, 'Dragging a left-chat file pill should display floating drag chip');
     assert.equal(mode1Res.stageDropActive, true, 'Hovering dragged chat pill over board stage should activate drop highlight');
+    assert.equal(mode1Res.nativeDropCount,3,'HTML5 drag continues after pointercancel');
+    assert.equal(mode1Res.nativeMark,nativeTextPath);
     assert.equal(mode1Res.boardCountAfterChatDrag, 2, 'Dropping chat file pill onto Mode 1 board should add image at drop point');
+    assert.deepEqual(mode1Res.deliveryFailed,{ok:false,mode:'failed'});
+    assert.equal(mode1Res.boardSendFailed.ok,false);
+    assert.equal(mode1Res.preservedPending,1);
+    assert.equal(mode1Res.preservedSent,0);
+    assert.equal(mode1Res.retry.ok,true);
+    assert.equal(mode1Res.populated,true);
+    assert.equal(mode1Res.centreDrop,true,'Dropping on the always-visible toolbar opens the free board');
     assert.equal(mode1Res.restoredNative, true, JSON.stringify(mode1Res.closeDebug));
     assert.ok(mode1Res.rpcActions.includes('getImageBoard'));
     assert.ok(mode1Res.rpcActions.includes('resolveImageBoardItem'));

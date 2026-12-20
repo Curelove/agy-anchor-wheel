@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AnnotationStore } from './backend/annotation_store.mjs';
 import { BacklinkIndex } from './backend/backlink_index.mjs';
 import { ConflictScanner, summarizeConflicts } from './backend/conflict_scanner.mjs';
+import { HtmlPreviewService } from './backend/html_preview_service.mjs';
 import { ImageBoardService } from './backend/image_board_service.mjs';
 import { ConversationFileSearchService } from './backend/conversation_file_search.mjs';
 import { CutDetectorService } from './backend/cut_detector_service.mjs';
@@ -217,7 +218,7 @@ function handleOptionsPreflight(req, res) {
   res.end();
 }
 
-export function attachCorsAndMediaMiddleware(server, videoService, getActivePort, getAuthorizedOrigins = null) {
+export function attachCorsAndMediaMiddleware(server, videoService, getActivePort, getAuthorizedOrigins = null, htmlPreviewService = null) {
   if (!server || typeof server.listeners !== 'function') return;
   // Never kill paused loopback <video>/<audio> HTTP 206 streams after Node's 5-minute default requestTimeout
   try { server.requestTimeout = 0; } catch {}
@@ -245,6 +246,7 @@ export function attachCorsAndMediaMiddleware(server, videoService, getActivePort
         return;
       }
       const method = String(req.method || '').toUpperCase();
+      if ((method === 'GET' || method === 'HEAD') && url.pathname.startsWith('/api/html/mount/') && htmlPreviewService?.handleMount(req, res)) return;
       const isMediaStream = url.pathname === '/api/media/stream';
       const isRawFile = url.pathname === '/api/file/raw';
       const isTokenMedia = isMediaStream || isRawFile;
@@ -334,6 +336,7 @@ export async function startServer(options = {}) {
   const cutDetectorService = new CutDetectorService(dataDir, { videoService });
   const editService = new EditService(dataDir);
   let cdpBridge = null;
+  const htmlPreviewService = new HtmlPreviewService();
   let imageBoardService = null;
   const pushNativeSync = (payload) => cdpBridge?.pushSync?.(payload);
   const ffmpegManager = new FfmpegManager({
@@ -422,6 +425,7 @@ export async function startServer(options = {}) {
         videoService,
         cutDetectorService,
         imageBoardService,
+        htmlPreviewService,
         ffmpegManager,
         editService,
         updateService,
@@ -489,6 +493,7 @@ export async function startServer(options = {}) {
       videoService,
       cutDetectorService,
       imageBoardService,
+      htmlPreviewService,
       ffmpegManager,
       editService,
       updateService,
@@ -514,7 +519,7 @@ export async function startServer(options = {}) {
     const server = await app.run();
     activePort = server.address().port;
     const getAuthorizedOrigins = () => cdpBridge?.getAuthorizedOrigins?.() || null;
-    attachCorsAndMediaMiddleware(server, videoService, () => activePort, getAuthorizedOrigins);
+    attachCorsAndMediaMiddleware(server, videoService, () => activePort, getAuthorizedOrigins, htmlPreviewService);
     try {
       cdpBridge?.start?.();
     } catch (err) {
@@ -530,6 +535,7 @@ export async function startServer(options = {}) {
       videoService,
       cutDetectorService,
       imageBoardService,
+      htmlPreviewService,
       ffmpegManager,
       updateService,
       conflictScanner,
@@ -561,6 +567,7 @@ export async function startServer(options = {}) {
     videoService,
     cutDetectorService,
     imageBoardService,
+    htmlPreviewService,
     ffmpegManager,
     editService,
     updateService,
@@ -591,6 +598,7 @@ export async function startServer(options = {}) {
     }
 
     const method = String(req.method || '').toUpperCase();
+    if ((method === 'GET' || method === 'HEAD') && url.pathname.startsWith('/api/html/mount/') && htmlPreviewService?.handleMount(req, res)) return;
     const isMediaStream = url.pathname === '/api/media/stream';
     const isRawFile = url.pathname === '/api/file/raw';
     const isTokenMedia = isMediaStream || isRawFile;
@@ -805,6 +813,7 @@ export async function startServer(options = {}) {
     videoService,
     cutDetectorService,
     imageBoardService,
+    htmlPreviewService,
     ffmpegManager,
     updateService,
     cdpBridge,

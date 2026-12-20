@@ -192,19 +192,19 @@
     { id: 'bg-grid', slash: '/grid', title: '背景：参考网格线', keywords: ['网格', '格线', '参考线', 'grid', 'bg', '背景'], icon: 'grid' },
     { id: 'bg-dots', slash: '/dots', title: '背景：点阵', keywords: ['点阵', '圆点', 'dots', 'bg', '背景'], icon: 'dots' },
     { id: 'bg-none', slash: '/none', title: '背景：纯色无网格', keywords: ['纯色', '无网格', '干净', 'none', 'bg', '背景'], icon: 'plain' },
-    { id: 'arrange', slash: '/arrange', title: '一键排齐全部图片', keywords: ['排齐', '整理', '排列', '瀑布流', 'arrange'], icon: 'arrange' },
+    { id: 'arrange', slash: '/arrange', title: '一键排齐全部卡片', keywords: ['排齐', '整理', '排列', '瀑布流', 'arrange'], icon: 'arrange' },
     { id: 'fit', slash: '/fit', title: '适应窗口（看全部）', keywords: ['适应', '全部', '总览', 'fit'], icon: 'fit', hint: '0' },
-    { id: 'actual', slash: '/1:1', title: '选中图按实际像素显示', keywords: ['实际像素', '原始尺寸', '100', '1:1', 'actual'], icon: 'actual', hint: '1' },
-    { id: 'align-h', slash: '/h', title: '选中图等高排成一行', keywords: ['等高', '一行', '横排', 'row', 'height'], icon: 'alignH' },
-    { id: 'align-w', slash: '/w', title: '选中图等宽排成一列', keywords: ['等宽', '一列', '竖排', 'col', 'width'], icon: 'alignW' },
+    { id: 'actual', slash: '/1:1', title: '选中卡片按实际像素显示', keywords: ['实际像素', '原始尺寸', '100', '1:1', 'actual'], icon: 'actual', hint: '1' },
+    { id: 'align-h', slash: '/h', title: '选中卡片等高排成一行', keywords: ['等高', '一行', '横排', 'row', 'height'], icon: 'alignH' },
+    { id: 'align-w', slash: '/w', title: '选中卡片等宽排成一列', keywords: ['等宽', '一列', '竖排', 'col', 'width'], icon: 'alignW' },
     { id: 'gray', slash: '/gray', title: '黑白明暗检查（开/关）', keywords: ['黑白', '灰度', '明暗', 'gray'], icon: 'contrast', hint: 'G' },
     { id: 'annot', slash: '/ai', title: '开关「圈选发 AI」', keywords: ['圈选', '批注', '标注', '发ai', 'annot'], icon: 'annot' },
-    { id: 'select-all', slash: '/all', title: '全选图片', keywords: ['全选', 'all'], icon: 'focus', hint: 'Ctrl+A' },
-    { id: 'remove', slash: '/rm', title: '从画板移出选中图（不删原文件）', keywords: ['移出', '移除', '删除', 'remove'], icon: 'remove', hint: 'Del' },
-    { id: 'lock', slash: '/lock', title: '锁定或解锁选中图', keywords: ['锁定', '解锁', 'lock'], icon: 'lock' },
-    { id: 'copy-paths', slash: '/copy', title: '复制选中图的路径', keywords: ['复制路径', '路径', 'copy'], icon: 'copy', hint: 'Ctrl+C' },
-    { id: 'siblings', slash: '/siblings', title: '载入同目录全部图片', keywords: ['同目录', '文件夹', 'siblings'], icon: 'folderPlus' },
-    { id: 'refresh', slash: '/refresh', title: '重新扫描并刷新图片', keywords: ['刷新', '重新扫描', 'refresh'], icon: 'refresh' },
+    { id: 'select-all', slash: '/all', title: '全选卡片', keywords: ['全选', 'all'], icon: 'focus', hint: 'Ctrl+A' },
+    { id: 'remove', slash: '/rm', title: '从画板移出选中卡片（不删原文件）', keywords: ['移出', '移除', '删除', 'remove'], icon: 'remove', hint: 'Del' },
+    { id: 'lock', slash: '/lock', title: '锁定或解锁选中卡片', keywords: ['锁定', '解锁', 'lock'], icon: 'lock' },
+    { id: 'copy-paths', slash: '/copy', title: '复制选中卡片的路径', keywords: ['复制路径', '路径', 'copy'], icon: 'copy', hint: 'Ctrl+C' },
+    { id: 'siblings', slash: '/siblings', title: '载入同目录全部文件', keywords: ['同目录', '文件夹', 'siblings'], icon: 'folderPlus' },
+    { id: 'refresh', slash: '/refresh', title: '重新扫描并刷新文件', keywords: ['刷新', '重新扫描', 'refresh'], icon: 'refresh' },
     { id: 'reset', slash: '/reset', title: '重置排版（清除保存的位置）', keywords: ['重置', '恢复默认', 'reset'], icon: 'reset' },
     { id: 'undo', slash: '/undo', title: '撤销上一步画板操作', keywords: ['撤销', 'undo'], icon: 'undo', hint: 'Ctrl+Z' },
     { id: 'help', slash: '/?', title: '快捷键一览', keywords: ['帮助', '快捷键', 'help', '?'], icon: 'help' },
@@ -478,7 +478,7 @@
     const cleanTitle = String(title || '').trim();
     const cleanSource = String(sourcePath || '').trim();
     const typeLabel =
-      sourceType === 'directory' ? '目录画板' : sourceType === 'markdown' ? '文档图片画板' : '图片画板';
+      sourceType === 'directory' ? '目录画板' : sourceType === 'markdown' ? '文档文件画板' : '文件画板';
     if (cleanSource || cleanTitle) {
       if (cleanTitle && cleanSource && cleanTitle !== cleanSource) {
         lines.push(`- 画板来源（${typeLabel}）：${cleanTitle}（\`${cleanSource}\`）`);
@@ -531,15 +531,15 @@
         const k = normPathKey(p);
         if (seenPaths.has(k)) continue;
         seenPaths.add(k);
-        resolvedOverlaps.push({ path: p, name });
+        resolvedOverlaps.push({ path: p, name, kind: ov?.itemKind || itemByKey.get(ov?.key)?.itemKind || (IMAGE_EXT_RE.test(p) ? "image" : "file") });
       }
 
       if (resolvedOverlaps.length === 1) {
-        lines.push(`- 涉及原图：\`${resolvedOverlaps[0].path}\``);
+        lines.push(`- 涉及文件（${resolvedOverlaps[0].kind}）：\`${resolvedOverlaps[0].path}\``);
       } else if (resolvedOverlaps.length > 1) {
-        lines.push(`- 涉及原图（共 ${resolvedOverlaps.length} 张）：`);
+        lines.push(`- 涉及文件（共 ${resolvedOverlaps.length} 项）：`);
         for (const ov of resolvedOverlaps) {
-          lines.push(`  - ${ov.name}：\`${ov.path}\``);
+          lines.push(`  - ${ov.name} [${ov.kind}]：\`${ov.path}\``);
         }
       }
 
@@ -1093,12 +1093,12 @@ void main() {
   // ── Board controller ───────────────────────────────────────────────────────
 
   const HELP_ROWS = Object.freeze([
-    ['Enter', '在光标处输入图片路径或指令'],
-    ['Ctrl+V', '把截图或复制的图片路径粘贴到光标处'],
+    ['Enter', '在光标处查找对话文件、输入路径或指令'],
+    ['Ctrl+V', '把截图或复制的文件路径粘贴到光标处'],
     ['拖入', '左侧对话的文件链接、资源管理器里的图片或文件夹，松手处就是落点'],
     ['滚轮', '以光标为中心缩放'],
     ['中键 / 空格+拖动', '平移画布（空白处左键拖动也可以）'],
-    ['Shift+拖动', '框选多张图片'],
+    ['Shift+拖动', '框选多张卡片'],
     ['Del', '从画板移出选中图（不删原文件）'],
     ['Ctrl+Z', '撤销上一步画板操作'],
     ['0 / F / 1', '适应窗口 / 聚焦选中 / 实际像素'],
@@ -1182,7 +1182,7 @@ void main() {
       sourcePath: String(opts.sourcePath || opts.initialData?.sourcePath || ''),
       parentDir: String(opts.initialData?.parentDir || ''),
       focusPath: String(opts.initialData?.focusPath || ''),
-      title: String(opts.initialData?.title || baseName(opts.sourcePath || '') || '图片画板'),
+      title: String(opts.initialData?.title || baseName(opts.sourcePath || '') || '文件画板'),
       items: [],
       layoutMap: {},
       maxZ: 0,
@@ -1200,6 +1200,7 @@ void main() {
       saveStatus: 'idle',
       layoutDirty: false,
       annotMode: false,
+      annotSendStatus: 'idle',
       annotTool: 'rect',
       annotColor: ANNOT_COLORS[0],
       draftShapes: [],
@@ -1267,6 +1268,10 @@ void main() {
         <div class="aw-bd-top-left">
           ${opts.onClose ? `<button type="button" class="aw-bd-btn aw-bd-btn-ghost aw-bd-back-btn" data-bd-act="close" title="关闭画板并返回原视图">${BOARD_ICONS.back}<span class="aw-bd-hide-xs">返回</span></button>` : ''}
           <span class="aw-bd-title" data-bd-role="title"></span>
+          <button type="button" class="aw-bd-btn aw-bd-filebar-btn" data-bd-act="free-board" title="切到自由文件画板">自由画板</button>
+          <button type="button" class="aw-bd-btn aw-bd-filebar-btn" data-bd-act="dir-filter" hidden>仅图片</button>
+          <button type="button" class="aw-bd-btn aw-bd-filebar-btn" data-bd-act="current-file" hidden>+ 放入当前文件</button>
+          <button type="button" class="aw-bd-btn aw-bd-filebar-btn" data-bd-act="search-files">+ 对话文件</button>
           <span class="aw-bd-count" data-bd-role="count">0 张</span>
           <button type="button" class="aw-bd-btn aw-bd-btn-accent aw-bd-siblings-btn" data-bd-act="load-siblings" hidden></button>
         </div>
@@ -1278,7 +1283,7 @@ void main() {
             ${bgBtn('grid', BOARD_ICONS.grid, '参考网格线')}
           </div>
           <button type="button" class="aw-bd-btn aw-bd-btn-ghost aw-bd-zoom-btn" data-bd-act="fit" title="适应窗口 (0)">100%</button>
-          <button type="button" class="aw-bd-btn aw-bd-arrange-btn" data-bd-act="arrange" title="按瀑布流一键排齐全部图片">${BOARD_ICONS.arrange}<span>排齐</span></button>
+          <button type="button" class="aw-bd-btn aw-bd-arrange-btn" data-bd-act="arrange" title="按瀑布流一键排齐全部卡片">${BOARD_ICONS.arrange}<span>排齐</span></button>
           <button type="button" class="aw-bd-btn aw-bd-annot-btn" data-bd-act="toggle-annot" title="在画板上圈选位置并发送给 AI">${BOARD_ICONS.annot}<span class="aw-bd-hide-xs">圈选发 AI</span><span class="aw-bd-pill-badge" data-bd-role="annot-badge" hidden>0</span></button>
           <button type="button" class="aw-bd-btn aw-bd-btn-icon aw-bd-more-btn" data-bd-act="more" title="更多操作" aria-label="更多操作">${BOARD_ICONS.more}</button>
         </div>
@@ -1293,11 +1298,11 @@ void main() {
         <canvas class="aw-bd-canvas" data-bd-role="canvas" aria-hidden="true"></canvas>
         <canvas class="aw-bd-overlay" data-bd-role="overlay" aria-hidden="true"></canvas>
         <svg class="aw-bd-annot-svg" data-bd-role="annot-svg" hidden></svg>
-        <button type="button" class="aw-bd-cmd-chip" data-bd-act="open-cmd" title="按 Enter 在光标处输入图片路径或指令">${BOARD_ICONS.enter}<span class="aw-bd-cmd-chip-text">路径 / 指令</span><kbd class="aw-bd-kbd">Enter</kbd></button>
+        <button type="button" class="aw-bd-cmd-chip" data-bd-act="open-cmd" title="按 Enter 在光标处查找对话文件、输入路径或指令">${BOARD_ICONS.enter}<span class="aw-bd-cmd-chip-text">路径 / 指令</span><kbd class="aw-bd-kbd">Enter</kbd></button>
         <div class="aw-bd-cmd" data-bd-role="cmd" role="dialog" aria-label="路径与指令" hidden>
           <div class="aw-bd-cmd-field">
             <span class="aw-bd-cmd-lead">${BOARD_ICONS.enter}</span>
-            <input type="text" class="aw-bd-cmd-input" data-bd-role="cmd-input" spellcheck="false" autocomplete="off" placeholder="粘贴图片或文件夹路径，或输入 / 查看指令" />
+            <input type="text" class="aw-bd-cmd-input" data-bd-role="cmd-input" spellcheck="false" autocomplete="off" placeholder="搜对话文件、粘贴路径，或输入 / 查看指令" />
           </div>
           <div class="aw-bd-cmd-list" data-bd-role="cmd-list" role="listbox"></div>
           <div class="aw-bd-cmd-foot">↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭</div>
@@ -1329,6 +1334,7 @@ void main() {
             <button type="button" class="aw-bd-btn aw-bd-btn-sm aw-bd-btn-primary" data-bd-act="send-ai">${BOARD_ICONS.send}<span data-bd-role="send-label">发给 AI</span></button>
           </div>
         </div>
+        <p class="aw-bd-annot-send-status" data-bd-role="annot-send-status" role="status" hidden></p>
         <div class="aw-bd-annot-list-wrap" data-bd-role="annot-list-wrap" hidden></div>
       </div>
     `;
@@ -1363,6 +1369,8 @@ void main() {
       clearDraftBtn: root.querySelector('[data-bd-act="clear-draft"]'),
       sendBtn: root.querySelector('[data-bd-act="send-ai"]'),
       sendLabel: root.querySelector('[data-bd-role="send-label"]'),
+      sendStatus: root.querySelector('[data-bd-role="annot-send-status"]'),
+      addPendingBtn: root.querySelector('[data-bd-act="add-pending"]'),
       annotListWrap: root.querySelector('[data-bd-role="annot-list-wrap"]'),
     };
 
@@ -1408,6 +1416,71 @@ void main() {
 
     function getSentAnnotations() {
       return state.annotations.filter((a) => a && a.status === 'sent');
+    }
+
+    const kindOf = (item) => item?.itemKind || (item?.isDirectory ? 'directory' : IMAGE_EXT_RE.test(item?.path || '') ? 'image' : 'file');
+    const previewInfo = new Map();
+    async function getPreview(item) {
+      const key = item.key, cached = previewInfo.get(key);
+      if (cached) return cached;
+      const next = Promise.resolve().then(() => opts.onCardPreview?.(item.path,{isDirectory: !!item.isDirectory})).then(r => r?.ok === false ? {summary:r.error || '暂时没有预览'} : r || {}).catch(() => ({summary:'暂时没有预览'}));
+      if (previewInfo.size >= 80) previewInfo.delete(previewInfo.keys().next().value);
+      previewInfo.set(key,next);
+      return next;
+    }
+
+    // Paint once per load, not once per frame. The output goes through the ordinary
+    // mipmapped texture pool, its memory budget, the 2D fallback and composition.
+    async function paintFileCard(item) {
+      const p = await getPreview(item), kind = kindOf(item);
+      const labels = {html:'网页',audio:'音频',video:'视频',markdown:'文稿',code:'代码',directory:'文件夹',pdf:'PDF',rich_doc:'文档',model3d:'三维模型',adobe:'设计文件',font:'字体',archive:'压缩包',file:'文件'};
+      const accent = ({audio:'#98c9b2',html:'#dca987',video:'#b0bad4',code:'#9fbed0',directory:'#d4bb84'})[kind] || '#bfc8ba';
+      const c = doc.createElement('canvas'); c.width=1024;c.height=640;
+      const g=c.getContext('2d'); if(!g) throw Error('无法绘制文件卡片');
+      g.scale(2,2);
+      function line(t,x,y,px,color,max=462,weight='400',family='system-ui, sans-serif'){
+        g.font=weight+' '+px+'px '+family;g.fillStyle=color;
+        let s=String(t??'').replace(/[\r\n\t]+/g,' ').slice(0,300);
+        if(g.measureText(s).width>max) {
+          let lo=0,hi=s.length;
+          while(lo<hi){const mid=Math.ceil((lo+hi)/2); if(g.measureText(s.slice(0,mid)+'…').width<=max)lo=mid;else hi=mid-1;}
+          s=s.slice(0,lo)+'…';
+        }
+        g.fillText(s,x,y);
+      }
+      const name=item.name||baseName(item.path);
+      const duration=Number(p.duration)||0;
+      const time=duration ? Math.floor(duration/60)+':'+String(Math.floor(duration%60)).padStart(2,'0') : '';
+      g.fillStyle='#20252a';g.fillRect(0,0,512,320);
+      g.fillStyle=accent;g.fillRect(0,0,512,3);
+      line(labels[kind]||'文件',22,32,15,accent,200,'600');
+      const format=String(p.language||p.badge||name.split('.').pop()||'').toUpperCase().slice(0,24);
+      g.textAlign='right';line(format,490,32,12,'#bdc7c9',180,'600');g.textAlign='left';
+      g.fillStyle='#171c21';g.fillRect(16,48,480,183);
+      g.save();g.beginPath();g.rect(16,48,480,183);g.clip();
+      if ((kind==='video'||kind==='adobe'||kind==='pdf'||kind==='rich_doc'||kind==='model3d') && /^data:image\/(?:png|webp|jpe?g);base64,/i.test(p.dataUrl||'')){
+        try{const im=await loadImageElement(p.dataUrl,false);const sc=Math.min(480/im.naturalWidth,183/im.naturalHeight);g.drawImage(im,256-im.naturalWidth*sc/2,139.5-im.naturalHeight*sc/2,im.naturalWidth*sc,im.naturalHeight*sc);}catch{}
+        if(kind==='video'){g.fillStyle='#151a20cf';g.fillRect(24,192,82,28);line('▶  '+time,33,212,15,'#fff',66);}
+      }else if(kind==='audio' && p.peaks?.length){
+        const peaks=p.peaks, n=Math.min(120,peaks.length);
+        g.fillStyle=accent;for(let i=0;i<n;i++){const h=1+Math.min(1,Math.abs(Number(peaks[Math.floor(i*peaks.length/n)])||0))*118;g.fillRect(28+i*456/n,141-h/2,Math.max(1,456/n-1),h);}
+      }else if(kind==='html'){
+        g.fillStyle='#333b40';g.fillRect(16,48,480,26);for(let i=0;i<3;i++){g.beginPath();g.fillStyle=i===0?accent:'#839196';g.arc(30+i*12,61,3,0,7);g.fill();}
+        line(p.title||name,31,129,28,'#edf1ef',451,'600');line(p.summary||name,31,168,15,'#b7c4c6',451);
+      }else if(kind==='directory' || p.lines?.length || p.headings?.length){
+        const list=kind==='directory'?(p.entries||[]).map(e=>(e.isDirectory?'▸  ':'   ')+e.name):(p.lines?.length?p.lines:p.headings);
+        const numbered=kind==='code'||kind==='markdown'||kind==='file';
+        list.slice(0,7).forEach((t,i)=>{if(numbered)line(i+1,26,71+i*22,13,'#839297',28);line(t,numbered?59:30,71+i*22,15,'#dbe1e0',numbered?426:450,'400',kind==='code'?'ui-monospace, monospace':undefined);});
+      }else{
+        line(kind==='font'?'Aa  字样':format||labels[kind]||'文件',30,147,46,accent,450,'500');
+        line(p.summary||labels[kind]||'本地文件',32,192,16,'#bfcccd');
+      }
+      g.restore();line(name,20,270,23,'#f3f3ee',469,'600');
+      const sumStr=String(p.summary||'');
+      const lineStat=p.lineCount&&!/\d+\s*行/.test(sumStr)?p.lineCount+' 行':'';
+      const stats=[time,p.channels?p.channels+' 声道':'',p.sampleRate?p.sampleRate+' Hz':'',p.width&&p.height?p.width+' × '+p.height:'',lineStat,kind==='directory'?(p.fileCount??0)+' 个文件 · '+(p.dirCount??0)+' 个文件夹':'',sumStr].filter(Boolean).join(' · ');
+      line(stats||p.title||labels[kind]||'本地文件',21,302,15,'#b3bfbe',469);
+      return {source:c,w:c.width,h:c.height,naturalW:c.width,naturalH:c.height,kind:'card'};
     }
 
     function getItemRawUrl(item, bustCache = false) {
@@ -1500,6 +1573,7 @@ void main() {
       animating = stepItemAnims(now) || animating;
       if (state.pendingDrop) animating = true;
       drawScene(now);
+      syncCardLayers(now);
       if (animating) requestRender();
     }
 
@@ -2136,6 +2210,7 @@ void main() {
     }
 
     async function decodeItemFull(item) {
+      if (kindOf(item) !== 'image') return paintFileCard(item);
       const url = getItemRawUrl(item);
       const attempts = [];
       if (url) attempts.push({ url, cors: true, kind: 'raw' });
@@ -2282,7 +2357,7 @@ void main() {
         if (ent.full !== 'none') continue;
         const needPx = Math.max(d.w, d.h) * dpr;
         const thumbEdge = ent.thumbEdge || SERVER_THUMB_PX;
-        if (direct || ent.thumb === 'error' || needPx > thumbEdge * 1.08) {
+        if (kindOf(item) !== 'image' || direct || ent.thumb === 'error' || needPx > thumbEdge * 1.08) {
           enqueueLoad(item, 'full', 1e6 + needPx);
         } else if (ent.thumb === 'none') {
           enqueueLoad(item, 'thumb', 5e5 + needPx);
@@ -2316,6 +2391,7 @@ void main() {
     }
 
     function reloadItemTexture(key) {
+      previewInfo.delete(key);
       const item = itemIndex.get(key);
       if (!item || !renderer) return;
       renderer.release(key);
@@ -2371,10 +2447,14 @@ void main() {
 
     function syncTopbarUi() {
       if (els.title) {
-        els.title.textContent = state.title || baseName(state.sourcePath) || '图片画板';
+        els.title.textContent = state.title || baseName(state.sourcePath) || '文件画板';
         els.title.title = state.sourcePath || state.title || '';
       }
-      if (els.count) els.count.textContent = `${state.items.length} 张`;
+      if (els.count) els.count.textContent = state.items.length+' 项';
+      const fileActions=fileBarActions();
+      for(const [id,entry] of Object.entries(fileActions)){
+        const b=root.querySelector('[data-bd-act="'+id+'"]');if(b){b.hidden=!entry.show;b.textContent=entry.label;}
+      }
       root.setAttribute('data-bd-items', String(state.items.length));
       if (els.siblingsBtn) {
         const showSib = state.sourceType === 'image' && state.siblingCount >= 2;
@@ -2425,7 +2505,7 @@ void main() {
         els.stateLayer.innerHTML = `
           <div class="aw-bd-state-card">
             <div class="aw-bd-skeleton-grid"><div class="aw-bd-skeleton-box"></div><div class="aw-bd-skeleton-box"></div><div class="aw-bd-skeleton-box"></div></div>
-            <div class="aw-bd-state-title">正在载入画板图片...</div>
+            <div class="aw-bd-state-title">正在打开画板…</div>
           </div>`;
         return;
       }
@@ -2434,7 +2514,7 @@ void main() {
         els.stateLayer.setAttribute('data-kind', 'error');
         els.stateLayer.innerHTML = `
           <div class="aw-bd-state-card">
-            <div class="aw-bd-state-title">载入图片画板失败</div>
+            <div class="aw-bd-state-title">载入文件画板失败</div>
             <div class="aw-bd-state-desc">${esc(state.error)}</div>
             <button type="button" class="aw-bd-state-btn is-primary" data-bd-state-act="retry">重试</button>
           </div>`;
@@ -2445,12 +2525,12 @@ void main() {
         els.stateLayer.setAttribute('data-kind', 'empty');
         els.stateLayer.innerHTML = `
           <div class="aw-bd-state-card is-drop">
-            <div class="aw-bd-drop-art">${BOARD_ICONS.image}</div>
-            <div class="aw-bd-state-title">把图片拖到这里</div>
-            <div class="aw-bd-state-desc">可以从左侧对话的文件链接、资源管理器直接拖入，或按 Ctrl+V 粘贴截图。</div>
+            <div class="aw-bd-drop-art">${BOARD_ICONS.arrange}</div>
+            <div class="aw-bd-state-title">把文件拖到这里</div>
+            <div class="aw-bd-state-desc">从左侧对话或系统文件夹拖入文件。也可以按 Enter 查找对话文件，或直接粘贴路径。</div>
             <div class="aw-bd-state-actions">
-              <button type="button" class="aw-bd-state-btn is-primary" data-bd-state-act="cmd">${BOARD_ICONS.enter}<span>输入路径</span></button>
-              <button type="button" class="aw-bd-state-btn" data-bd-state-act="retry">${BOARD_ICONS.refresh}<span>刷新图片</span></button>
+              <button type="button" class="aw-bd-state-btn is-primary" data-bd-state-act="cmd">${BOARD_ICONS.enter}<span>找文件 / 输入路径</span></button>
+              <button type="button" class="aw-bd-state-btn" data-bd-state-act="retry">${BOARD_ICONS.refresh}<span>刷新文件</span></button>
             </div>
           </div>`;
         return;
@@ -2512,7 +2592,7 @@ void main() {
           zoom: Math.round(target.zoom * 10000) / 10000,
         },
         items: itemsOut,
-        extraItems: state.extraItems.map((e) => ({ path: e.path, label: e.label || '', addedAt: e.addedAt || 0 })),
+        extraItems: state.extraItems.map((e) => ({ path: e.path, label: e.label || '', addedAt: e.addedAt || 0, itemKind:e.itemKind, isDirectory:!!e.isDirectory })),
         removedKeys: state.removedKeys.slice(),
         prefs: { bgStyle: state.bgStyle },
       };
@@ -2794,7 +2874,7 @@ void main() {
     function alignSelected(mode) {
       const keys = Array.from(state.selectedKeys).filter((k) => state.layoutMap[k] && !state.layoutMap[k].locked);
       if (keys.length < 2) {
-        notify('请先选中至少两张图片（Shift+点击，或 Shift+拖动框选）');
+        notify('请先选中至少两张卡片（Shift+点击，或 Shift+拖动框选）');
         return false;
       }
       pushBoardUndo();
@@ -2863,7 +2943,7 @@ void main() {
       const text = paths.join('\n');
       try {
         if (win.navigator?.clipboard?.writeText) await win.navigator.clipboard.writeText(text);
-        notify(`已复制 ${paths.length} 个图片路径`);
+        notify(`已复制 ${paths.length} 个文件路径`);
         return true;
       } catch {
         notify('复制失败，请在右键菜单中重试');
@@ -2942,7 +3022,7 @@ void main() {
         const ri = state.removedKeys.indexOf(it.key);
         if (ri >= 0) state.removedKeys.splice(ri, 1);
         if (!state.baseKeys.has(it.key) && !state.extraItems.some((e) => normPathKey(e.path) === normPathKey(it.path))) {
-          state.extraItems.push({ path: it.path, label: it.name || baseName(it.path), addedAt: Date.now() });
+          state.extraItems.push({ path: it.path, label: it.name || baseName(it.path), addedAt: Date.now(), itemKind:kindOf(it), isDirectory:!!it.isDirectory });
         }
       }
       rebuildItemIndex();
@@ -3019,6 +3099,10 @@ void main() {
     }
 
     async function blobToImportDataUrl(blob) {
+      if(blob.size>maxImportBytes)throw Error('文件超过导入大小上限');
+      if(!/^image\/(?:png|jpe?g|webp|gif|bmp)$/i.test(blob.type||'')){
+        return readBlobAsDataUrl(blob);
+      }
       const dataUrl = await readBlobAsDataUrl(blob);
       const supported = /^data:image\/(png|jpe?g|webp|gif|bmp);base64,/i.test(dataUrl);
       if (supported && dataUrl.length * 0.75 <= maxImportBytes) return dataUrl;
@@ -3059,7 +3143,7 @@ void main() {
         if (!batch.length) break;
         for (const e of batch) {
           if (out.length >= limit) break;
-          if (e.isFile && IMAGE_EXT_RE.test(e.name || '')) {
+          if (e.isFile) {
             const f = await new Promise((res) => e.file(res, () => res(null)));
             if (f) out.push(f);
           }
@@ -3081,6 +3165,7 @@ void main() {
 
     async function ingest(payload = {}, worldAt = null) {
       const at = worldAt || worldAtStageCenter();
+      const sourceWhenDropped=state.sourcePath;
       const paths = Array.from(
         new Set((payload.paths || []).map((p) => String(p || '').trim()).filter(Boolean))
       ).slice(0, 60);
@@ -3092,7 +3177,7 @@ void main() {
         notify(
           payload.remoteCount
             ? '暂不支持直接拖入网页外链图片，请先保存到本地再拖入'
-            : '没有识别到可添加的图片或路径'
+            : '没有识别到可添加的文件或路径'
         );
         return { ok: false, added: 0, errors: [] };
       }
@@ -3103,11 +3188,11 @@ void main() {
       try {
         await mapLimit(paths, 4, async (p) => {
           if (typeof opts.onResolveItem !== 'function') {
-            errors.push('当前环境不支持按路径添加图片');
+            errors.push('当前环境不支持按路径添加文件');
             return;
           }
           try {
-            const res = await opts.onResolveItem(p);
+            const res = await opts.onResolveItem(p,{asFolderCard:payload.asFolderCard===true});
             if (res?.ok && Array.isArray(res.items) && res.items.length) got.push(...res.items);
             else errors.push(res?.error || `无法添加：${baseName(parsePathInput(p)) || p}`);
           } catch (e) {
@@ -3118,7 +3203,7 @@ void main() {
         for (const entry of dirEntries) blobs.push(...(await readDirectoryEntryFiles(entry)));
         const importOne = async (blob, name) => {
           if (typeof opts.onImportDrop !== 'function') {
-            errors.push('当前环境不支持导入拖入的图片');
+            errors.push('当前环境不支持导入拖入的文件');
             return;
           }
           try {
@@ -3131,11 +3216,6 @@ void main() {
           }
         };
         for (const f of blobs.slice(0, 40)) {
-          const isImg = /^image\//i.test(f.type || '') || IMAGE_EXT_RE.test(f.name || '');
-          if (!isImg) {
-            errors.push(`${f.name || '文件'} 不是图片`);
-            continue;
-          }
           await importOne(f, f.name || 'paste.png');
         }
         for (const du of dataUrls) await importOne(du, 'drop.png');
@@ -3143,9 +3223,10 @@ void main() {
         state.pendingDrop = null;
         requestRender();
       }
+      if(state.destroyed||state.sourcePath!==sourceWhenDropped)return {ok:false,added:0,errors:['画板已切换']};
       const added = got.length ? addItemsAt(got, at) : 0;
-      if (added && errors.length) notify(`已添加 ${added} 张 · ${errors.length} 项未添加：${errors[0]}`);
-      else if (added) notify(added === 1 ? '已添加 1 张图片到画板' : `已添加 ${added} 张图片到画板`);
+      if (added && errors.length) notify(`已添加 ${added} 项 · ${errors.length} 项未添加：${errors[0]}`);
+      else if (added) notify(added === 1 ? '已添加 1 项到画板' : `已添加 ${added} 项到画板`);
       else if (errors.length) notify(errors[0]);
       return { ok: added > 0, added, errors };
     }
@@ -3263,7 +3344,7 @@ void main() {
     function applyResolvedData(res, { focusTarget = '', preserveViewport = false } = {}) {
       state.loading = false;
       if (!res || !res.ok) {
-        state.error = res?.error || '未能载入图片画板数据';
+        state.error = res?.error || '未能载入文件画板';
         state.items = [];
         state.layoutMap = {};
         rebuildItemIndex();
@@ -3276,11 +3357,12 @@ void main() {
       }
 
       state.error = '';
+      if(typeof res.includeAllFiles==='boolean')includeAllFiles=res.includeAllFiles;
       state.sourceType = String(res.sourceType || state.sourceType || 'directory');
       state.sourcePath = String(res.sourcePath || state.sourcePath || '');
       state.parentDir = String(res.parentDir || '');
       state.focusPath = String(focusTarget || res.focusPath || '');
-      state.title = String(res.title || baseName(state.sourcePath) || '图片画板');
+      state.title = String(res.title || baseName(state.sourcePath) || '文件画板');
       state.items = Array.isArray(res.items) ? res.items.filter((x) => x && x.key).map((x) => ({ ...x })) : [];
       state.siblingCount = Number(res.siblingCount || state.items.length || 0);
       state.totalImages = Number(res.totalImages || state.items.length || 0);
@@ -3299,7 +3381,7 @@ void main() {
       state.extraItems = Array.isArray(layout?.extraItems)
         ? layout.extraItems
             .filter((e) => e && (typeof e === 'string' || e.path))
-            .map((e) => (typeof e === 'string' ? { path: e, label: '', addedAt: 0 } : { path: String(e.path), label: String(e.label || ''), addedAt: Number(e.addedAt) || 0 }))
+            .map((e) => (typeof e === 'string' ? { path: e, label: '', addedAt: 0 } : { path: String(e.path), label: String(e.label || ''), addedAt: Number(e.addedAt) || 0, itemKind:e.itemKind, isDirectory:!!e.isDirectory }))
         : [];
       state.removedKeys = Array.isArray(layout?.removedKeys) ? layout.removedKeys.map(String) : [];
       state.baseKeys = new Set(state.items.filter((it) => !it.isExternal && !it.isImportedDrop).map((it) => it.key));
@@ -3359,6 +3441,7 @@ void main() {
           path: state.sourcePath || opts.sourcePath || '',
           sourceType: state.sourceType || opts.sourceType || 'auto',
           includeSiblings: Boolean(includeSiblings),
+          includeAllFiles,
           forceRefresh: true,
         });
         if (state.destroyed || seq !== resolveSeq) return false;
@@ -3366,7 +3449,7 @@ void main() {
       } catch (err) {
         if (state.destroyed || seq !== resolveSeq) return false;
         state.loading = false;
-        state.error = err?.message || '请求图片画板失败';
+        state.error = err?.message || '请求文件画板失败';
         renderStageStateOverlay();
         return false;
       }
@@ -3465,6 +3548,8 @@ void main() {
       const ent = texState.get(key);
       const multi = state.selectedKeys.size > 1 && state.selectedKeys.has(key);
       const menuItems = [
+        { id:'quick-look',label:'板内预览',hint:'Space',icon:BOARD_ICONS.focus,onSelect:()=>void openQuickLook(key) },
+        ...(kindOf(item)==='html'?[{id:'live-card',label:'板内实时网页',icon:BOARD_ICONS.openFile,onSelect:()=>void toggleLiveCard(key)}]:[]),
         { id: 'open-file', label: '打开原文件', icon: BOARD_ICONS.openFile, onSelect: () => opts.onOpenFile?.(item.path) },
         { id: 'reveal', label: '在资源管理器中显示', icon: BOARD_ICONS.folder, onSelect: () => opts.onRevealPath?.(item.path) },
         { id: 'copy-path', label: multi ? `复制 ${state.selectedKeys.size} 个路径` : '复制路径', icon: BOARD_ICONS.copy, onSelect: () => void copySelectedPaths() },
@@ -3503,6 +3588,28 @@ void main() {
       );
     }
 
+    function currentFile(){return String(opts.getCurrentFilePath?.()||opts.currentFilePath||'');}
+    function fileBarActions(){const file=currentFile();return {
+      'free-board':{label:'自由画板',show:state.sourceType!=='board'&&!!opts.onResolveBoard,go:()=>void changeSource('board','')},
+      'dir-filter':{label:includeAllFiles?'全部文件':'仅图片',show:state.sourceType==='directory',go:()=>void changeSource('directory',state.sourcePath,!includeAllFiles)},
+      'current-file':{label:'+ 放入当前文件',show:!!file&&!findItem(file),go:()=>void ingest({paths:[file]},worldAtStageCenter())},
+      'search-files':{label:'+ 对话文件',show:!!opts.onSearchConversationFiles,go:()=>openCommandPalette({center:true,search:true})}
+    };}
+    async function changeSource(type,path,all=false){
+      if(!opts.onResolveBoard)return false;
+      if (state.annotSendStatus === 'sending' || commitInFlight) {notify('请等这次批注处理结束后再切换画板');return false;}
+      if(state.layoutDirty && !await flushSave()){notify('上次排版还未保存，暂未切换画板');return false;}
+      const seq=++resolveSeq;
+      try{
+        const r=await opts.onResolveBoard({path,sourceType:type,includeAllFiles:!!all});
+        if(state.destroyed||seq!==resolveSeq)return false;
+        if(!r?.ok){notify(r?.error||'未能打开画板');return false;}
+        draftBySource.set(state.sourcePath,{annotations:state.annotations,draftShapes:state.draftShapes,nextAnnotSeq:state.nextAnnotSeq,undoStack:state.undoStack,redoStack:state.redoStack});
+        Object.assign(state,draftBySource.get(r.sourcePath)||{annotations:[],draftShapes:[],undoStack:[],redoStack:[],nextAnnotSeq:1});
+        state.activeDraftShape=null;state.annotSendStatus='idle';closeLive();closeQuickLook(false);includeAllFiles=!!all;
+        applyResolvedData(r);syncAnnotTrayUi();renderAnnotSvgOverlay();return true;
+      }catch(e){notify(e?.message||'未能打开画板');return false;}
+    }
     function openOverflowMenu(anchorEl) {
       if (activeFloatingAnchor === anchorEl) {
         closeFloatingMenu();
@@ -3510,12 +3617,13 @@ void main() {
       }
       const r = anchorEl.getBoundingClientRect();
       const items = [
+        ...Object.entries(fileBarActions()).filter(([,v])=>v.show).map(([id,v])=>({id,label:v.label,icon:BOARD_ICONS.folder,onSelect:v.go})),
         { id: 'cmd', label: '输入路径或指令', icon: BOARD_ICONS.enter, hint: 'Enter', onSelect: () => openCommandPalette({ center: true }) },
         { id: 'arrange', label: '一键排齐', icon: BOARD_ICONS.arrange, onSelect: () => autoArrange() },
         { id: 'fit', label: '适应窗口', icon: BOARD_ICONS.fit, hint: '0', onSelect: () => fitAll({ save: true, animate: true }) },
         ...bgMenuItems(),
         { id: 'reset', label: '重置排版', icon: BOARD_ICONS.reset, dividerBefore: true, onSelect: () => void resetLayout() },
-        { id: 'refresh', label: '刷新图片', icon: BOARD_ICONS.refresh, onSelect: () => void refreshBoard() },
+        { id: 'refresh', label: '刷新文件', icon: BOARD_ICONS.refresh, onSelect: () => void refreshBoard() },
         { id: 'help', label: '快捷键一览', icon: BOARD_ICONS.help, dividerBefore: true, onSelect: () => openCommandPalette({ help: true, center: true }) },
       ];
       openFloatingMenu(items, r.right - 230, r.bottom + 6, anchorEl);
@@ -3562,6 +3670,21 @@ void main() {
       positionCommandPalette();
     }
 
+    let searchToken=0, searchRows=[], searchFor=null, searching=false;
+    function scheduleFileSearch(){
+      const q=els.cmdInput?.value.trim()||'';searchRows=[];searchFor=null;searching=false;clearTimeout(searchTimer);
+      const seq=++searchToken;
+      if(!opts.onSearchConversationFiles || (!q&&!state.cmd.search) || state.cmd.helpMode || q.startsWith('/') || splitPathList(q).length)return;
+      searching=true;
+      searchTimer=setTimeout(async()=>{
+        try{
+          const r=await opts.onSearchConversationFiles(q);if(seq!==searchToken||!state.cmd.open||state.destroyed)return;
+          const rows=Array.isArray(r)?r:r?.items||r?.files||r?.results||[];
+          searchRows=rows.slice(0,24).map(v=>{const p=typeof v==='string'?v:v.path||v.filePath;return p?{kind:'paths',paths:[p],title:v.name||baseName(p),sub:p,icon:'openFile',hint:'放入画板'}:null;}).filter(Boolean);
+        }catch{if(seq!==searchToken)return;searchRows=[];}
+        if(seq===searchToken && state.cmd.open && !state.destroyed){searching=false;searchFor=q;renderCommandRows();positionCommandPalette();}
+      },140);
+    }
     function renderCommandRows() {
       const raw = els.cmdInput?.value || '';
       let rows = [];
@@ -3571,15 +3694,16 @@ void main() {
         const paths = splitPathList(raw);
         if (paths.length === 1) {
           const clean = parsePathInput(paths[0]);
-          const isDirLike = !IMAGE_EXT_RE.test(clean);
+          const isDirLike = !/\.[a-z\d]{1,12}$/i.test(clean);
           rows = [{
             kind: 'paths',
             paths,
             icon: isDirLike ? 'folder' : 'image',
-            title: isDirLike ? `把文件夹里的图片放到这里：${baseName(clean)}` : `放到这里：${baseName(clean)}`,
+            title: `放到这里：${baseName(clean)}`,
             sub: clean,
             hint: 'Enter',
           }];
+          if(isDirLike)rows.push({kind:'folder-paths',paths,icon:'folder',title:'作为文件夹卡片放入',sub:clean,hint:'↵'});
         } else if (paths.length > 1) {
           rows = [{
             kind: 'paths',
@@ -3599,7 +3723,11 @@ void main() {
             slash: c.slash,
             on: isCommandActive(c.id),
           }));
-          if (!rows.length && raw.trim()) {
+          if (opts.onSearchConversationFiles && !raw.trim().startsWith('/') && (raw.trim() || state.cmd.search)) {
+            if(state.cmd.search || !raw.trim())rows=[];
+            if(searchFor===raw.trim()) rows=searchRows.concat(rows);
+            if(!rows.length)rows=[{kind:'help',icon:'folder',title:searching?'正在查找对话文件…':'没有找到匹配的对话文件',hint:''}];
+          } else if (!rows.length && raw.trim()) {
             rows = [{ kind: 'paths', paths: [raw.trim()], icon: 'image', title: '按路径添加', sub: raw.trim(), hint: 'Enter' }];
           }
         }
@@ -3608,7 +3736,7 @@ void main() {
       state.cmd.active = clamp(state.cmd.active, 0, Math.max(0, rows.length - 1));
       if (!els.cmdList) return;
       if (!rows.length) {
-        els.cmdList.innerHTML = '<div class="aw-bd-cmd-empty">没有匹配的指令，可直接粘贴图片路径</div>';
+        els.cmdList.innerHTML = '<div class="aw-bd-cmd-empty">没有匹配的指令，可直接粘贴文件路径</div>';
         return;
       }
       els.cmdList.innerHTML = rows
@@ -3626,7 +3754,7 @@ void main() {
       try { activeEl?.scrollIntoView?.({ block: 'nearest' }); } catch {}
     }
 
-    function openCommandPalette({ prefill = '', clientX, clientY, help = false, center = false } = {}) {
+    function openCommandPalette({ prefill = '', clientX, clientY, help = false, center = false, search = false } = {}) {
       if (state.destroyed || !els.cmd) return false;
       closeFloatingMenu();
       const r = getStageRect();
@@ -3656,6 +3784,7 @@ void main() {
       els.cmd.hidden = false;
       root.setAttribute('data-bd-cmd', '1');
       els.cmdInput.value = prefill;
+      state.cmd.search=search;scheduleFileSearch();
       renderCommandRows();
       positionCommandPalette();
       try {
@@ -3694,9 +3823,9 @@ void main() {
         runCommand(row.id);
         return;
       }
-      if (row.kind === 'paths') {
+      if (row.kind === 'paths' || row.kind === 'folder-paths') {
         closeCommandPalette();
-        void ingest({ paths: row.paths }, at);
+        void ingest({ paths: row.paths, asFolderCard: row.kind === 'folder-paths' }, at);
       }
     }
 
@@ -3759,7 +3888,7 @@ void main() {
     els.cmdInput?.addEventListener('input', () => {
       state.cmd.active = 0;
       state.cmd.helpMode = false;
-      renderCommandRows();
+      scheduleFileSearch();renderCommandRows();
       positionCommandPalette();
     });
 
@@ -3992,7 +4121,7 @@ void main() {
             touchedNames.push(it.name || baseName(it.path));
             if (!seen.has(it.key)) {
               seen.add(it.key);
-              overlaps.push({ key: it.key, path: it.path, name: it.name || baseName(it.path) });
+              overlaps.push({ key: it.key, path: it.path, itemKind:kindOf(it), name: it.name || baseName(it.path) });
             }
           }
         }
@@ -4002,7 +4131,7 @@ void main() {
         for (const it of state.items) {
           if (state.selectedKeys.has(it.key) && !seen.has(it.key)) {
             seen.add(it.key);
-            overlaps.push({ key: it.key, path: it.path, name: it.name || baseName(it.path) });
+            overlaps.push({ key: it.key, path: it.path, itemKind:kindOf(it), name: it.name || baseName(it.path) });
           }
         }
       }
@@ -4067,6 +4196,7 @@ void main() {
           continue;
         }
         const item = itemIndex.get(t.key);
+        if(item && kindOf(item)!=='image'){map[t.key]=(await paintFileCard(item)).source; continue;}
         const url = item ? getItemRawUrl(item) : '';
         if (url) {
           try {
@@ -4084,8 +4214,20 @@ void main() {
       return map;
     }
 
+    let commitInFlight = false;
     async function commitDraftToPending(noteOverride = null) {
-      const noteText = String(noteOverride !== null ? noteOverride : els.noteInput?.value || '').trim();
+      if(commitInFlight || state.destroyed)return null;
+      commitInFlight=true;
+      syncSendUi();
+      try{return await bakeDraft(noteOverride);}
+      finally{commitInFlight=false;syncSendUi();}
+    }
+
+    async function bakeDraft(noteOverride) {
+      const rawNote = els.noteInput?.value || '';
+      const noteText = String(noteOverride !== null ? noteOverride : rawNote).trim();
+      const sourcePath = state.sourcePath;
+      const committedShapes = new Set(state.draftShapes);
       if (!state.draftShapes.length && !noteText) {
         notify('请先在画板上圈选位置或输入说明');
         return null;
@@ -4151,6 +4293,7 @@ void main() {
         }
       }
 
+      if(state.destroyed || state.sourcePath!==sourcePath)return null;
       const entry = {
         id: `bd_ann_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         seq,
@@ -4165,8 +4308,8 @@ void main() {
       };
       state.annotations.push(entry);
       state.nextAnnotSeq += 1;
-      state.draftShapes = [];
-      if (els.noteInput && noteOverride === null) els.noteInput.value = '';
+      state.draftShapes = state.draftShapes.filter(sh=>!committedShapes.has(sh));
+      if (els.noteInput && noteOverride === null && els.noteInput.value === rawNote) els.noteInput.value = '';
       pushAnnotUndo(beforeSnap);
       renderAnnotSvgOverlay();
       syncTopbarUi();
@@ -4175,52 +4318,61 @@ void main() {
     }
 
     async function sendPendingToAi() {
+      if (state.destroyed || commitInFlight || state.annotSendStatus === 'sending') return {ok:false,count:0};
       const draftNote = String(els.noteInput?.value || '').trim();
-      if (state.draftShapes.length || draftNote) {
-        await commitDraftToPending();
-      }
-      const pending = getPendingAnnotations();
-      if (!pending.length) {
+      if (!draftNote && !state.draftShapes.length && !getPendingAnnotations().length) {
         notify('暂无待发送的画板批注');
-        return { ok: false, count: 0 };
+        return {ok:false,count:0};
       }
-
-      const promptText = buildBoardAnnotationPrompt({
-        title: state.title,
-        sourcePath: state.sourcePath,
-        sourceType: state.sourceType,
-        items: state.items,
-        annotations: pending,
-      });
-      const capturePaths = pending.map((a) => a.capturePath).filter(Boolean);
-
-      if (typeof opts.onSendToAi === 'function') {
-        await opts.onSendToAi(promptText, {
-          kind: 'image_board',
-          itemCount: pending.length,
-          count: pending.length,
-          capturePaths,
+      state.annotSendStatus = 'sending';
+      syncSendUi();
+      try {
+        if (state.draftShapes.length || draftNote) await commitDraftToPending();
+        if (state.destroyed) return {ok:false,count:0};
+        const pending = getPendingAnnotations();
+        if (!pending.length) return {ok:false,count:0};
+        const promptText = buildBoardAnnotationPrompt({
+          title: state.title,
+          sourcePath: state.sourcePath,
+          sourceType: state.sourceType,
+          items: state.items,
+          annotations: pending,
         });
-      } else {
-        try {
-          if (win?.navigator?.clipboard?.writeText) {
-            await win.navigator.clipboard.writeText(promptText);
-          }
-        } catch {}
-        notify(`已复制 ${pending.length} 条画板批注说明，可直接粘贴给 AI`);
-      }
+        const capturePaths = pending.map((a) => a.capturePath).filter(Boolean);
+        if (typeof opts.onSendToAi === 'function') {
+          const result = await opts.onSendToAi(promptText, {
+            kind: 'image_board', itemCount: pending.length, count: pending.length, capturePaths,
+          });
+          // The adapter must acknowledge either composer insertion or a real copy.
+          if (result !== true && result?.ok !== true) throw Error('未确认送达');
+        } else {
+          if (!win.navigator?.clipboard?.writeText) throw Error('无法访问剪贴板');
+          await win.navigator.clipboard.writeText(promptText);
+          notify(`已复制 ${pending.length} 条画板批注说明，可直接粘贴给 AI`);
+        }
+        if (state.destroyed) return {ok:true,count:pending.length,promptText};
 
-      const beforeSnap = captureAnnotUndoSnapshot();
-      const sentAt = Date.now();
-      for (const ann of pending) {
-        ann.status = 'sent';
-        ann.sentAt = sentAt;
+        const beforeSnap = captureAnnotUndoSnapshot();
+        const sentAt = Date.now();
+        const sentIds = new Set(pending.map((a)=>a.id));
+        for (const ann of getPendingAnnotations()) {
+          if (!sentIds.has(ann.id)) continue;
+          ann.status = 'sent';
+          ann.sentAt = sentAt;
+        }
+        pushAnnotUndo(beforeSnap);
+        renderAnnotSvgOverlay();
+        syncTopbarUi();
+        syncAnnotTrayUi();
+        return {ok:true,count:pending.length,promptText};
+      } catch {
+        state.annotSendStatus = 'failed';
+        notify('未能发送或复制，批注已保留，可以重试');
+        return {ok:false,count:0};
+      } finally {
+        if (state.annotSendStatus === 'sending') state.annotSendStatus = 'idle';
+        syncSendUi();
       }
-      pushAnnotUndo(beforeSnap);
-      renderAnnotSvgOverlay();
-      syncTopbarUi();
-      syncAnnotTrayUi();
-      return { ok: true, count: pending.length, promptText };
     }
 
     function restoreSentAnnotation(id) {
@@ -4261,6 +4413,22 @@ void main() {
       return sent.length;
     }
 
+    function syncSendUi() {
+      const count = getPendingAnnotations().length;
+      const busy = commitInFlight || state.annotSendStatus === 'sending';
+      const failed = state.annotSendStatus === 'failed';
+      if (els.sendBtn) els.sendBtn.disabled = busy;
+      if (els.addPendingBtn) els.addPendingBtn.disabled = busy;
+      if (els.sendLabel) {
+        const label = failed ? '重试发送' : '发给 AI';
+        els.sendLabel.textContent = state.annotSendStatus === 'sending' ? '正在发送…' : label + (count ? ` (${count})` : '');
+      }
+      if (els.sendStatus) {
+        els.sendStatus.hidden = !failed;
+        els.sendStatus.textContent = failed ? '未能发送或复制，批注已保留，可以重试。' : '';
+      }
+    }
+
     function syncAnnotTrayUi() {
       const pending = getPendingAnnotations();
       const sent = getSentAnnotations();
@@ -4268,9 +4436,7 @@ void main() {
       if (els.undoBtn) els.undoBtn.disabled = state.undoStack.length === 0;
       if (els.redoBtn) els.redoBtn.disabled = state.redoStack.length === 0;
       if (els.clearDraftBtn) els.clearDraftBtn.disabled = state.draftShapes.length === 0;
-      if (els.sendLabel) {
-        els.sendLabel.textContent = pending.length > 0 ? `发给 AI (${pending.length})` : '发给 AI';
-      }
+      syncSendUi();
 
       if (!els.annotListWrap) return;
       if (!pending.length && !sent.length) {
@@ -4421,6 +4587,143 @@ void main() {
       return { dx, dy, guides };
     }
 
+    let quick = null, live = null, hoverActions = null, searchTimer = null;
+    let spaceTap = false, includeAllFiles = !!opts.includeAllFiles;
+    const draftBySource = new Map();
+    const elem = (tag,cls,text) => {const n=doc.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=String(text);return n;};
+    function action(label, fn) {
+      const b=elem('button','aw-bd-file-action',label);b.type='button';
+      b.addEventListener('click',e=>{e.stopPropagation();Promise.resolve().then(fn).catch(err=>notify(err?.message||'操作失败'));});return b;
+    }
+    function closeQuickLook(focus=true){
+      if(!quick)return;const old=quick;quick=null;
+      try{old.viewer?.destroy?.();}catch{}old.shell.remove();root.removeAttribute('data-bd-quicklook');
+      if(focus)root.focus({preventScroll:true});
+    }
+    function closeLive(){
+      if(!live)return;live.shell.remove();live=null;root.removeAttribute('data-bd-live');
+    }
+    async function readQuickText(path){
+      const r=await opts.onReadFile(path);
+      if(r?.ok===false || r?.isBinary)throw Error(r.error||'这个文件没有可读的源码');
+      const content=typeof r==='string'?r:typeof r?.content==='string'?r.content:r?.text;
+      if(typeof content!=='string')throw Error('未能读取文件');
+      return {content,truncated:!!r?.truncated};
+    }
+    function paintQuickText(body,tools,{content,truncated=false}){
+      const rows=content.slice(0,512*1024).split(/\r?\n/);
+      const shown=rows.slice(0,4000);
+      tools.append(action('复制',async()=>{
+        const copy=shown.join('\n');
+        if(opts.onCopyText)await opts.onCopyText(copy);else await win.navigator.clipboard.writeText(copy);
+        notify('已复制');
+      }));
+      const list=elem('ol','aw-bd-file-lines');
+      for(const t of shown)list.appendChild(elem('li','',t||' '));
+      body.appendChild(list);
+      if(truncated || content.length>512*1024 || rows.length>4000)body.appendChild(elem('p','aw-bd-reader-note','仅显示文件开头。'));
+    }
+    async function openQuickLook(keyOrPath){
+      const item=findItem(keyOrPath); if(!item)return false;
+      closeQuickLook(false);closeFloatingMenu();closeLive();closeCommandPalette({refocus:false});
+      const kind=kindOf(item), shell=elem('section','aw-bd-quick');shell.setAttribute('role','dialog');shell.setAttribute('aria-label','板内预览');shell.tabIndex=-1;
+      const bar=elem('header','aw-bd-quick-bar'),head=elem('strong','',item.name||baseName(item.path)), body=elem('div','aw-bd-quick-body');
+      bar.append(head,action('返回画板',()=>closeQuickLook()));shell.append(bar,body);root.appendChild(shell);root.setAttribute('data-bd-quicklook',kind);
+      const q=quick={shell,viewer:null,item};shell.focus({preventScroll:true});
+      const waiting=elem('p','aw-bd-reader-note','正在打开…');body.appendChild(waiting);
+      let sourcePanel, backToPreview;
+      async function showSource(){
+        if(quick!==q || typeof opts.onReadFile!=='function')return;
+        if(!sourcePanel){
+          sourcePanel=elem('div','aw-bd-quick-body');
+          sourcePanel.setAttribute('data-bd-role','quick-source');
+          shell.appendChild(sourcePanel);
+          backToPreview=action('返回网页预览',()=>{
+            sourcePanel.hidden=true;backToPreview.hidden=true;body.hidden=false;
+            root.setAttribute('data-bd-quicklook',kind);shell.focus({preventScroll:true});
+          });
+          bar.insertBefore(backToPreview,bar.lastElementChild);
+        }
+        body.hidden=true;sourcePanel.hidden=false;backToPreview.hidden=false;
+        root.setAttribute('data-bd-quicklook','source');backToPreview.focus({preventScroll:true});
+        const loading=elem('p','aw-bd-reader-note','正在读取源码…');
+        sourcePanel.replaceChildren(loading);
+        try{
+          const text=await readQuickText(item.path);
+          if(quick!==q || !sourcePanel.contains(loading))return;
+          const tools=elem('div','aw-bd-reader-tools');
+          sourcePanel.replaceChildren(tools);
+          paintQuickText(sourcePanel,tools,text);
+        }catch{
+          if(quick!==q || !sourcePanel.contains(loading))return;
+          const message=elem('p','aw-bd-reader-note','无法读取源码。');
+          sourcePanel.replaceChildren(message,action('重试读取',showSource));
+        }
+      }
+      const viewOpts={...opts,...opts.docViewerOptions,onToast:notify,onRequestClose:()=>closeQuickLook(),
+        onSwitchToRaw:kind==='html'?(typeof opts.onReadFile==='function'?showSource:undefined):()=>opts.onOpenFile?.(item.path),
+        pdfRawUrl:getItemRawUrl(item),onOpenLocalRef:opts.onOpenLocalRef||((info)=>opts.onOpenFile?.(info?.path||info?.resolvedPath||info))};
+      try{
+        if(kind==='html' && win.AnchorWheelHtmlInspector?.mountHtmlInspector){
+          body.replaceChildren();q.viewer=win.AnchorWheelHtmlInspector.mountHtmlInspector(body,{path:item.path,title:item.name,format:'html'},viewOpts);return true;
+        }
+        if(kind==='image'){
+          const img=elem('img','aw-bd-quick-image');img.alt=item.name||'';img.src=getItemRawUrl(item);body.replaceChildren(img);return true;
+        }
+        if(['html','video','audio','pdf','markdown','rich_doc','adobe','model3d','font'].includes(kind) && typeof opts.onRenderDoc==='function' && win.AnchorWheelDocViewer?.mountDocumentViewer){
+          const res=await opts.onRenderDoc(item.path);if(quick!==q)return false;
+          if(res?.ok===false)throw Error(res.error||'暂时无法预览这个文件');
+          const data=res?.doc||res?.document||res?.data||res;
+          if(!data?.format)throw Error('暂时无法预览这个文件');
+          body.replaceChildren();q.viewer=win.AnchorWheelDocViewer.mountDocumentViewer(body,data,viewOpts);return true;
+        }
+        const p=await getPreview(item);if(quick!==q)return false;
+        body.replaceChildren();const tools=elem('div','aw-bd-reader-tools');body.appendChild(tools);
+        if(kind==='directory'){
+          const entries=p.entries||[],selected=new Set(), list=elem('div','aw-bd-directory');
+          const add=async(paths)=>{const r=await ingest({paths},worldAtStageCenter());if(r.added)closeQuickLook();};
+          tools.append(action('放入所选',()=>selected.size?add([...selected]):notify('先勾选文件')),action('放入全部文件',()=>add([item.path])));
+          for(const e of entries){const row=elem('div','aw-bd-directory-row'),lab=elem('label'),box=elem('input');box.type='checkbox';box.addEventListener('change',()=>box.checked?selected.add(e.path):selected.delete(e.path));lab.append(box,doc.createTextNode((e.isDirectory?'▸ ':'')+e.name));row.append(lab,action('放入画板',()=>add([e.path])));list.appendChild(row);}
+          if(!entries.length)list.appendChild(elem('p','aw-bd-reader-note','没有可列出的文件'));body.appendChild(list);
+        }else{
+          let text={content:(p.lines||[]).join('\n')||p.summary||'暂时没有文字预览'};
+          if((kind==='code'||kind==='file')&&opts.onReadFile){
+            text=await readQuickText(item.path).catch(()=>text);if(quick!==q)return false;
+          }
+          paintQuickText(body,tools,text);
+          tools.append(action('在标签页打开',()=>opts.onOpenFile?.(item.path)));
+        }
+        return true;
+      } catch(err){if(quick===q){body.replaceChildren(elem('p','aw-bd-reader-note',err?.message||'预览未能打开'),action('在标签页打开',()=>opts.onOpenFile?.(item.path)));}return false;}
+    }
+    async function toggleLiveCard(keyOrPath){
+      const item=findItem(keyOrPath);if(!item||kindOf(item)!=='html')return false;
+      if(live?.item.key===item.key){closeLive();return true;}
+      if(!state.selectedKeys.has(item.key))state.selectedKeys=new Set([item.key]);
+      closeLive();closeQuickLook(false);closeFloatingMenu();
+      const shell=elem('div','aw-bd-live');shell.appendChild(action('收起网页',closeLive));els.stage.appendChild(shell);
+      const token=live={item,shell};root.setAttribute('data-bd-live','html');requestRender();
+      try{
+        const m=await opts.onPrepareHtml?.(item.path);if(live!==token)return false;
+        const url=new URL(m?.mountUrl||m?.relMountUrl||'',win.location.href);
+        if(!m?.ok || !/^[a-f0-9]{32}$/.test(m.mountId) || !['localhost','127.0.0.1','[::1]'].includes(url.hostname) || !['http:','https:'].includes(url.protocol) || !url.pathname.startsWith('/api/html/mount/'+m.mountId+'/') || url.username||url.password)throw Error('本地网页预览未就绪');
+        const frame=elem('iframe');frame.title=item.name||'网页';frame.setAttribute('sandbox','allow-scripts allow-forms allow-modals allow-downloads allow-popups');frame.referrerPolicy='no-referrer';frame.src=url.href;shell.prepend(frame);return true;
+      }catch(e){if(live===token){closeLive();notify(e.message||'网页未能打开');}return false;}
+    }
+    function syncCardLayers(now){
+      function pos(item){const r=getDisplayRect(item.key,now);if(!r)return null;return {x:r.x*state.zoom+state.panX,y:r.y*state.zoom+state.panY,w:r.w*state.zoom,h:r.h*state.zoom};}
+      if(live){const r=pos(live.item);if(!r||state.annotMode||!state.selectedKeys.has(live.item.key))closeLive();
+        else{const st=live.shell.style;st.transform='translate('+r.x+'px,'+r.y+'px)';st.width=r.w+'px';st.height=r.h+'px';live.shell.hidden=r.w<85||r.h<50;}}
+      const it=itemIndex.get(state.hoverKey);const rect=it&&pos(it);
+      if(!rect||quick||live||state.annotMode||pointerOp||kindOf(it)==='image'||rect.w<95||rect.h<45){if(hoverActions)hoverActions.hidden=true;return;}
+      if(!hoverActions){hoverActions=elem('div','aw-bd-card-actions');els.stage.appendChild(hoverActions);}
+      if(hoverActions.dataset.key!==it.key){
+        hoverActions.dataset.key=it.key;hoverActions.replaceChildren(action('板内预览',()=>openQuickLook(it.key)));
+        if(kindOf(it)==='html')hoverActions.append(action('实时网页',()=>{state.selectedKeys=new Set([it.key]);return toggleLiveCard(it.key);}));
+      }
+      hoverActions.hidden=false;hoverActions.style.left=Math.max(2,rect.x+4)+'px';hoverActions.style.top=Math.max(2,rect.y+4)+'px';
+    }
+
     function updateHover(clientX, clientY) {
       if (pointerOp || state.annotMode) return;
       const hit = hitTest(clientX, clientY);
@@ -4460,6 +4763,10 @@ void main() {
           void flushSave();
           opts.onClose?.();
         },
+        'free-board':()=>void changeSource('board',''),
+        'dir-filter':()=>void changeSource('directory',state.sourcePath,!includeAllFiles),
+        'current-file':()=>void ingest({paths:[currentFile()]},worldAtStageCenter()),
+        'search-files':()=>openCommandPalette({center:true,search:true}),
         'load-siblings': () => void loadSiblings(),
         arrange: () => autoArrange(),
         fit: () => fitAll({ save: true, animate: true }),
@@ -4580,9 +4887,9 @@ void main() {
 
     els.stage.addEventListener('dblclick', (ev) => {
       if (state.annotMode || !state.items.length) return;
-      if (ev.target?.closest?.('.aw-bd-cmd, .aw-bd-cmd-chip, [data-bd-state-act]')) return;
+      if (ev.target?.closest?.('.aw-bd-live, .aw-bd-card-actions, .aw-bd-cmd, .aw-bd-cmd-chip, [data-bd-state-act]')) return;
       const hit = hitTest(ev.clientX, ev.clientY);
-      if (hit.kind === 'item' || hit.kind === 'handle') focusItem(hit.key, { save: true, animate: true });
+      if (hit.kind === 'item' || hit.kind === 'handle') {if(kindOf(itemIndex.get(hit.key))!=='image')void openQuickLook(hit.key);else focusItem(hit.key, { save: true, animate: true });}
       else fitAll({ save: true, animate: true });
     });
 
@@ -4604,7 +4911,7 @@ void main() {
     });
 
     const onPointerDown = (ev) => {
-      if (ev.target?.closest?.('[data-bd-state-act], .aw-bd-cmd, .aw-bd-cmd-chip')) return;
+      if (ev.target?.closest?.('.aw-bd-live, .aw-bd-card-actions, [data-bd-state-act], .aw-bd-cmd, .aw-bd-cmd-chip')) return;
       closeFloatingMenu();
       state.boardActive = true;
       if (state.cmd.open) closeCommandPalette({ refocus: false });
@@ -4632,6 +4939,7 @@ void main() {
       };
 
       if (isMiddle || (isLeft && state.spaceHeld)) {
+        spaceTap=false;
         startPan(false);
         return;
       }
@@ -4920,6 +5228,8 @@ void main() {
     const onKeyDown = (ev) => {
       if (state.destroyed || !root.isConnected) return;
       const t = ev.target;
+      if(quick){if(ev.key==='Escape'){ev.preventDefault();ev.stopPropagation();closeQuickLook();}return;}
+      if(live && ev.key==='Escape'){ev.preventDefault();closeLive();return;}
       if (state.cmd.open && els.cmd.contains(t)) return;
       const inInput = isEditableTarget(t);
       const inRoot = Boolean(t && root.contains(t));
@@ -4989,6 +5299,7 @@ void main() {
       if (ev.code === 'Space' && !mod && !ev.altKey) {
         ev.preventDefault();
         if (!state.spaceHeld) {
+          spaceTap=!state.annotMode && state.selectedKeys.size===1;
           state.spaceHeld = true;
           els.stage.classList.add('is-space-pan');
           renderAnnotSvgOverlay();
@@ -5050,6 +5361,7 @@ void main() {
     const onKeyUp = (ev) => {
       if (ev.code === 'Space' && state.spaceHeld) {
         state.spaceHeld = false;
+        if(spaceTap && state.selectedKeys.size===1)void openQuickLook([...state.selectedKeys][0]);spaceTap=false;
         els.stage.classList.remove('is-space-pan');
         renderAnnotSvgOverlay();
       }
@@ -5060,7 +5372,7 @@ void main() {
 
     // Ctrl+V: screenshots (PixPin etc.), copied image files, or copied paths land at the cursor.
     const onPaste = (ev) => {
-      if (state.destroyed || !root.isConnected || !state.boardActive) return;
+      if (state.destroyed || quick || !root.isConnected || !state.boardActive) return;
       if (isEditableTarget(ev.target)) return;
       const dt = ev.clipboardData;
       if (!dt) return;
@@ -5157,10 +5469,11 @@ void main() {
     // ── Boot ────────────────────────────────────────────────────────────────
     installRenderer(opts.renderer);
     syncBgSegUi();
+    let ready=Promise.resolve(true);
     if (opts.initialData && opts.initialData.ok && !opts.initialData.loading) {
-      applyResolvedData(opts.initialData);
+      ready=Promise.resolve(applyResolvedData(opts.initialData));
     } else if (typeof opts.onResolveBoard === 'function') {
-      void refreshBoard();
+      ready=refreshBoard();
     } else {
       syncTopbarUi();
       renderStageStateOverlay();
@@ -5195,7 +5508,7 @@ void main() {
       restoreSentAnnotation,
       restoreAllSentAnnotations,
       clearSentAnnotations,
-      openCardContextMenu,
+      openCardContextMenu, openQuickLook, closeQuickLook, toggleLiveCard,
       selectKeys: (keys) => {
         state.selectedKeys = new Set((Array.isArray(keys) ? keys : []).filter((k) => itemIndex.has(k)));
         requestRender();
@@ -5227,7 +5540,7 @@ void main() {
       runCommand,
       openCommandPalette,
       closeCommandPalette,
-      dropPathsAt,
+      ready, dropPathsAt,
       importFilesAt,
       externalDragHover,
       isClientPointOverStage,
@@ -5256,6 +5569,7 @@ void main() {
           saveStatus: state.saveStatus,
           annotMode: state.annotMode,
           pendingCount: getPendingAnnotations().length,
+          annotSendStatus: state.annotSendStatus,
           sentCount: getSentAnnotations().length,
           layoutDirty: state.layoutDirty,
           loadedFullCount: ready.full,
@@ -5266,6 +5580,7 @@ void main() {
           extraCount: state.extraItems.length,
           extraPaths: state.extraItems.map((e) => e.path),
           removedKeys: state.removedKeys.slice(),
+          loading:state.loading,quickLookPath:quick?.item?.path||'',livePath:live?.item?.path||'',
           commandOpen: state.cmd.open,
           commandRows: state.cmd.rows.map((r) => r.id || r.kind),
           boardUndoDepth: state.boardUndo.length,
@@ -5276,6 +5591,7 @@ void main() {
         if (state.destroyed) return;
         if (state.layoutDirty) void flushSave();
         state.destroyed = true;
+        closeQuickLook(false);closeLive();clearTimeout(searchTimer);previewInfo.clear();
         if (saveTimer) clearTimeout(saveTimer);
         clearTimeout(dragDepthTimer);
         if (rafId) {

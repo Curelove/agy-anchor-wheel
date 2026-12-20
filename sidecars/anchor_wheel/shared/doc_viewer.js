@@ -76,6 +76,10 @@
     const dot = p.lastIndexOf('.');
     if (dot === -1) return null;
     const ext = p.slice(dot + 1).toLowerCase();
+    if (/^(?:htm|html|xhtml)$/.test(ext)) {
+      return { ext, format: 'html', label: 'HTML 网页', badge: 'HTML', autoRender: true,
+        preferWhenRawCode: true, optionalTable: false, isBinaryDoc: false, isHtmlDoc: true, pillLabel: '网页预览' };
+    }
     if (VIDEO_MEDIA_EXT_RE.test(p)) {
       return {
         ext,
@@ -969,6 +973,12 @@
     const doc = mountEl.ownerDocument || document;
     const win = doc.defaultView || window;
     const format = String(docData.format || '');
+    if (format === 'html' || docData.isHtmlDoc === true) {
+      const inspector = win.AnchorWheelHtmlInspector || globalThis.AnchorWheelHtmlInspector;
+      if (inspector?.mountHtmlInspector) return inspector.mountHtmlInspector(mountEl, docData, opts);
+      mountEl.textContent = '网页预览组件尚未就绪，请重新打开。';
+      return { destroy() { mountEl.replaceChildren(); }, getScrollEl: () => null, getMediaController: () => null, setPaperMode() {} };
+    }
     const isMarkdownDoc = format === 'markdown';
     const isSpreadsheet = format === 'xlsx' || format === 'ods' || format === 'sqlite';
     const isCsvLike = format === 'csv' || format === 'tsv' || format === 'jsonl';

@@ -35,6 +35,7 @@ import {
 } from './md_ref_resolver.mjs';
 import { parseOoxmlTheme, renderVisualPptx } from './pptx_visual_renderer.mjs';
 import { escapeHtml, resolveSafeReadPath } from './security.mjs';
+import { htmlFileSummary } from './html_preview_service.mjs';
 import {
   collectText,
   findAll,
@@ -71,6 +72,10 @@ const IMAGE_MIME_BY_EXT = Object.freeze({
 });
 
 export const RICH_DOC_TYPES = Object.freeze({
+  ...Object.fromEntries(['.html', '.htm', '.xhtml'].map(ext => [ext, Object.freeze({
+    format: 'html', label: 'HTML 网页', badge: 'HTML', autoRender: true, preferWhenRawCode: true,
+    pillLabel: '网页预览', supportsPaperMode: false,
+  })])),
   // Word / Rich Text / E-Books / Email
   '.docx': Object.freeze({ format: 'docx', label: 'Word 文档', badge: 'DOCX', autoRender: true, supportsPaperMode: true }),
   '.docm': Object.freeze({ format: 'docx', label: 'Word 宏文档', badge: 'DOCM', autoRender: true, supportsPaperMode: true }),
@@ -3062,6 +3067,14 @@ export function renderDocument(rawPath, { snippetOnly = false, backlinkIndex = n
     return { ok: false, unsupported: true, error: `暂不支持该文件格式：${path.extname(filePath) || '未知'}` };
   }
   // Markdown Plugin Preview always resolves referenced local files live against disk state (no stale ref cache)
+  if (meta.format === 'html') {
+    try {
+      const { title, lineCount } = htmlFileSummary(filePath, stat);
+      return { ok: true, format: 'html', formatLabel: meta.label, badge: 'HTML', isHtmlDoc: true,
+        path: filePath, title, lineCount, fileSize: stat.size, mtimeMs: stat.mtimeMs, autoRender: true,
+        supportsPaperMode: false, meta: { title, statsLabel: `${lineCount} 行 · ${formatBytesShort(stat.size)}` } };
+    } catch (err) { return { ok: false, format: 'html', error: String(err.message || err) }; }
+  }
   if (meta.format === 'markdown') {
     return renderMarkdownDocument(filePath, { backlinkIndex, workspaceRoots, snippetOnly });
   }

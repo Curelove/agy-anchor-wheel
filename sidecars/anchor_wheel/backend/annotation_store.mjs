@@ -83,7 +83,7 @@ function sanitizeShape(raw) {
   };
 }
 
-const ALLOWED_MEDIA_KINDS = new Set(['video', 'audio', 'image', 'continuity', 'image_board']);
+const ALLOWED_MEDIA_KINDS = new Set(['video', 'audio', 'image', 'continuity', 'image_board', 'html']);
 const DIRECTORY_TARGET_MEDIA_KINDS = new Set(['continuity', 'image_board']);
 
 function isDirectoryTargetMediaKind(kind) {
@@ -95,8 +95,44 @@ function sanitizeMediaKind(raw) {
   return ALLOWED_MEDIA_KINDS.has(k) ? k : 'video';
 }
 
+// Copy only known primitives. Never spread page-controlled keys into an application object.
+function copyHtmlAnchor(raw, out) {
+  const str = (obj, key, limit) => Object.hasOwn(obj, key) && typeof obj[key] === 'string'
+    ? obj[key].replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').slice(0, limit) : undefined;
+  for (const [key, limit] of Object.entries({selector:768,tagName:64,textSnippet:120,outerSnippet:200,
+    elementId:120,ariaLabel:120,role:64,testId:120,pageSubPath:1024,capturePath:1024})) {
+    const val = str(raw,key,limit);
+    if (val !== undefined) out[key] = val;
+  }
+  if (['region','element'].includes(raw.boxKind)) out.boxKind = raw.boxKind;
+  for (const [key,limit,count] of [['overlappedSelectors',768,8],['classList',100,16]]) {
+    if (Array.isArray(raw[key])) out[key] = raw[key].slice(0,count).filter(v=>typeof v === 'string').map(v=>v.slice(0,limit));
+  }
+  for (const key of ['rect','viewportRect','ratioRect','viewport','scroll']) {
+    const obj = raw[key];
+    if (!obj || typeof obj !== 'object') continue;
+    const dst = {};
+    for (const prop of (key==='viewport'?['width','height']:key==='scroll'?['x','y']:['x','y','width','height'])) {
+      if (Object.hasOwn(obj,prop) && Number.isFinite(obj[prop])) dst[prop] = Math.max(-1e8,Math.min(1e8,obj[prop]));
+    }
+    out[key] = dst;
+  }
+  if (raw.computedStyle && typeof raw.computedStyle === 'object') {
+    out.computedStyle = {};
+    for (const key of ['display','position','fontSize','color','backgroundColor','padding','margin','borderRadius','overflow','zIndex','opacity']) {
+      const val = str(raw.computedStyle,key,100);
+      if (val !== undefined) out.computedStyle[key] = val;
+    }
+  }
+}
+
 function sanitizeAnchor(raw) {
   if (!raw || typeof raw !== 'object') return null;
+  if (raw.boxKind === 'element' || raw.boxKind === 'region' || typeof raw.selector === 'string' || typeof raw.pageSubPath === 'string') {
+    const out={id: typeof raw.id === 'string' && raw.id ? raw.id.slice(0,64) : makeUid('anc'), timeSec:0};
+    copyHtmlAnchor(raw,out);
+    return out;
+  }
   const timeNum = Number(raw.timeSec);
   const timeSec = Number.isFinite(timeNum) && timeNum >= 0 ? Math.round(timeNum * 1000) / 1000 : 0;
   const out = {

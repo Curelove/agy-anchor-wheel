@@ -874,10 +874,13 @@ test('ImageBoardService resolves single image, siblings, directory, and Markdown
     assert.equal(mdBoard.items[1].sectionTitle, '第二幕 走廊切换');
     assert.equal(mdBoard.items[1].label, '走廊特写');
 
-    // Unsupported file error uses plain Chinese without coined jargon
-    const badExtRes = svc.resolveBoard(pTxt);
-    assert.equal(badExtRes.ok, false);
-    assert.equal(badExtRes.error.includes('连戏对照'), false);
+    // Regular text files now open as individual file cards; invalid paths still fail.
+    const textBoard = svc.resolveBoard(pTxt);
+    assert.equal(textBoard.ok, true);
+    assert.equal(textBoard.sourceType, 'file');
+    assert.equal(textBoard.items.length, 1);
+    assert.equal(textBoard.items[0].path, pTxt);
+    assert.equal(svc.resolveBoard(path.join(shotsDir,'not-present.txt')).ok, false);
 
     // 5. getImageThumb: small PNG -> inline_raw; SVG -> raw_fallback; large PNG -> thumb_cached / raw_fallback
     const smallThumb = await svc.getImageThumb(pShot1);

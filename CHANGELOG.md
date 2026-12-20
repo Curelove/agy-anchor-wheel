@@ -4,6 +4,15 @@
 
 ---
 
+## [v0.21.0-beta.1](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.21.0-beta.1) [Beta 测试版] · HTML 实时渲染与可视化指错交付 AI、全格式通用文件画板与侧边栏直开/对话拖入
+
+> 详细说明：[docs/releases/v0.21.0-beta.1.md](./docs/releases/v0.21.0-beta.1.md)
+
+- **HTML 实时渲染与可视化指错批注**：新增 `128-bit` 随机双层沙箱本地挂载与 Shadow DOM 检查桥，支持 `.html`/`.htm`/`.xhtml` 实时交互点击、点选元素/框选区域指错、冻结动效、多视口预设缩放（1440/768/390）、页面运行报错捕捉与持久化记录；汇总结构化选择器、坐标、关键样式与 Mode 1 实景截图一键直填左侧对话输入框。
+- **全格式通用文件画板与侧边栏常驻直开**：仿 PureRef 图片画板升级支持 HTML、视频、音频、Markdown、代码、PDF、Office/Adobe、3D 模型与文件夹等全格式文件卡片（离屏高 DPI 卡片融入 WebGL2 60fps 管线，双击/`Space` 板内完整预览，HTML 支持板内实时网页交互）；Mode 1/2 侧边栏常驻「画板」按钮可随时直开空/持久化自由画板，并加固从左侧对话拖拽文件（指针 + HTML5 双路径）与 `+ 对话文件` 模糊检索添加。
+
+---
+
 ## [v0.20.0](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.20.0) · 插件冲突检测与一键自退让、全格式通用 Ctrl+F 页内查找、After Effects (.aep) 嵌套文件夹与图层/效果解析修复
 
 > 详细说明：[docs/releases/v0.20.0.md](./docs/releases/v0.20.0.md)

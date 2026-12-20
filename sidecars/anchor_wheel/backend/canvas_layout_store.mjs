@@ -6,7 +6,8 @@ import { canonicalKey } from './security.mjs';
 import { pruneDirectoryLru } from './waveform_service.mjs';
 
 const LAYOUT_VERSION = 1;
-const ALLOWED_SOURCE_TYPES = new Set(['directory', 'image', 'markdown']);
+const ALLOWED_SOURCE_TYPES = new Set(['directory', 'image', 'markdown', 'board', 'file']);
+const ITEM_KINDS = new Set('image video audio html pdf markdown code rich_doc model3d adobe font archive directory file'.split(' '));
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_LAYOUT_ITEMS = 500;
 const MAX_EXTRA_ITEMS = 120;
@@ -103,7 +104,11 @@ function sanitizeExtraItems(rawExtra) {
     seen.add(k);
     const label = entry && typeof entry === 'object' && typeof entry.label === 'string' ? entry.label.slice(0, 160) : '';
     const addedAt = entry && typeof entry === 'object' ? Math.max(0, Math.round(finiteOr(entry.addedAt, 0))) : 0;
-    out.push({ path: cleanPath, label, addedAt });
+    out.push({
+      path: cleanPath, label, addedAt,
+      ...(ITEM_KINDS.has(entry?.itemKind) ? { itemKind: entry.itemKind } : {}),
+      ...(typeof entry?.isDirectory === 'boolean' ? { isDirectory: entry.isDirectory } : {}),
+    });
     if (out.length >= MAX_EXTRA_ITEMS) break;
   }
   return out;
