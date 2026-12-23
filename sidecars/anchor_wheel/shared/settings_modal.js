@@ -1596,6 +1596,7 @@
       if (g('#aw-sm-rich-doc')) draft.richDocPreviewEnabled = Boolean(g('#aw-sm-rich-doc').checked);
       if (g('#aw-sm-rich-strategy')) draft.richDocAutoStrategy = g('#aw-sm-rich-strategy').value;
       if (g('#aw-sm-rich-paper')) draft.richDocPaperMode = Boolean(g('#aw-sm-rich-paper').checked);
+      if (g('#aw-sm-limit-width')) draft.sidebarPreviewLimitWidth = Boolean(g('#aw-sm-limit-width').checked);
       if (g('#aw-sm-media-en')) draft.mediaPreviewEnabled = Boolean(g('#aw-sm-media-en').checked);
       if (g('#aw-sm-media-strategy')) draft.mediaPreviewStrategy = g('#aw-sm-media-strategy').value;
       if (g('#aw-sm-media-quality')) draft.mediaPreviewQuality = g('#aw-sm-media-quality').value;
@@ -3268,6 +3269,17 @@
           : '批注自动保存在本地，支持文件改名后指纹无感恢复';
         tabBody = `
           <div class="aw-settings-group">
+            <div class="aw-settings-group-title">侧边栏预览尺寸</div>
+            <div class="aw-form-row" id="aw-sm-row-limit-width">
+              <div class="aw-form-label">
+                <strong>限制侧边栏视频、图片与文档的最大宽度</strong>
+                <span>默认关闭，拉宽侧边栏时视频、图片、幻灯片、Adobe 预览与文档会随窗口持续变宽；开启后恢复旧版居中宽度上限（视频 980px / PPT 880px / 图片 70vh 等）</span>
+              </div>
+              <input type="checkbox" id="aw-sm-limit-width" class="aw-reactive-ctrl" ${s.sidebarPreviewLimitWidth === true ? 'checked' : ''} />
+            </div>
+          </div>
+
+          <div class="aw-settings-group">
             <div class="aw-settings-group-title">悬停内容快览</div>
             <div class="aw-form-row">
               <div class="aw-form-label">
@@ -4490,6 +4502,7 @@
           ...draft,
           theme: draft.theme || 'auto',
           explicitThemePanelScope: draft.explicitThemePanelScope === 'full_panel' ? 'full_panel' : 'controls_only',
+          sidebarPreviewLimitWidth: Boolean(draft.sidebarPreviewLimitWidth),
           videoWheelZoomEnabled: draft.videoWheelZoomEnabled !== false,
           videoFullscreenStripSide: normalizeFsSideValue(draft.videoFullscreenStripSide, draft.videoFullscreenControlMode),
           videoFullscreenControlMode: normalizeFsModeFromSide(
@@ -4770,6 +4783,7 @@
         ...settings,
         closeAllTabsHotkey: typeof settings?.closeAllTabsHotkey === 'string' ? settings.closeAllTabsHotkey : '',
         explicitThemePanelScope: settings?.explicitThemePanelScope === 'full_panel' ? 'full_panel' : 'controls_only',
+        sidebarPreviewLimitWidth: Boolean(settings?.sidebarPreviewLimitWidth),
         videoWheelZoomEnabled: settings?.videoWheelZoomEnabled !== false,
         videoFullscreenStripSide: normalizeFsSideValue(settings?.videoFullscreenStripSide, settings?.videoFullscreenControlMode),
         videoFullscreenControlMode: normalizeFsModeFromSide(

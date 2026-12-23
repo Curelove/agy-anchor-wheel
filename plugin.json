@@ -2,7 +2,7 @@
   "name": "agy-anchor-wheel",
   "displayName": "锚点轮盘 · AnchorWheel",
   "description": "Upgrade Antigravity's side pane with live sandboxed HTML rendering & visual element/region bug pointing for AI agents, a universal multi-file GPU canvas board (PureRef-style zoom, direct sidebar launch, drag-in from conversations, QuickLook & live HTML cards, AI callouts), video cut detection & +-3 frame inspection, unified 6-surface entity right-click citations, manual Markdown Plugin Preview, 30+ format preview, in-sidebar editing & AI diff ledger, Radial/Bilateral Wheel, Tab ancestor tree, Obsidian backlinks, and auto-encoding repair.",
-  "version": "0.21.0-beta.2",
+  "version": "0.21.0-beta.3",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Curelove",

@@ -47,11 +47,18 @@ import {
   parseXml,
   pruneAlternateContent,
   readZipArchive,
+  readZipArchiveFromFile,
   resolveZipRelPath,
 } from './zip_xml.mjs';
 
 const MAX_DOC_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_ZIP_CONTAINER_BYTES = 512 * 1024 * 1024;
+const ZIP_CONTAINER_FORMATS = new Set(['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'epub', 'zip']);
 const MAX_SINGLE_MEDIA_BYTES = 4 * 1024 * 1024;
+
+function asZipArchive(bufOrZip) {
+  return bufOrZip && typeof bufOrZip.getEntryBuffer === 'function' ? bufOrZip : readZipArchive(bufOrZip);
+}
 const MAX_TOTAL_MEDIA_BYTES = 14 * 1024 * 1024;
 const MAX_XLSX_ROWS_PER_SHEET = 500;
 const MAX_XLSX_COLS_PER_SHEET = 60;
@@ -849,7 +856,7 @@ function renderDocxHeaderFooterSnippet(zip, rels, kindPrefix) {
 }
 
 function parseDocx(buf, filePath, stat, { snippetOnly = false } = {}) {
-  const zip = readZipArchive(buf);
+  const zip = asZipArchive(buf);
   const docXml = zip.getEntryText('word/document.xml');
   if (!docXml) {
     throw new Error('DOCX 文件缺少 word/document.xml（可能已损坏或受密码加密）');
@@ -1592,7 +1599,7 @@ function formatExcelDateSerial(serial, use1904 = false) {
 }
 
 function parseXlsx(buf, filePath, stat, { snippetOnly = false } = {}) {
-  const zip = readZipArchive(buf);
+  const zip = asZipArchive(buf);
   const wbXml = zip.getEntryText('xl/workbook.xml');
   if (!wbXml) throw new Error('XLSX 文件缺少 xl/workbook.xml（可能已损坏或加密）');
 
@@ -1805,7 +1812,7 @@ function parseXlsx(buf, filePath, stat, { snippetOnly = false } = {}) {
 // ── 3. PPTX / PPSX / POTX 2D Visual Slide Canvas Renderer ──────────────────
 
 function parsePptx(buf, filePath, stat, { snippetOnly = false } = {}) {
-  const zip = readZipArchive(buf);
+  const zip = asZipArchive(buf);
   const coreProps = extractCoreProps(zip);
   const media = createMediaLoader(zip, { snippetOnly });
   const visual = renderVisualPptx(zip, filePath, stat, { snippetOnly, media });
@@ -2015,7 +2022,7 @@ function renderOdfTable(tblNode, media, maxRows = 400, maxCols = 40) {
 }
 
 function parseOdt(buf, filePath, stat, { snippetOnly = false } = {}) {
-  const zip = readZipArchive(buf);
+  const zip = asZipArchive(buf);
   const contentXml = zip.getEntryText('content.xml');
   if (!contentXml) throw new Error('ODT 文件缺少 content.xml');
   const meta = parseOdfMeta(zip);
@@ -2089,7 +2096,7 @@ function parseOdt(buf, filePath, stat, { snippetOnly = false } = {}) {
 }
 
 function parseOds(buf, filePath, stat, { snippetOnly = false } = {}) {
-  const zip = readZipArchive(buf);
+  const zip = asZipArchive(buf);
   const contentXml = zip.getEntryText('content.xml');
   if (!contentXml) throw new Error('ODS 文件缺少 content.xml');
   const meta = parseOdfMeta(zip);
@@ -2131,7 +2138,7 @@ function parseOds(buf, filePath, stat, { snippetOnly = false } = {}) {
 }
 
 function parseOdp(buf, filePath, stat, { snippetOnly = false } = {}) {
-  const zip = readZipArchive(buf);
+  const zip = asZipArchive(buf);
   const contentXml = zip.getEntryText('content.xml');
   if (!contentXml) throw new Error('ODP 文件缺少 content.xml');
   const meta = parseOdfMeta(zip);
@@ -2540,7 +2547,7 @@ function sanitizeXhtmlNode(node, baseZipPath, media, plainOut) {
 }
 
 function parseEpub(buf, filePath, stat, { snippetOnly = false } = {}) {
-  const zip = readZipArchive(buf);
+  const zip = asZipArchive(buf);
   const containerXml = zip.getEntryText('META-INF/container.xml');
   if (!containerXml) throw new Error('EPUB 文件缺少 META-INF/container.xml');
   const cRoot = parseXml(containerXml);
@@ -2719,7 +2726,7 @@ function parseLegacyDoc(buf, filePath, stat, opts = {}) {
 // ── 9. ZIP Archive Inventory Preview (Zero Extraction!) ─────────────────────
 
 function parseZipListing(buf, filePath, stat, { snippetOnly = false } = {}) {
-  const zip = readZipArchive(buf);
+  const zip = asZipArchive(buf);
   const list = zip.listEntries();
   const files = list.filter((e) => !e.isDirectory);
   const totalUncomp = files.reduce((s, e) => s + (e.uncompressedSize || 0), 0);
@@ -3078,11 +3085,13 @@ export function renderDocument(rawPath, { snippetOnly = false, backlinkIndex = n
   if (meta.format === 'markdown') {
     return renderMarkdownDocument(filePath, { backlinkIndex, workspaceRoots, snippetOnly });
   }
-  if (!meta.boundedRead && stat.size > MAX_DOC_FILE_BYTES) {
+  const isZipContainer = ZIP_CONTAINER_FORMATS.has(meta.format);
+  const maxAllowedBytes = isZipContainer ? MAX_ZIP_CONTAINER_BYTES : MAX_DOC_FILE_BYTES;
+  if (!meta.boundedRead && stat.size > maxAllowedBytes) {
     return {
       ok: false,
       tooLarge: true,
-      error: `文件体积 ${formatBytesShort(stat.size)} 超过侧边栏直览上限（${formatBytesShort(MAX_DOC_FILE_BYTES)}），建议点击「系统打开」查看。`,
+      error: `文件体积 ${formatBytesShort(stat.size)} 超过侧边栏直览上限（${formatBytesShort(maxAllowedBytes)}），建议点击「用系统软件打开」查看。`,
     };
   }
 
@@ -3143,13 +3152,66 @@ export function renderDocument(rawPath, { snippetOnly = false, backlinkIndex = n
     }
   }
 
+  // Large ZIP-based documents (e.g. PPTX/DOCX with embedded MP4/WAV > 32MB): use bounded fd-backed
+  // lazy ZIP reader so embedded media entries are never loaded into RAM while XML/images render normally.
+  if (isZipContainer && stat.size > MAX_DOC_FILE_BYTES) {
+    let zip = null;
+    try {
+      zip = readZipArchiveFromFile(filePath, { maxFileBytes: MAX_ZIP_CONTAINER_BYTES });
+      let result;
+      switch (meta.format) {
+        case 'docx':
+          result = parseDocx(zip, filePath, stat, { snippetOnly });
+          break;
+        case 'xlsx':
+          result = parseXlsx(zip, filePath, stat, { snippetOnly });
+          break;
+        case 'pptx':
+          result = parsePptx(zip, filePath, stat, { snippetOnly });
+          break;
+        case 'odt':
+          result = parseOdt(zip, filePath, stat, { snippetOnly });
+          break;
+        case 'ods':
+          result = parseOds(zip, filePath, stat, { snippetOnly });
+          break;
+        case 'odp':
+          result = parseOdp(zip, filePath, stat, { snippetOnly });
+          break;
+        case 'epub':
+          result = parseEpub(zip, filePath, stat, { snippetOnly });
+          break;
+        case 'zip':
+          result = parseZipListing(zip, filePath, stat, { snippetOnly });
+          break;
+        default:
+          return { ok: false, unsupported: true, error: `Unsupported format: ${meta.format}` };
+      }
+      if (result && typeof result === 'object') {
+        result.mtimeMs = stat.mtimeMs;
+      }
+      setCachedDoc(cacheKey, result);
+      return result;
+    } catch (err) {
+      return {
+        ok: false,
+        format: meta.format,
+        formatLabel: meta.label,
+        path: filePath,
+        error: `解析 ${meta.badge} 失败：${err?.message || err}`,
+      };
+    } finally {
+      try { zip?.close?.(); } catch {}
+    }
+  }
+
   const boundedDoc = readDocFileBoundedSync(filePath, MAX_DOC_FILE_BYTES);
   if (!boundedDoc.ok) {
     if (boundedDoc.tooLarge) {
       return {
         ok: false,
         tooLarge: true,
-        error: `文件体积 ${formatBytesShort(boundedDoc.actualSize || stat.size)} 超过侧边栏直览上限（${formatBytesShort(MAX_DOC_FILE_BYTES)}），建议点击「系统打开」查看。`,
+        error: `文件体积 ${formatBytesShort(boundedDoc.actualSize || stat.size)} 超过侧边栏直览上限（${formatBytesShort(MAX_DOC_FILE_BYTES)}），建议点击「用系统软件打开」查看。`,
       };
     }
     return { ok: false, error: boundedDoc.error || '读取文档失败' };
@@ -3283,6 +3345,10 @@ const SAFE_EXTERNAL_OPEN_EXTS = new Set([
  * Builds the OS-specific external application launcher command without shell interpolation.
  * On Windows, PowerShell `Start-Process` accepts `-FilePath` (not `-LiteralPath`), and
  * passes the path via `$env:AW_OPEN_PATH` so quotes/spaces/brackets are never parsed as syntax.
+ * IMPORTANT: `detached` MUST stay `false` for `powershell.exe` on Windows — Node/libuv maps
+ * `detached: true` to `DETACHED_PROCESS`, causing Windows PowerShell 5.1 ConsoleHost to exit
+ * silently with code 0 before evaluating `-Command`. `Start-Process` itself spawns the target
+ * application independently via ShellExecuteEx and exits PowerShell immediately.
  */
 export function buildExternalOpenCommand(filePath, platform = process.platform) {
   const safePath = String(filePath || '');
@@ -3291,7 +3357,7 @@ export function buildExternalOpenCommand(filePath, platform = process.platform) 
       command: 'powershell.exe',
       args: ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -FilePath $env:AW_OPEN_PATH'],
       options: {
-        detached: true,
+        detached: false,
         stdio: 'ignore',
         windowsHide: true,
         env: { ...process.env, AW_OPEN_PATH: safePath },

@@ -969,7 +969,7 @@
    * Returns `{ destroy(), getScrollEl(), setPaperMode(), getMediaController() }`.
    */
   function mountDocumentViewer(mountEl, docData, opts = {}) {
-    if (!mountEl || !docData) return { destroy() {}, getScrollEl: () => null, getMediaController: () => null };
+    if (!mountEl || !docData) return { destroy() {}, getScrollEl: () => null, getMediaController: () => null, setPaperMode() {}, setLimitPreviewWidth() {} };
     const doc = mountEl.ownerDocument || document;
     const win = doc.defaultView || window;
     const format = String(docData.format || '');
@@ -977,7 +977,7 @@
       const inspector = win.AnchorWheelHtmlInspector || globalThis.AnchorWheelHtmlInspector;
       if (inspector?.mountHtmlInspector) return inspector.mountHtmlInspector(mountEl, docData, opts);
       mountEl.textContent = '网页预览组件尚未就绪，请重新打开。';
-      return { destroy() { mountEl.replaceChildren(); }, getScrollEl: () => null, getMediaController: () => null, setPaperMode() {} };
+      return { destroy() { mountEl.replaceChildren(); }, getScrollEl: () => null, getMediaController: () => null, setPaperMode() {}, setLimitPreviewWidth() {} };
     }
     const isMarkdownDoc = format === 'markdown';
     const isSpreadsheet = format === 'xlsx' || format === 'ods' || format === 'sqlite';
@@ -1001,6 +1001,7 @@
     const compactChrome = Boolean(opts.compactChrome);
 
     let paperMode = supportsPaper && Boolean(opts.paperMode);
+    let limitPreviewWidth = Boolean(opts.limitPreviewWidth);
     let mediaAlwaysPlugin = Boolean(opts.mediaAlwaysPlugin);
     let hiresActive = false;
     let hiresLoading = false;
@@ -1023,6 +1024,7 @@
     shell.setAttribute('data-aw-doc-format', format);
     if (docData.path) shell.setAttribute('data-aw-doc-path', String(docData.path));
     shell.setAttribute('data-aw-paper', paperMode ? '1' : '0');
+    shell.setAttribute('data-aw-limit-width', limitPreviewWidth ? '1' : '0');
 
     const mdRefSummary = isMarkdownDoc ? docData.refSummary || null : null;
     const mdOpenableCount = mdRefSummary ? (mdRefSummary.openableFiles || 0) + (mdRefSummary.openableDirs || 0) : 0;
@@ -2048,6 +2050,10 @@
         shell.setAttribute('data-aw-paper', paperMode ? '1' : '0');
         const btn = shell.querySelector('[data-aw-doc-act="paper"]');
         if (btn) btn.setAttribute('data-active', paperMode ? '1' : '0');
+      },
+      setLimitPreviewWidth: (next) => {
+        limitPreviewWidth = Boolean(next);
+        shell.setAttribute('data-aw-limit-width', limitPreviewWidth ? '1' : '0');
       },
       destroy() {
         closeActiveRefDiagnosticPopover();

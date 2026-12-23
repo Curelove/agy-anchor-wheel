@@ -245,6 +245,9 @@ function runReleaseCli() {
       'tests/entity_actions_and_p1.test.mjs',
       'tests/cut_and_board_backend.test.mjs',
       'tests/review_e2e.test.mjs',
+      'tests/html_inspector_and_universal_board.test.mjs',
+      'tests/board_quicklook.test.mjs',
+      'tests/external_open_and_fluid_width.test.mjs',
     ], { cwd: REPO_ROOT, stdio: 'inherit' });
   }
 

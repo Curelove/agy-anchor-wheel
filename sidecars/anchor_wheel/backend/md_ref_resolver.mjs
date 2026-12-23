@@ -13,6 +13,16 @@ const fsp = fs.promises;
 
 export const MAX_SIDEBAR_TEXT_BYTES = 16 * 1024 * 1024;
 export const MAX_SIDEBAR_DOC_BYTES = 32 * 1024 * 1024;
+export const MAX_SIDEBAR_ZIP_DOC_BYTES = 512 * 1024 * 1024;
+export const SIDEBAR_ZIP_DOC_EXTS = Object.freeze(
+  new Set([
+    '.docx', '.docm', '.dotx',
+    '.xlsx', '.xlsm', '.xltx',
+    '.pptx', '.ppsx', '.potx',
+    '.odt', '.ods', '.odp',
+    '.epub', '.zip',
+  ])
+);
 const MAX_WILDCARD_SCAN_ENTRIES = 500;
 const MAX_WILDCARD_MATCHES = 20;
 const MAX_AMBIGUOUS_CANDIDATES = 12;
@@ -449,7 +459,8 @@ function classifyExistingFileCapability(realPath, stat) {
   }
 
   if (SIDEBAR_PLUGIN_DOC_EXTS.has(ext)) {
-    if (stat.size > MAX_SIDEBAR_DOC_BYTES) {
+    const docLimit = SIDEBAR_ZIP_DOC_EXTS.has(ext) ? MAX_SIDEBAR_ZIP_DOC_BYTES : MAX_SIDEBAR_DOC_BYTES;
+    if (stat.size > docLimit) {
       return {
         category: 'local_file_oversized',
         openable: false,
@@ -461,7 +472,7 @@ function classifyExistingFileCapability(realPath, stat) {
         badge: '体积过大',
         reasonCode: 'local_file_oversized',
         reasonTitle: '本地存在，但体积超出侧边栏渲染上限',
-        reasonDetail: `文件「${base}」体积为 ${formatBytesShort(stat.size)}，超过了文档插件内嵌解析的安全上限（${formatBytesShort(MAX_SIDEBAR_DOC_BYTES)}）；建议改用系统默认软件打开或在文件夹中定位。`,
+        reasonDetail: `文件「${base}」体积为 ${formatBytesShort(stat.size)}，超过了文档插件内嵌解析的安全上限（${formatBytesShort(docLimit)}）；建议改用系统默认软件打开或在文件夹中定位。`,
       };
     }
     return {

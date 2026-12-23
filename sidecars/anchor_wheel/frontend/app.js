@@ -197,6 +197,11 @@
     } else {
       document.documentElement.removeAttribute('data-aw-click-motion');
     }
+    if (state.settings?.sidebarPreviewLimitWidth === true) {
+      document.documentElement.setAttribute('data-aw-limit-width', '1');
+    } else {
+      document.documentElement.removeAttribute('data-aw-limit-width');
+    }
     fileFinderModal?.setClickMotion?.(Boolean(state.settings?.uiClickMotionEnabled));
   }
 
@@ -1541,6 +1546,7 @@
       state.docViewerInstance = window.AnchorWheelDocViewer.mountDocumentViewer(els.reader, doc, {
         ...boardDocumentOptions(),
         paperMode: Boolean(state.settings?.richDocPaperMode),
+        limitPreviewWidth: Boolean(state.settings?.sidebarPreviewLimitWidth),
         pdfRawUrl: doc.format === 'pdf' ? buildRawFileUrl(doc.path) : '',
         rawLabel: isRawSwitchable ? '源码视图' : '',
         getDisplayPath: (p) => {
@@ -2980,6 +2986,7 @@
           if (state.docViewerInstance?.setPaperMode) {
             state.docViewerInstance.setPaperMode(Boolean(state.settings?.richDocPaperMode));
           }
+          state.docViewerInstance?.setLimitPreviewWidth?.(Boolean(state.settings?.sidebarPreviewLimitWidth));
           const mCtrl = state.docViewerInstance?.getMediaController?.();
           mCtrl?.setVideoWheelZoomEnabled?.(state.settings?.videoWheelZoomEnabled !== false);
           mCtrl?.setFullscreenConfig?.({

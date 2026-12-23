@@ -516,6 +516,9 @@ test('Headless Chromium E2E: Mode 2 & Mode 1 PureRef Image Board (1440px/420px, 
     // 1. Mode 2 PureRef Image Board: single image -> load siblings -> wheel zoom -> drag/resize/save/reload -> crystal light cross-theme -> collapsible 圈选发 AI
     const boardE2e = await cdp.evalJson(`(async () => {
       const host = document.getElementById('aw-reader');
+      for (let i = 0; i < 60 && host && !host.querySelector('.aw-home-desk'); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
       const resolveApi = async (params) => (await window.sidecar.fetch('/api/board/resolve', {
         method: 'POST',
         body: JSON.stringify(params)

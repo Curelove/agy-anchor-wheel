@@ -148,6 +148,12 @@
     } else {
       el.removeAttribute('data-aw-click-motion');
     }
+
+    if (isPanelHost && settings?.sidebarPreviewLimitWidth === true) {
+      el.setAttribute('data-aw-limit-width', '1');
+    } else {
+      el.removeAttribute('data-aw-limit-width');
+    }
   }
 
   function applyThemeToNativeNodes() {
@@ -5010,7 +5016,8 @@
       });
       host.querySelector('#aw-doc-err-ext')?.addEventListener('click', () => {
         void callRpc('openExternal', { path: targetPath }).then((r) => {
-          if (!r?.ok) showToast(`外部打开失败：${r?.error || '未知错误'}`);
+          if (r?.ok) showToast('已调用系统默认应用打开');
+          else showToast(`外部打开失败：${r?.error || '未知错误'}`);
         });
       });
       host.querySelector('#aw-doc-err-native')?.addEventListener('click', () => {
@@ -5044,6 +5051,7 @@
         docViewerInstance = W.AnchorWheelDocViewer.mountDocumentViewer(host, docData, {
           ...nativeBoardDocOptions(),
           paperMode: Boolean(settings.richDocPaperMode),
+          limitPreviewWidth: Boolean(settings.sidebarPreviewLimitWidth),
           compactChrome: Boolean(hasNativeHeader),
           rawLabel: meta.optionalTable ? '源码视图' : '官方预览',
           portalRoot: getPortalRoot(),
@@ -6047,6 +6055,7 @@
           closeDocOverlay({ dismiss: false });
         } else if (docOverlayVisible && docViewerInstance?.setPaperMode) {
           docViewerInstance.setPaperMode(Boolean(settings.richDocPaperMode));
+          docViewerInstance.setLimitPreviewWidth?.(Boolean(settings.sidebarPreviewLimitWidth));
           const contentWrap = getContentContainer(getRightPaneColumn());
           const hostState = inspectHostFileViewState(contentWrap);
           const meta = activeMetaNow;
@@ -8197,6 +8206,7 @@
         mediaPreviewStrategy: settings.mediaPreviewStrategy || 'auto_yield',
         mediaPreviewQuality: settings.mediaPreviewQuality || 'balanced',
         explicitThemePanelScope: settings.explicitThemePanelScope || 'controls_only',
+        sidebarPreviewLimitWidth: Boolean(settings.sidebarPreviewLimitWidth),
         videoWheelZoomEnabled: settings.videoWheelZoomEnabled !== false,
         uiClickMotionEnabled: Boolean(settings.uiClickMotionEnabled),
         ffmpegAvailable: Boolean(latestFfmpegStatus?.available),
@@ -8324,6 +8334,7 @@
           closeDocOverlay({ dismiss: false });
         } else if (docOverlayVisible && docViewerInstance?.setPaperMode) {
           docViewerInstance.setPaperMode(Boolean(settings.richDocPaperMode));
+          docViewerInstance.setLimitPreviewWidth?.(Boolean(settings.sidebarPreviewLimitWidth));
         }
       }
       if (payload.ffmpegStatus) {

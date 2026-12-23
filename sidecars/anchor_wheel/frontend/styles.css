@@ -181,11 +181,15 @@ body {
 
 /* Editorial Markdown Typography */
 .aw-md-doc {
-  max-width: 780px;
+  max-width: none;
   margin: 0 auto;
   line-height: 1.72;
   font-size: 14px;
   word-break: break-word;
+}
+
+:root[data-aw-limit-width="1"] .aw-md-doc {
+  max-width: 780px;
 }
 
 .aw-md-doc h1,
@@ -459,11 +463,15 @@ body {
 
 /* Mode 2 Directory File Explorer */
 .aw-dir-view {
-  max-width: 780px;
+  max-width: none;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+:root[data-aw-limit-width="1"] .aw-dir-view {
+  max-width: 780px;
 }
 
 .aw-dir-header {
@@ -588,11 +596,26 @@ body {
   border-radius: var(--aw-r-lg);
 }
 
-.aw-media-frame img,
+.aw-media-frame img {
+  max-width: 100%;
+  max-height: none;
+  width: auto;
+  height: auto;
+  border-radius: var(--aw-r-md);
+}
+
 .aw-media-frame video {
+  width: 100%;
+  max-width: 100%;
+  max-height: max(240px, calc(100vh - 160px));
+  border-radius: var(--aw-r-md);
+}
+
+:root[data-aw-limit-width="1"] .aw-media-frame img,
+:root[data-aw-limit-width="1"] .aw-media-frame video {
+  width: auto;
   max-width: 100%;
   max-height: 70vh;
-  border-radius: var(--aw-r-md);
 }
 
 .aw-tabs-seg {

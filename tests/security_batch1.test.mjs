@@ -976,11 +976,13 @@ test('Batch 1 [P1-13]: PPTX renderer safely escapes double quotes in font-family
   }
 });
 
-test('Batch 1 [External Open]: Windows uses Start-Process -FilePath (not -LiteralPath) and spawn errors never crash sidecar', () => {
+test('Batch 1 [External Open]: Windows uses Start-Process -FilePath (not -LiteralPath), detached:false, and spawn errors never crash sidecar', () => {
   const winCmd = buildExternalOpenCommand('C:\\Users\\demo\\file [1].pdf', 'win32');
   assert.equal(winCmd.command, 'powershell.exe');
   assert.ok(winCmd.args.includes('Start-Process -FilePath $env:AW_OPEN_PATH'));
   assert.equal(winCmd.args.join(' ').includes('-LiteralPath'), false);
+  assert.equal(winCmd.options.detached, false, 'Windows powershell.exe must not use detached:true (DETACHED_PROCESS causes silent exit 0)');
+  assert.equal(winCmd.options.windowsHide, true);
   assert.equal(winCmd.options.env.AW_OPEN_PATH, 'C:\\Users\\demo\\file [1].pdf');
 
   const macCmd = buildExternalOpenCommand('/tmp/a.pdf', 'darwin');

@@ -4,6 +4,16 @@
 
 ---
 
+## [v0.21.0-beta.3](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.21.0-beta.3) [Beta 测试版] · 修复 Windows「用系统软件打开」无反应、支持 32MB 以上内嵌视频 PPTX/Office 懒加载直览与突破侧边栏视频/图片宽度上限
+
+> 详细说明：[docs/releases/v0.21.0-beta.3.md](./docs/releases/v0.21.0-beta.3.md)
+
+- **修复 Windows 下「用系统软件打开」点击无反应**：定位到 Windows 平台 `buildExternalOpenCommand()` 向 `powershell.exe` 传入 `detached: true` 会触发 `DETACHED_PROCESS`，导致 Windows PowerShell 5.1 ConsoleHost 在执行 `-Command` 前以退出码 `0` 静默退出；改为 `detached: false` + `windowsHide: true`（由 `Start-Process -FilePath` 经 ShellExecuteEx 独立拉起默认应用），并为渲染失败卡片上的「用系统软件打开」按钮补齐调用成功提示。
+- **突破 32MB 限制实现大体积 PPTX / Office 压缩容器侧边栏直览**：在 `zip_xml.mjs` 新增基于文件句柄按需定位读取的 `readZipArchiveFromFile()`，`.pptx`/`.docx`/`.xlsx`/`.odt`/`.ods`/`.odp`/`.epub`/`.zip` 在 32MB～512MB 区间内仅读取中央目录与实际引用的 XML/图片条目，跳过未引用的内嵌 `.mp4`/`.wav` 等大媒体，以极低内存直接在侧边栏渲染全部页面（同步放宽 Markdown 引用解析器的 ZIP 文档直开上限）。
+- **侧边栏视频、图片与文档默认允许随侧边栏持续变宽（设置可切换恢复旧版上限）**：解除视频（原 `980px` 宽与 `960px`/`520px` 高上限）、音频（`920px`）、PPT 幻灯片（`880px`）、Adobe 视觉预览（`860px`/`420px`）、独立工作台图片（`70vh`）以及文档/Markdown（`760px`–`860px`）的居中最大宽度限制，默认随侧边栏拉宽铺展；在设置「预览与阅读 → 侧边栏预览尺寸」新增「限制侧边栏视频、图片与文档的最大宽度」开关（默认关闭，开启即一键恢复本插件旧版居中上限），并补齐双模单元测试与无头 Chromium E2E 回归测试。
+
+---
+
 ## [v0.21.0-beta.2](https://github.com/Curelove/agy-anchor-wheel/releases/tag/v0.21.0-beta.2) [Beta 测试版] · 修复全屏视频侧边控制条与悬浮进度条闪烁遮挡及无法点击拖动问题
 
 > 详细说明：[docs/releases/v0.21.0-beta.2.md](./docs/releases/v0.21.0-beta.2.md)

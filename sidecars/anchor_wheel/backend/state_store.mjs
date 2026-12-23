@@ -151,6 +151,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   richDocPreviewEnabled: true,
   richDocAutoStrategy: 'auto_yield', // 'auto_yield' | 'always_plugin' | 'manual_only'
   richDocPaperMode: false,
+  sidebarPreviewLimitWidth: false, // false = fluid full sidebar width (default); true = restore legacy centered max-width caps
   mediaPreviewEnabled: true,
   mediaPreviewStrategy: 'auto_yield', // 'auto_yield' | 'always_plugin' | 'manual_only'
   mediaPreviewQuality: 'balanced', // 'fast' | 'balanced' | 'high'
@@ -599,6 +600,7 @@ export function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
   if (typeof src.richDocPreviewEnabled === 'boolean') next.richDocPreviewEnabled = src.richDocPreviewEnabled;
   if (VALID_DOC_STRATEGIES.has(src.richDocAutoStrategy)) next.richDocAutoStrategy = src.richDocAutoStrategy;
   if (typeof src.richDocPaperMode === 'boolean') next.richDocPaperMode = src.richDocPaperMode;
+  if (typeof src.sidebarPreviewLimitWidth === 'boolean') next.sidebarPreviewLimitWidth = src.sidebarPreviewLimitWidth;
   if (typeof src.mediaPreviewEnabled === 'boolean') next.mediaPreviewEnabled = src.mediaPreviewEnabled;
   if (VALID_DOC_STRATEGIES.has(src.mediaPreviewStrategy)) next.mediaPreviewStrategy = src.mediaPreviewStrategy;
   if (VALID_MEDIA_QUALITIES.has(src.mediaPreviewQuality)) next.mediaPreviewQuality = src.mediaPreviewQuality;

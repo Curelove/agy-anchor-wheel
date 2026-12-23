@@ -1,7 +1,11 @@
+import fs from 'node:fs';
 import zlib from 'node:zlib';
 
 const MAX_DEFAULT_ENTRY_BYTES = 16 * 1024 * 1024;
+const MAX_DEFAULT_COMPRESSED_ENTRY_BYTES = 32 * 1024 * 1024;
 const MAX_DEFAULT_TOTAL_BYTES = 48 * 1024 * 1024;
+const MAX_DEFAULT_CD_BYTES = 16 * 1024 * 1024;
+const MAX_DEFAULT_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_DEFAULT_ENTRIES = 4000;
 
 export function normalizeZipPath(rawName) {
@@ -15,29 +19,33 @@ export function normalizeZipPath(rawName) {
   return parts.join('/');
 }
 
-/**
- * Pure zero-dependency ZIP archive reader using Node built-in `zlib.inflateRawSync`.
- * Only reads Central Directory metadata upfront; individual entries are inflated lazily
- * with strict per-entry and cumulative decompression ceilings to guard against zip bombs.
- */
-export function readZipArchive(rawBuffer, options = {}) {
-  const buf = Buffer.isBuffer(rawBuffer) ? rawBuffer : Buffer.from(rawBuffer || '');
+function createZipArchiveReader(source, options = {}) {
+  const fileSize = Number(source?.size || 0);
+  const readSlice = source?.readSlice;
+  const closeSource = typeof source?.close === 'function' ? source.close : () => {};
   const maxEntryBytes = Math.max(64 * 1024, Number(options.maxEntryBytes || MAX_DEFAULT_ENTRY_BYTES));
+  const maxCompressedEntryBytes = Math.max(
+    maxEntryBytes,
+    Number(options.maxCompressedEntryBytes || MAX_DEFAULT_COMPRESSED_ENTRY_BYTES)
+  );
   const maxTotalBytes = Math.max(maxEntryBytes, Number(options.maxTotalBytes || MAX_DEFAULT_TOTAL_BYTES));
+  const maxCdBytes = Math.max(256 * 1024, Number(options.maxCdBytes || MAX_DEFAULT_CD_BYTES));
   const maxEntries = Math.max(50, Number(options.maxEntries || MAX_DEFAULT_ENTRIES));
 
-  if (buf.length < 22) {
+  if (fileSize < 22) {
     throw new Error('Invalid ZIP archive: file too small');
   }
 
   // Locate End of Central Directory (EOCD) signature 0x06054b50 scanning backwards up to 64KB + 22B
-  const minPos = Math.max(0, buf.length - 65557);
+  const tailStart = Math.max(0, fileSize - 65557);
+  const tailLen = fileSize - tailStart;
+  const tailBuf = readSlice(tailStart, tailLen);
   let eocdOffset = -1;
-  for (let i = buf.length - 22; i >= minPos; i--) {
-    if (buf[i] === 0x50 && buf[i + 1] === 0x4b && buf[i + 2] === 0x05 && buf[i + 3] === 0x06) {
-      const commentLen = buf.readUInt16LE(i + 20);
-      if (i + 22 + commentLen <= buf.length) {
-        eocdOffset = i;
+  for (let i = tailLen - 22; i >= 0; i--) {
+    if (tailBuf[i] === 0x50 && tailBuf[i + 1] === 0x4b && tailBuf[i + 2] === 0x05 && tailBuf[i + 3] === 0x06) {
+      const commentLen = tailBuf.readUInt16LE(i + 20);
+      if (i + 22 + commentLen <= tailLen) {
+        eocdOffset = tailStart + i;
         break;
       }
     }
@@ -46,52 +54,60 @@ export function readZipArchive(rawBuffer, options = {}) {
     throw new Error('Invalid ZIP archive: EOCD record not found');
   }
 
-  let cdSize = buf.readUInt32LE(eocdOffset + 12);
-  let cdOffset = buf.readUInt32LE(eocdOffset + 16);
-  let totalEntriesHint = buf.readUInt16LE(eocdOffset + 10);
+  const eocdLocal = eocdOffset - tailStart;
+  let cdSize = tailBuf.readUInt32LE(eocdLocal + 12);
+  let cdOffset = tailBuf.readUInt32LE(eocdLocal + 16);
+  let totalEntriesHint = tailBuf.readUInt16LE(eocdLocal + 10);
 
   // Basic ZIP64 EOCD locator fallback when 32-bit fields are saturated
   if (
     (cdOffset === 0xffffffff || cdSize === 0xffffffff || totalEntriesHint === 0xffff) &&
-    eocdOffset >= 20 &&
-    buf.readUInt32LE(eocdOffset - 20) === 0x07064b50
+    eocdOffset >= 20
   ) {
-    const z64EocdOff = Number(buf.readBigUInt64LE(eocdOffset - 12));
-    if (Number.isSafeInteger(z64EocdOff) && z64EocdOff >= 0 && z64EocdOff + 56 <= buf.length && buf.readUInt32LE(z64EocdOff) === 0x06064b50) {
-      totalEntriesHint = Number(buf.readBigUInt64LE(z64EocdOff + 32));
-      cdSize = Number(buf.readBigUInt64LE(z64EocdOff + 40));
-      cdOffset = Number(buf.readBigUInt64LE(z64EocdOff + 48));
+    const locBuf =
+      eocdLocal >= 20 ? tailBuf.subarray(eocdLocal - 20, eocdLocal) : readSlice(eocdOffset - 20, 20);
+    if (locBuf.readUInt32LE(0) === 0x07064b50) {
+      const z64EocdOff = Number(locBuf.readBigUInt64LE(8));
+      if (Number.isSafeInteger(z64EocdOff) && z64EocdOff >= 0 && z64EocdOff + 56 <= fileSize) {
+        const z64Buf = readSlice(z64EocdOff, 56);
+        if (z64Buf.readUInt32LE(0) === 0x06064b50) {
+          totalEntriesHint = Number(z64Buf.readBigUInt64LE(32));
+          cdSize = Number(z64Buf.readBigUInt64LE(40));
+          cdOffset = Number(z64Buf.readBigUInt64LE(48));
+        }
+      }
     }
   }
 
-  if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > buf.length) {
+  if (cdOffset < 0 || cdSize < 0 || cdSize > maxCdBytes || cdOffset + cdSize > fileSize) {
     throw new Error('Invalid ZIP archive: corrupt central directory bounds');
   }
 
+  const cdBuf = readSlice(cdOffset, cdSize);
   const entries = [];
   const byName = new Map();
   const byLowerName = new Map();
 
-  let pos = cdOffset;
-  const cdEnd = cdOffset + cdSize;
+  let pos = 0;
+  const cdEnd = cdBuf.length;
   while (pos + 46 <= cdEnd && entries.length < maxEntries) {
-    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
-    const flags = buf.readUInt16LE(pos + 8);
-    const method = buf.readUInt16LE(pos + 10);
-    let compressedSize = buf.readUInt32LE(pos + 20);
-    let uncompressedSize = buf.readUInt32LE(pos + 24);
-    const nameLen = buf.readUInt16LE(pos + 28);
-    const extraLen = buf.readUInt16LE(pos + 30);
-    const commentLen = buf.readUInt16LE(pos + 32);
-    let localHeaderOffset = buf.readUInt32LE(pos + 42);
+    if (cdBuf.readUInt32LE(pos) !== 0x02014b50) break;
+    const flags = cdBuf.readUInt16LE(pos + 8);
+    const method = cdBuf.readUInt16LE(pos + 10);
+    let compressedSize = cdBuf.readUInt32LE(pos + 20);
+    let uncompressedSize = cdBuf.readUInt32LE(pos + 24);
+    const nameLen = cdBuf.readUInt16LE(pos + 28);
+    const extraLen = cdBuf.readUInt16LE(pos + 30);
+    const commentLen = cdBuf.readUInt16LE(pos + 32);
+    let localHeaderOffset = cdBuf.readUInt32LE(pos + 42);
 
     const nameStart = pos + 46;
     const nameEnd = nameStart + nameLen;
     const extraEnd = nameEnd + extraLen;
     const nextPos = extraEnd + commentLen;
-    if (nextPos > buf.length) break;
+    if (nextPos > cdEnd) break;
 
-    const nameBuf = buf.subarray(nameStart, nameEnd);
+    const nameBuf = cdBuf.subarray(nameStart, nameEnd);
     const rawName = (flags & 0x0800) ? nameBuf.toString('utf8') : decodeZipEntryName(nameBuf);
 
     // Parse ZIP64 extra field (header ID 0x0001) if needed
@@ -101,21 +117,21 @@ export function readZipArchive(rawBuffer, options = {}) {
     ) {
       let ex = nameEnd;
       while (ex + 4 <= extraEnd) {
-        const hid = buf.readUInt16LE(ex);
-        const hsz = buf.readUInt16LE(ex + 2);
+        const hid = cdBuf.readUInt16LE(ex);
+        const hsz = cdBuf.readUInt16LE(ex + 2);
         ex += 4;
         if (hid === 0x0001 && ex + hsz <= extraEnd) {
           let p64 = ex;
           if (uncompressedSize === 0xffffffff && p64 + 8 <= ex + hsz) {
-            uncompressedSize = Number(buf.readBigUInt64LE(p64));
+            uncompressedSize = Number(cdBuf.readBigUInt64LE(p64));
             p64 += 8;
           }
           if (compressedSize === 0xffffffff && p64 + 8 <= ex + hsz) {
-            compressedSize = Number(buf.readBigUInt64LE(p64));
+            compressedSize = Number(cdBuf.readBigUInt64LE(p64));
             p64 += 8;
           }
           if (localHeaderOffset === 0xffffffff && p64 + 8 <= ex + hsz) {
-            localHeaderOffset = Number(buf.readBigUInt64LE(p64));
+            localHeaderOffset = Number(cdBuf.readBigUInt64LE(p64));
           }
           break;
         }
@@ -161,7 +177,7 @@ export function readZipArchive(rawBuffer, options = {}) {
     if (rec.encrypted) {
       throw new Error(`ZIP entry is password-protected: ${rec.name}`);
     }
-    if (rec.uncompressedSize > maxEntryBytes) {
+    if (rec.uncompressedSize > maxEntryBytes || rec.compressedSize > maxCompressedEntryBytes) {
       throw new Error(`ZIP entry exceeds size cap (${rec.name})`);
     }
     const remainingTotal = maxTotalBytes - totalDecompressed;
@@ -169,17 +185,21 @@ export function readZipArchive(rawBuffer, options = {}) {
       throw new Error('ZIP archive exceeds cumulative decompression safety limit');
     }
     const lh = rec.localHeaderOffset;
-    if (lh < 0 || lh + 30 > buf.length || buf.readUInt32LE(lh) !== 0x04034b50) {
+    if (lh < 0 || lh + 30 > fileSize) {
       throw new Error(`Corrupt ZIP local header: ${rec.name}`);
     }
-    const lhNameLen = buf.readUInt16LE(lh + 26);
-    const lhExtraLen = buf.readUInt16LE(lh + 28);
+    const lhBuf = readSlice(lh, 30);
+    if (lhBuf.readUInt32LE(0) !== 0x04034b50) {
+      throw new Error(`Corrupt ZIP local header: ${rec.name}`);
+    }
+    const lhNameLen = lhBuf.readUInt16LE(26);
+    const lhExtraLen = lhBuf.readUInt16LE(28);
     const dataStart = lh + 30 + lhNameLen + lhExtraLen;
     const dataEnd = dataStart + rec.compressedSize;
-    if (dataStart < 0 || dataEnd > buf.length) {
+    if (dataStart < 0 || dataEnd > fileSize) {
       throw new Error(`Corrupt ZIP entry bounds: ${rec.name}`);
     }
-    const compressed = buf.subarray(dataStart, dataEnd);
+    const compressed = rec.compressedSize > 0 ? readSlice(dataStart, rec.compressedSize) : Buffer.alloc(0);
     const entryMaxOut = Math.min(maxEntryBytes, remainingTotal);
     let out;
     if (rec.method === 0) {
@@ -223,7 +243,72 @@ export function readZipArchive(rawBuffer, options = {}) {
       uncompressedSize: e.uncompressedSize,
       encrypted: e.encrypted,
     })),
+    close: closeSource,
   };
+}
+
+/**
+ * Pure zero-dependency ZIP archive reader using Node built-in `zlib.inflateRawSync`.
+ * Only reads Central Directory metadata upfront; individual entries are inflated lazily
+ * with strict per-entry and cumulative decompression ceilings to guard against zip bombs.
+ */
+export function readZipArchive(rawBuffer, options = {}) {
+  const buf = Buffer.isBuffer(rawBuffer) ? rawBuffer : Buffer.from(rawBuffer || '');
+  return createZipArchiveReader(
+    {
+      size: buf.length,
+      readSlice: (offset, length) => buf.subarray(offset, offset + length),
+      close: () => {},
+    },
+    options
+  );
+}
+
+/**
+ * Bounded fd-backed lazy ZIP archive reader for large container documents (e.g. PPTX/DOCX with
+ * embedded MP4/WAV media > 32MB). Reads only the EOCD, Central Directory, and individual
+ * requested entries via positional `fs.readSync` without loading unreferenced media into RAM.
+ * Callers must invoke `zip.close()` in a `finally` block.
+ */
+export function readZipArchiveFromFile(filePath, options = {}) {
+  const maxFileBytes = Math.max(64 * 1024, Number(options.maxFileBytes || MAX_DEFAULT_FILE_BYTES));
+  const fd = fs.openSync(filePath, 'r');
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      fs.closeSync(fd);
+    } catch {}
+  };
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error('Target is not a regular file');
+    }
+    if (st.size > maxFileBytes) {
+      throw new Error(`ZIP archive exceeds container limit (${st.size} > ${maxFileBytes})`);
+    }
+    const readSlice = (offset, length) => {
+      if (closed) throw new Error('ZIP file handle is already closed');
+      if (length <= 0) return Buffer.alloc(0);
+      if (offset < 0 || offset + length > st.size) {
+        throw new Error('ZIP slice out of file bounds');
+      }
+      const out = Buffer.alloc(length);
+      let got = 0;
+      while (got < length) {
+        const n = fs.readSync(fd, out, got, length - got, offset + got);
+        if (n <= 0) throw new Error('Unexpected EOF while reading ZIP archive');
+        got += n;
+      }
+      return out;
+    };
+    return createZipArchiveReader({ size: st.size, readSlice, close }, options);
+  } catch (err) {
+    close();
+    throw err;
+  }
 }
 
 function decodeZipEntryName(buf) {
